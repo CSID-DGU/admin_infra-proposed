@@ -1215,7 +1215,11 @@ def _nas_ssh_client():
 
 def _ssh_exec(ssh, cmd: str, timeout: float):
     """명령을 실행하고 (종료코드, 표준출력, 표준오류)를 돌려준다. 한도 안에 끝나지 않으면 채널을 닫고 멈춘다."""
-    _, stdout, stderr = ssh.exec_command(cmd)
+    profile = os.environ.get("NAS_SSH_COMMAND_PROFILE", "").strip()
+    if profile and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", profile):
+        raise RuntimeError("invalid NAS_SSH_COMMAND_PROFILE")
+    remote_command = f"{profile} {cmd}" if profile else cmd
+    _, stdout, stderr = ssh.exec_command(remote_command)
     channel = stdout.channel
     if not channel.status_event.wait(timeout):
         channel.close()
@@ -1313,7 +1317,7 @@ def create_user_home_directory(username: str, uid: int, gid: int) -> bool:
     (2026-09-19 yoon6yo 사례: NAS 는 20016, 대장은 21000). 그 경우 Pod 는 Running 이고
     sshd 도 뜨기 때문에 내부 점검으로는 드러나지 않는다.
 
-    NAS 가 쓰는 값은 NAS 에서 `id -u 'FARM\\<사용자명>'` 으로 확인한다.
+    NAS 가 쓰는 값은 NAS 에서 `id -u '<NAS_IDMAP_DOMAIN>\\<사용자명>'` 으로 확인한다.
 
     홈은 711 이다. 다른 사용자는 목록을 볼 수 없고 지나가기만 할 수 있어서, 사용자가 홈 아래 폴더의 그룹을
     팀 그룹으로 바꾸면(chgrp + chmod 2770) 그 팀원이 그룹 권한으로 들어온다. 그 밖의 파일은 컨테이너의
@@ -1327,10 +1331,11 @@ def create_user_home_directory(username: str, uid: int, gid: int) -> bool:
             app.logger.error(
                 f"[NAS SSH] home owner mismatch {path}: nas={current} requested={uid}"
             )
+            domain = _nas_idmap_domain()
             raise HomeOwnerMismatch(
                 f"{username} 의 홈이 이미 uid {current} 소유인데 {uid} 로 배정하려 했습니다. "
                 f"덮어쓰면 이 사용자가 홈에 접근하지 못합니다. "
-                f"NAS 에서 id -u 'FARM\\{username}' 으로 실제 값을 확인한 뒤, "
+                f"NAS 에서 id -u '{domain}\\{username}' 으로 실제 값을 확인한 뒤, "
                 f"계정 대장의 uid 를 그 값으로 맞추거나 홈을 옮기고 다시 시도하십시오."
             )
         try:
@@ -1351,6 +1356,16 @@ NAS_GSS_FLUSH_COMMAND = "sudo -n /usr/local/sbin/decs-nfs-flush-gss"
 NAS_HOME_SIZE_COMMAND = "/usr/local/sbin/decs-home-size"
 
 
+def _nas_idmap_domain(env=None) -> str:
+    env = os.environ if env is None else env
+    domain = (env.get("NAS_IDMAP_DOMAIN") or "FARM").strip()
+    # 도메인은 원격 id 인자의 접두어로 들어간다. 셸 인용과 별개로 구분자 자체를
+    # 값에 허용하면 다른 principal 형식을 만들 수 있어 보수적인 AD NetBIOS 집합만 받는다.
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", domain):
+        raise RuntimeError("invalid NAS_IDMAP_DOMAIN")
+    return domain
+
+
 def nas_shared_gids_for_users(usernames, gid_min: int, gid_max) -> dict:
     """NAS 가 지금 각 사용자의 보조 그룹으로 보고 있는 공용 대역 gid 들.
 
@@ -1364,11 +1379,14 @@ def nas_shared_gids_for_users(usernames, gid_min: int, gid_max) -> dict:
     if not names:
         return {}
     out = {}
+    idmap_domain = _nas_idmap_domain()
     with _nas_ssh_client() as ssh:
         # 한 세션 안에서 한 번에 묻는다. 사용자 수만큼 SSH 를 새로 열면 재조정 한 번이 분 단위가 된다.
         # 이름은 NAS 셸로 가는 문자열이라 두 자리 모두 인용한다(큰따옴표 안에 그대로 넣으면 $(...)가 실행된다).
         script = "\n".join(
-            'printf "%%s|%%s\\n" %s "$(id -G %s 2>/dev/null)"' % (shlex.quote(u), shlex.quote("FARM\\" + u))
+            'printf "%%s|%%s\\n" %s "$(id -G %s 2>/dev/null)"' % (
+                shlex.quote(u), shlex.quote(idmap_domain + "\\" + u)
+            )
             for u in names
         )
         _, text = _ssh_capture(ssh, script)

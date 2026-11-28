@@ -1,0 +1,108 @@
+# Phase 7-B 렌더/계약 시험 전용이다. TEST-NET 주소이며 실제 비밀값이나 호스트 지문을 포함하지 않는다.
+compatibility:
+  deploymentSelectorMode: release
+lab:
+  lifecycleDependenciesReady: true
+cluster:
+  id: lab
+  homeMountRootTemplate: /home/tako{index}/share/user-share
+  ssh:
+    user: lab-node-helper
+    keyPath: /etc/infra-ssh/id_ed25519
+    secretName: lab-config-server-infra-ssh
+    commandProfile: lab-node-v1
+    nodes:
+      - {name: lab1, host: 198.51.100.11, port: 8081}
+      - {name: lab2, host: 198.51.100.12, port: 8082}
+      - {name: lab3, host: 198.51.100.13, port: 8083}
+      - {name: lab4, host: 198.51.100.14, port: 8084}
+      - {name: lab6, host: 198.51.100.16, port: 8086}
+      - {name: lab7, host: 198.51.100.17, port: 8087}
+      - {name: lab8, host: 198.51.100.18, port: 8088}
+      - {name: lab9, host: 198.51.100.19, port: 8089}
+  adSsh:
+    user: lab-directory-helper
+    keyPath: /etc/infra-ad-ssh/id_ed25519
+    secretName: lab-config-server-infra-ad-ssh
+    commandProfile: lab-directory-v1
+    nodes:
+      - {name: lab-directory-1, host: 192.168.1.12, port: 8082}
+image:
+  tag: 0123456789abcdef0123456789abcdef01234567
+service:
+  nodePort: 30082
+nfs:
+  server: 100.100.100.100
+  userSharePath: /294t/dcloud/share/user-share
+  # Phase 7-A에서 만든 lab-config-ledger PVC를 계속 사용한다. 실측되지 않은
+  # LAB NFS ledger 경로를 만들어 넣지 않는다.
+  kubeSharePath: ""
+  podMountRoot: /run/provi/lab-nfs
+nas:
+  idmapDomain: lab
+  ssh:
+    host: 192.168.1.20
+    port: 6953
+    user: lab-storage-helper
+    keyPath: /etc/nas-ssh/id_ed25519
+    secretName: lab-config-server-nas-ssh
+    commandProfile: lab-storage-v1
+krb5:
+  realm: LAB.DECS.INTERNAL
+  kdcHosts: [100.100.100.102]
+  adminServer: 100.100.100.102
+  domain: lab.decs.internal
+infra:
+  adminBeInternalUrl: http://admin-be.ailab-operation.svc.cluster.local
+monitoring:
+  prometheusUrl: http://prometheus.monitoring.svc.cluster.local:9090
+api:
+  readOnly: true
+  maintenance: false
+  canaryOnly: false
+  canarySecretName: lab-config-server-phase7b-canary-gate
+  canaryTokenKey: token
+phase7b:
+  excludedNodes: [lab5, lab10]
+  canary:
+    username: lab-canary-phase7b
+    cleanupNode: lab1
+imageStore:
+  claimName: lab-config-image-store
+kubeShare:
+  claimName: lab-config-ledger
+config:
+  namespace: ailab-operation
+db:
+  host: lab-config-mysql.ailab-operation.svc.cluster.local
+  name: pod_port_db
+  user: lab_config
+  secretName: lab-config-server-db
+logDb:
+  host: lab-config-mysql.ailab-operation.svc.cluster.local
+  name: operation_state_db
+  user: lab_config
+  secretName: lab-config-server-log-db
+redis:
+  host: lab-config-redis.ailab-operation.svc.cluster.local
+  db: 0
+nodeport:
+  min: 30130
+  max: 32767
+verifyMode: full
+controller:
+  enabled: false
+  replicas: 1
+cronjobs:
+  gpuCheck:
+    enabled: false
+    suspend: true
+  krb5Reconcile:
+    enabled: false
+    suspend: true
+nodeSelector:
+  provi.dgu.ac.kr/role: lab-management
+apiToken:
+  secretName: lab-config-server-api-token
+sshKnownHosts:
+  secretName: lab-config-server-ssh-known-hosts

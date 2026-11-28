@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""LAB storage forced-command boundary.
+
+Only the command forms emitted by config-server/utils.py are accepted.  No
+accepted request is evaluated by a shell.  The storage root and idmap domain
+come from a root-owned installer configuration file.
+"""
+from __future__ import annotations
+
+import glob
+import errno
+import json
+import os
+import re
+import shlex
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+PROFILE = "lab-storage-v1"
+CONFIG = Path("/etc/provi/phase7b-storage-helper.json")
+NAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+ID_RE = re.compile(r"^[0-9]+$")
+GROUP_LINE_RE = re.compile(
+    r'^printf "%s\|%s\\n" ([a-z_][a-z0-9_-]{0,31}) '
+    r'"\$\(id -G \'([A-Za-z0-9_.-]{1,63})\\([a-z_][a-z0-9_-]{0,31})\' 2>/dev/null\)"$'
+)
+
+
+def die(message: str, code: int = 64) -> "NoReturn":
+    print(f"phase7b-storage-dispatch: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def run(argv: list[str], *, capture: bool = False) -> int:
+    result = subprocess.run(argv, text=True, capture_output=capture, check=False)
+    if capture:
+        sys.stdout.write(result.stdout)
+        sys.stderr.write(result.stderr)
+    return result.returncode
+
+
+def load_config() -> tuple[Path, str]:
+    try:
+        st = CONFIG.stat()
+        if st.st_uid != 0 or stat.S_IMODE(st.st_mode) != 0o644 or st.st_nlink != 1:
+            die("storage configuration metadata is unsafe")
+        data = json.loads(CONFIG.read_text(encoding="utf-8"))
+        root = Path(data["root"])
+        domain = data["idmapDomain"]
+    except (OSError, KeyError, ValueError, json.JSONDecodeError):
+        die("storage configuration is invalid")
+    if root != Path("/294t/dcloud/share/user-share"):
+        die("storage root is not the reviewed LAB user root")
+    if domain != "lab":
+        die("idmap domain is not exact lowercase lab")
+    return root, domain
+
+
+def checked_path(raw: str, root: Path, *, allow_root: bool = False) -> Path:
+    path = Path(raw)
+    if not path.is_absolute() or ".." in path.parts:
+        die("path is not canonical")
+    try:
+        path.relative_to(root)
+    except ValueError:
+        die("path is outside the configured LAB storage root")
+    if path == root and not allow_root:
+        die("operation on the storage root itself is forbidden")
+    # Reject a symlink at the root or at any existing ancestor/target component.
+    # resolve(strict=False) alone is insufficient because a symlink can leave and
+    # later re-enter the lexical root.  lstat every existing component first.
+    root_parts = [Path(root.anchor)]
+    for part in root.parts[1:]:
+        root_parts.append(root_parts[-1] / part)
+    for component in root_parts[1:]:
+        try:
+            if stat.S_ISLNK(component.lstat().st_mode):
+                die("storage root contains a symlink")
+        except FileNotFoundError:
+            die("configured LAB storage root ancestor is absent")
+    resolved_root = root.resolve(strict=True)
+    current = root
+    relative = path.relative_to(root)
+    for part in relative.parts:
+        current = current / part
+        try:
+            if stat.S_ISLNK(current.lstat().st_mode):
+                die("storage path contains a symlink")
+        except FileNotFoundError:
+            break
+    resolved = path.resolve(strict=False)
+    try:
+        resolved.relative_to(resolved_root)
+    except ValueError:
+        die("resolved storage path escapes the configured LAB root")
+    return path
+
+
+def mutation_name(raw: str, root: Path) -> str:
+    """Return the one reviewed home-directory component, never a pathname."""
+    path = Path(raw)
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        die("mutation path is outside the configured LAB storage root")
+    if len(relative.parts) != 1 or not NAME_RE.fullmatch(relative.parts[0]):
+        die("mutation path must be one safe home directly below the LAB storage root")
+    return relative.parts[0]
+
+
+def open_root_fd(root: Path) -> int:
+    """Open every absolute root component with O_NOFOLLOW and retain the final fd.
+
+    Mutations are then performed relative to this descriptor.  Renaming an ancestor
+    or swapping the configured pathname for a symlink after admission cannot redirect
+    a root operation outside the reviewed storage tree.
+    """
+    if not root.is_absolute():
+        die("storage root is not absolute")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(root.anchor, flags)
+    try:
+        for part in root.parts[1:]:
+            next_fd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def open_home_fd(root_fd: int, name: str) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        return os.open(name, flags, dir_fd=root_fd)
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+            die("home target is not a real directory below the LAB storage root")
+        raise
+
+
+def mkdir_home(root_fd: int, name: str) -> int:
+    try:
+        os.mkdir(name, mode=0o777, dir_fd=root_fd)
+    except FileExistsError:
+        pass
+    fd = open_home_fd(root_fd, name)
+    os.close(fd)
+    return 0
+
+
+def chown_home(root_fd: int, name: str, owner: str) -> int:
+    uid_raw, gid_raw = owner.split(":", 1)
+    fd = open_home_fd(root_fd, name)
+    try:
+        os.fchown(fd, int(uid_raw), int(gid_raw))
+    finally:
+        os.close(fd)
+    return 0
+
+
+def chmod_home(root_fd: int, name: str) -> int:
+    fd = open_home_fd(root_fd, name)
+    try:
+        os.fchmod(fd, 0o711)
+    finally:
+        os.close(fd)
+    return 0
+
+
+def remove_tree_contents(fd: int) -> None:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    for name in os.listdir(fd):
+        if name in {".", ".."}:
+            die("invalid directory entry")
+        try:
+            child_fd = os.open(name, flags, dir_fd=fd)
+        except OSError as exc:
+            if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+                os.unlink(name, dir_fd=fd)
+                continue
+            raise
+        try:
+            remove_tree_contents(child_fd)
+        finally:
+            os.close(child_fd)
+        os.rmdir(name, dir_fd=fd)
+
+
+def remove_home(root_fd: int, name: str) -> int:
+    try:
+        fd = open_home_fd(root_fd, name)
+    except FileNotFoundError:
+        return 0
+    try:
+        remove_tree_contents(fd)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=root_fd)
+    return 0
+
+
+def group_query(command: str, domain: str) -> bool:
+    lines = command.splitlines()
+    if not lines:
+        return False
+    parsed: list[str] = []
+    for line in lines:
+        match = GROUP_LINE_RE.fullmatch(line)
+        if not match or match.group(1) != match.group(3) or match.group(2) != domain:
+            return False
+        parsed.append(match.group(1))
+    for username in parsed:
+        result = subprocess.run(
+            ["id", "-G", f"{domain}\\{username}"], text=True, capture_output=True, check=False
+        )
+        gids = result.stdout.strip() if result.returncode == 0 else ""
+        print(f"{username}|{gids}")
+    return True
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        die("storage dispatcher must run through the reviewed sudo forced command")
+    root, domain = load_config()
+    original = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+    prefix = PROFILE + " "
+    if not original.startswith(prefix):
+        die("missing or invalid command profile")
+    command = original[len(prefix):]
+    if command == "probe":
+        if not checked_path(str(root), root, allow_root=True).is_dir():
+            die("configured LAB storage root is unavailable", 1)
+        print("probe=ok")
+        return 0
+    if group_query(command, domain):
+        return 0
+
+    try:
+        args = shlex.split(command, posix=True)
+    except ValueError:
+        die("invalid quoting")
+
+    if len(args) == 3 and args[:2] == ["test", "-e"]:
+        return 0 if checked_path(args[2], root, allow_root=True).exists() else 1
+    if len(args) == 3 and args[:2] == ["test", "-d"]:
+        return 0 if checked_path(args[2], root, allow_root=True).is_dir() else 1
+    if len(args) == 4 and args[:3] == ["stat", "-c", "%u"]:
+        path = checked_path(args[3], root)
+        try:
+            print(path.stat().st_uid)
+            return 0
+        except FileNotFoundError:
+            return 1
+    if len(args) == 4 and args[:3] == ["stat", "-c", "%u %n"] and args[3] == str(root) + "/*":
+        found = False
+        for name in sorted(glob.glob(str(root / "*"))):
+            path = checked_path(name, root)
+            print(f"{path.stat().st_uid} {path}")
+            found = True
+        return 0 if found else 1
+    if len(args) == 4 and args[:3] == ["sudo", "mkdir", "-p"]:
+        name = mutation_name(args[3], root)
+        root_fd = open_root_fd(root)
+        try:
+            return mkdir_home(root_fd, name)
+        finally:
+            os.close(root_fd)
+    if len(args) == 4 and args[:2] == ["sudo", "chown"] and re.fullmatch(r"[0-9]+:[0-9]+", args[2]):
+        name = mutation_name(args[3], root)
+        root_fd = open_root_fd(root)
+        try:
+            return chown_home(root_fd, name, args[2])
+        finally:
+            os.close(root_fd)
+    if len(args) == 4 and args[:3] == ["sudo", "chmod", "711"]:
+        name = mutation_name(args[3], root)
+        root_fd = open_root_fd(root)
+        try:
+            return chmod_home(root_fd, name)
+        finally:
+            os.close(root_fd)
+    if args == ["sudo", "-n", "/usr/local/sbin/decs-nfs-flush-gss"]:
+        return run(args)
+    if len(args) == 4 and args[:3] == ["sudo", "-n", "/usr/local/sbin/decs-home-size"] \
+            and NAME_RE.fullmatch(args[3]):
+        return run(args, capture=True)
+    if len(args) == 4 and args[:3] == ["sudo", "rm", "-rf"]:
+        name = mutation_name(args[3], root)
+        root_fd = open_root_fd(root)
+        try:
+            return remove_home(root_fd, name)
+        finally:
+            os.close(root_fd)
+    die("action is outside the LAB storage allowlist")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

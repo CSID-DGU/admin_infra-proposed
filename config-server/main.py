@@ -197,6 +197,23 @@ def _resolve_api_maintenance(env=None):
 
 
 API_MAINTENANCE = _resolve_api_maintenance()
+
+
+def _resolve_api_canary_only(env=None):
+    """Phase 7-B에서 명시적인 canary header 하나만 쓰기를 열도록 한다."""
+    env = os.environ if env is None else env
+    raw = (env.get("CONFIG_API_CANARY_ONLY") or "false").strip().lower()
+    if raw not in ("true", "false"):
+        raise SystemExit(f"CONFIG_API_CANARY_ONLY must be true or false, got {raw!r}")
+    enabled = raw == "true"
+    token = env.get("CONFIG_API_CANARY_TOKEN", "")
+    if enabled and not token:
+        raise SystemExit("CONFIG_API_CANARY_TOKEN is required when CONFIG_API_CANARY_ONLY=true")
+    return enabled
+
+
+API_CANARY_ONLY = _resolve_api_canary_only()
+API_CANARY_TOKEN = os.getenv("CONFIG_API_CANARY_TOKEN", "")
 # 실험 스택은 AD·Kerberos, NAS 홈, farm keytab을 운영과 같이 쓰고 이것들은 이름으로 식별된다.
 # 접두어를 주면 그 접두어로 시작하지 않는 이름은 받지 않아, 운영 계정을 덮어쓰거나 지우지 못하게 한다.
 # 비워 두면(운영) 제한 없음.
@@ -286,6 +303,30 @@ def _reject_mutating_request_in_maintenance_mode():
 
 
 @app.before_request
+def _require_phase7b_canary_token_for_mutations():
+    """Canary revision에서는 일반 Admin BE 토큰만으로 쓰기를 열지 않는다.
+
+    활성화 workflow가 가진 별도 일회성 Secret header가 일치하는 요청만 통과시켜,
+    canary 검증 중 기존 Admin BE가 LAB 쓰기를 조기에 시작하지 못하게 한다.
+    """
+    if not API_CANARY_ONLY or request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+        return None
+    sent = request.headers.get("X-Activation-Canary-Token", "").encode(
+        "utf-8", "surrogateescape"
+    )
+    if not hmac.compare_digest(sent, API_CANARY_TOKEN.encode("utf-8")):
+        app.logger.warning("[CANARY_ONLY] canary header 없음 또는 불일치: path=%s", request.path)
+        response = jsonify(infra_error(
+            "CHECK_API_MODE", "CONFIG_API_CANARY_ONLY",
+            "Phase 7-B canary 검증 요청만 허용됩니다",
+        ))
+        response.status_code = 403
+        response.headers["X-Config-Canary-Only"] = "true"
+        return response
+    return None
+
+
+@app.before_request
 def _enforce_account_prefix():
     if not ACCOUNT_PREFIX or request.method not in ("POST", "PUT", "DELETE"):
         return None
@@ -363,11 +404,13 @@ app.config.from_mapping({
     # 클러스터 노드 keytab/timer 자동 배포용 SSH. FARM_*는 기존 배포 호환용 fallback이다.
     "INFRA_SSH_USER": _env_with_farm_fallback("INFRA_SSH_USER", "FARM_SSH_USER"),
     "INFRA_SSH_KEY_PATH": _env_with_farm_fallback("INFRA_SSH_KEY_PATH", "FARM_SSH_KEY_PATH"),
+    "INFRA_SSH_COMMAND_PROFILE": os.getenv("INFRA_SSH_COMMAND_PROFILE", "").strip(),
     "INFRA_NODES": json.loads(_env_with_farm_fallback("INFRA_NODES_JSON", "FARM_NODES_JSON", "[]")),
 
     # AD 계정 생성/삭제용 SSH. DC는 클러스터별 values가 독립적으로 지정한다.
     "INFRA_AD_SSH_USER": _env_with_farm_fallback("INFRA_AD_SSH_USER", "FARM_AD_SSH_USER"),
     "INFRA_AD_SSH_KEY_PATH": _env_with_farm_fallback("INFRA_AD_SSH_KEY_PATH", "FARM_AD_SSH_KEY_PATH"),
+    "INFRA_AD_SSH_COMMAND_PROFILE": os.getenv("INFRA_AD_SSH_COMMAND_PROFILE", "").strip(),
     "INFRA_AD_DC_NODES": json.loads(_env_with_farm_fallback(
         "INFRA_AD_DC_NODES_JSON", "FARM_AD_DC_NODES_JSON", "[]")),
 
@@ -422,6 +465,24 @@ def _infra_nodes() -> list:
     return _infra_setting("NODES") or []
 
 
+_REMOTE_COMMAND_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+
+
+def _profiled_remote_command(profile_name: str, remote_command: str) -> str:
+    """forced-command helper가 LAB/FARM 요청 계약을 혼동하지 않게 profile을 앞에 붙인다.
+
+    기존 FARM은 profile이 비어 있어 wire format이 바뀌지 않는다. LAB은 chart가 세 개의
+    전용 profile을 강제하고, 런타임에서도 임의의 셸 fragment가 profile 자리에 오지 못하게
+    DNS-label 형태만 허용한다.
+    """
+    profile = (_infra_setting(profile_name) or "").strip()
+    if not profile:
+        return remote_command
+    if not _REMOTE_COMMAND_PROFILE_RE.fullmatch(profile):
+        raise RuntimeError(f"invalid remote command profile for INFRA_{profile_name}")
+    return f"{profile} {remote_command}"
+
+
 @app.route("/health", methods=["GET"])
 def health():
     """
@@ -446,7 +507,8 @@ def health():
     # Redis가 사라지자 그 조회가 17초씩 걸려 준비 상태 점검이 계속 실패했고, 설치가 대기 한도
     # 10분을 채우고 중단됐다. 부가 정보는 /health/details 로 옮겼다.
     return jsonify(status="OK", run_mode=VERIFY_MODE, cluster_id=CLUSTER_ID,
-                   read_only=API_READ_ONLY, maintenance=API_MAINTENANCE), 200
+                   read_only=API_READ_ONLY, maintenance=API_MAINTENANCE,
+                   canary_only=API_CANARY_ONLY), 200
 
 
 @app.route("/health/details", methods=["GET"])
@@ -472,6 +534,7 @@ def health_details():
     # 부가 저장소를 조회하므로 저장소가 멈추면 이 경로도 함께 느려진다. 준비 상태 점검에는 쓰지 않는다.
     return jsonify(status="OK", run_mode=VERIFY_MODE, cluster_id=CLUSTER_ID,
                    read_only=API_READ_ONLY, maintenance=API_MAINTENANCE,
+                   canary_only=API_CANARY_ONLY,
                    oplog_write_failures=write_failure_count()), 200
 
 def _reject_farm_only_operation(kind: str):
@@ -800,7 +863,7 @@ def _farm_ad_ssh(remote_command: str, stdin_data: str = "", timeout: float = 30)
                "-o", "ConnectTimeout=10",
                "-p", str(node["port"]),
                f"{_infra_setting('AD_SSH_USER')}@{node['host']}",
-               remote_command]
+               _profiled_remote_command("AD_SSH_COMMAND_PROFILE", remote_command)]
         try:
             result = subprocess.run(cmd, input=stdin_data, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired as e:
@@ -946,7 +1009,7 @@ def _farm_ssh(host: str, port: str, remote_command: str, stdin_data: str = "") -
            "-o", "ConnectTimeout=10",
            "-p", str(port),
            f"{_infra_setting('SSH_USER')}@{host}",
-           remote_command]
+           _profiled_remote_command("SSH_COMMAND_PROFILE", remote_command)]
 
     result = None
     last_error = None
@@ -1158,7 +1221,20 @@ def _remove_krb5_from_all_farms(username: str) -> None:
 # 노드가 마운트하는 경로. 노드 스크립트의 MOUNT_ROOT 와 같아야 하며, 노드가 답한 경로가 이 값과 다르면 Pod 를
 # 만들지 않는다. /run 아래라 노드가 재부팅하면 경로가 사라지고, hostPath(type: Directory)로 받는 Pod 는 그때
 # 시작되지 않는다 — 마운트 없는 빈 디렉터리를 /home 으로 받는 일이 없다.
-POD_NFS_MOUNT_ROOT = "/run/provi/nfs"
+def _resolve_pod_nfs_mount_root(env=None) -> str:
+    env = os.environ if env is None else env
+    raw = (env.get("POD_NFS_MOUNT_ROOT") or "/run/provi/nfs").strip()
+    normalized = os.path.normpath(raw)
+    if not raw.startswith("/") or normalized != raw or raw == "/":
+        raise SystemExit(f"POD_NFS_MOUNT_ROOT must be a normalized absolute path, got {raw!r}")
+    if CLUSTER_ID == "LAB" and (
+        raw == "/run/provi/nfs" or not raw.startswith("/run/provi/lab-")
+    ):
+        raise SystemExit("LAB POD_NFS_MOUNT_ROOT must use a dedicated /run/provi/lab-* root")
+    return raw
+
+
+POD_NFS_MOUNT_ROOT = _resolve_pod_nfs_mount_root()
 # Pod 삭제를 요청한 뒤 컨테이너가 끝날 때까지 노드는 "아직 사용 중"(busy)이라고 답한다. 사용자 컨테이너는 종료
 # 신호를 받고 끝나기까지 유예 시간 30초를 다 쓰는 일이 많아 그보다 길게 기다린다. 그 뒤에도 busy 면 그대로 두고
 # krb5-reconcile(reconcile_pod_nfs)이 다시 지운다.

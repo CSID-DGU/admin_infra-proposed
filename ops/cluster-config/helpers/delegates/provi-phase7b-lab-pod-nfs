@@ -1,0 +1,742 @@
+#!/usr/bin/env python3
+"""/usr/local/sbin/provi-phase7b-lab-pod-nfs — LAB 노드에서 Pod 하나에 독립 NFS client 를 만들어 주고 지운다. root 로만 실행한다.
+
+왜 필요한가
+  노드가 NAS 를 한 번 마운트한 것을 그 노드의 Pod 가 모두 함께 쓰면, 한 Pod 의 대량 쓰기가 같은 TCP 연결을 쓰는
+  다른 Pod 의 요청을 밀어낸다. 리눅스의 NFS client 는 네트워크 네임스페이스(netns)마다 따로 생기므로, Pod 마다
+  netns 를 하나 만들고 그 안에서 NAS 를 마운트하면 Pod 마다 NFS client 와 TCP 연결이 따로 생긴다.
+
+명령
+  attach --namespace NS --pod POD --user USER --uid UID
+      Pod 전용 netns 를 만들고 그 안에서 NAS 를 마운트한다. 이미 만들어져 있으면 그대로 성공한다.
+      출력: nfs_state=ready path=/run/provi/nfs/<NS>/<POD> slot=<번호> reused=<0|1>
+  detach --namespace NS --pod POD [--min-age 초]
+      마운트를 해제하고 netns 등을 지운다. 아직 쓰는 프로세스나 TCP 연결이 있으면 아무것도 지우지 않는다.
+      --min-age 를 주면 마지막 attach 뒤 그 시간이 지나지 않은 것은 지우지 않는다. Pod 가 없는 것을 골라 지우는
+      정리 작업이 쓴다 — attach 는 Pod 를 만들기 직전에 불리므로, 방금 attach 한 것은 Pod 가 곧 생길 것이다.
+      출력: nfs_state=removed | nfs_state=absent | nfs_state=busy reason=<이유>
+  list
+      이 노드에 만들어져 있는 것을 한 줄에 하나씩 출력한다.
+  reconnect --namespace NS --pod POD
+      이 Pod 의 NFS client 가 NAS 와 맺은 TCP 연결만 끊는다. 마운트·netns·rpc.gssd 는 그대로 두므로 Pod 는 계속
+      떠 있고 열어 둔 파일도 그대로다. 연결이 끊기면 커널이 스스로 다시 연결하고, 응답을 받지 못한 요청을 모두
+      다시 보낸다. NFS 요청이 응답을 기다리며 멈췄는데 커널이 다시 보내지 않을 때 쓴다 — NFSv4 는 TCP 연결이
+      살아 있는 동안 요청을 다시 보내지 않는다(예: Ubuntu 커널 버그 #2173036, 요청을 보낸 뒤 응답이 오기 전에
+      Kerberos 인증 정보가 만료되면 커널이 응답을 버리고 끝없이 기다린다).
+      출력: nfs_state=reconnected closed=<끊은 연결 수> sec=<다시 연결되기까지 걸린 초>
+            nfs_state=reconnecting closed=<끊은 연결 수> waited=<기다린 초>   (종료 코드 75)
+      reconnecting 은 기다리는 동안 다시 연결되지 않았다는 뜻이다. NAS 에 닿지 않거나, 보낼 요청이 없어 아직
+      연결하지 않은 것이다. 커널은 요청이 생기면 다시 연결하므로 더 할 일은 없다.
+
+종료 코드
+  0  성공(removed·absent 포함)      75  아직 사용 중(busy) — 나중에 다시 부르면 된다
+  1  실패                           2   인자 오류
+
+Pod 하나에 만드는 것(번호 NNN 은 노드 안에서 0~255 중 하나)
+  netns provi-nNNN, 가상 네트워크 장치 pvhNNN(노드 쪽)·pvpNNN(netns 쪽), 주소 169.254.252.0/22 안의 /30 한 묶음,
+  방화벽 체인 PROVI-NNNN(nat)·PROVI-FNNN(filter), rpc_pipefs /run/provi/pipefs/nNNN,
+  systemd 유닛 provi-pod-gssd-NNN(rpc.gssd), 마운트 /run/provi/nfs/<NS>/<POD>, 기록 /var/lib/provi-phase7b-lab-pod-nfs/<NS>/<POD>.json
+
+지울 때의 조건(2026-11-10 farm7 시험에서 정함)
+  NAS 가 응답하지 않는 동안 netns 를 먼저 지우면 NFS client 가 네트워크 없이 남아 복구할 수 없다. netns 를 남겨
+  두면 NAS 가 돌아왔을 때 스스로 복구된다. 그래서 (1) 이 마운트를 잡은 프로세스가 없고 (2) 마운트 해제가 정상으로
+  끝나고 (3) netns 에서 NAS 로 가는 TCP 연결이 없을 때만 지운다. 강제 해제(umount -f, -l)는 쓰지 않는다.
+  rpc.gssd 는 마지막까지 살려 둔다 — 먼저 끄면 남은 요청이 인증을 기다리며 멈춘다.
+
+재부팅
+  netns·마운트·방화벽 규칙은 재부팅하면 사라진다. 기록에 적어 둔 부팅 ID 가 지금과 다르면 그 기록은 지운다.
+  다시 만들지는 않는다 — 사용자 Pod 는 재시작 정책이 Never 라 재부팅 뒤 스스로 다시 뜨지 않고, 재시작 작업이
+  attach 를 다시 부른다.
+"""
+import argparse
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import syslog
+import time
+
+CONFIG_FILE = "/etc/provi/phase7b-lab-pod-nfs.json"
+
+
+def load_lab_config():
+    st = os.stat(CONFIG_FILE, follow_symlinks=False)
+    if st.st_uid != 0 or (st.st_mode & 0o777) != 0o644 or st.st_nlink != 1:
+        raise SystemExit("unsafe LAB pod NFS config metadata")
+    with open(CONFIG_FILE, encoding="utf-8") as handle:
+        data = json.load(handle)
+    required = {"runRoot", "nasHost", "nasExport", "nasNetwork", "mountOptions"}
+    if set(data) != required:
+        raise SystemExit("invalid LAB pod NFS config keys")
+    if not data["runRoot"].startswith("/run/provi/lab-") or data["runRoot"] == "/run/provi/nfs":
+        raise SystemExit("unsafe LAB pod NFS run root")
+    if not data["nasExport"].startswith("/294t/"):
+        raise SystemExit("unsafe LAB NAS export")
+    ipaddress.ip_network(data["nasNetwork"])
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", data["nasHost"]):
+        raise SystemExit("unsafe LAB NAS host")
+    if "sec=krb5" not in data["mountOptions"].split(","):
+        raise SystemExit("LAB mount options must require sec=krb5")
+    return data
+
+
+LAB_CONFIG = load_lab_config()
+
+STATE_DIR = "/var/lib/provi-phase7b-lab-pod-nfs"
+RUN_DIR = LAB_CONFIG["runRoot"]
+MOUNT_ROOT = RUN_DIR + "/mounts"
+PIPEFS_ROOT = RUN_DIR + "/pipefs"
+NETNS_DIR = "/run/netns"
+
+# 번호 하나가 /30 한 묶음(.1 노드 쪽, .2 netns 쪽)을 쓴다. 이 주소는 노드 밖으로 나가지 않으므로(SNAT) 모든 노드가
+# 같은 범위를 쓴다. 169.254.3.0/24 는 BMC 용 USB 네트워크 장치가 쓰고 있어 피한다.
+POOL = ipaddress.ip_network("169.254.252.0/22")
+SLOTS = 256
+
+NAS_HOST = LAB_CONFIG["nasHost"]
+NAS_EXPORT = LAB_CONFIG["nasExport"]
+# netns 에서 노드를 거쳐 나가게 할 대역. NAS 와 Kerberos 서버(AD)가 모두 이 대역에 있다.
+NAS_NET = LAB_CONFIG["nasNetwork"]
+NFS_PORT = "2049"
+# FARM 의 Synology NAS 는 NFSv4.1 + Kerberos 조합이 되지 않아 4.0 으로 고정한다. nconnect 는 1 이어야 한다 —
+# 연결이 여러 개면 한 연결이 늦어질 때 다른 연결의 요청이 앞서가 Kerberos 일련번호 범위를 벗어난다.
+MOUNT_OPTS = LAB_CONFIG["mountOptions"]
+# 연결 하나로 동시에 보내는 요청 수의 상한. NAS 는 Kerberos 일련번호가 최근 128개 범위 안인 요청만 받으므로 그보다
+# 작게 둔다(2026-11-09 farm7 실측: 64 로 두어도 100GiB 쓰기 속도 손실 없음). 이 값은 노드 전체 설정이고 마운트할
+# 때 한 번 읽히므로, 마운트 직전에 바꾸고 직후에 되돌린다.
+SLOT_SYSCTL = "sunrpc.tcp_max_slot_table_entries"
+SLOT_LIMIT = 64
+
+CCACHE_NAME = "krb5cc_ailab"
+MACHINE_KEYTAB = "/etc/krb5.keytab"
+GSSD_BIN = "/usr/sbin/rpc.gssd"
+
+MOUNT_TIMEOUT = 60
+UMOUNT_TIMEOUT = 20
+SOCKET_WAIT = 15
+# reconnect 가 다시 연결되기를 기다리는 한도. 보낼 요청이 없는 NFS client 는 임대 갱신(60초 간격) 때 다시 연결한다.
+RECONNECT_WAIT = 90
+SYSTEMD_TIMEOUT = 120
+# NFS client 식별 이름의 길이 한도(커널이 이보다 긴 부분을 잘라 쓴다).
+IDENTIFIER_MAX = 63
+
+EX_OK, EX_FAIL, EX_USAGE, EX_BUSY = 0, 1, 2, 75
+
+NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+
+
+class Busy(Exception):
+    """아직 쓰는 프로세스나 연결이 있어 지우지 않음."""
+
+
+class Failed(Exception):
+    """만들기·지우기가 실패함."""
+
+
+class System:
+    """노드에 하는 일을 한곳에 모은다. 테스트는 이 클래스를 가짜로 바꿔 끼운다."""
+
+    def run(self, argv, timeout=30, check=True, stdin=None):
+        started = time.monotonic()
+        try:
+            p = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout)
+            rc, out, err = p.returncode, p.stdout, p.stderr
+        except subprocess.TimeoutExpired as e:
+            rc, out, err = 124, e.stdout or "", f"timeout after {timeout}s"
+        self.log(f"run rc={rc} {time.monotonic() - started:.2f}s: {' '.join(argv)}" + (f" | {err.strip()[:200]}" if rc else ""))
+        if check and rc != 0:
+            raise Failed(f"{' '.join(argv)} → rc={rc}: {err.strip()[:300]}")
+        return rc, out, err
+
+    def log(self, message):
+        syslog.syslog(syslog.LOG_INFO, message)
+        print(f"provi-phase7b-lab-pod-nfs: {message}", file=sys.stderr, flush=True)
+
+    def boot_id(self):
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+
+    def hostname(self):
+        return socket.gethostname().split(".")[0].lower()
+
+    def resolve(self, host):
+        return socket.getaddrinfo(host, None, socket.AF_INET)[0][4][0]
+
+    def now(self):
+        return time.time()
+
+    def sleep(self, seconds):
+        time.sleep(seconds)
+
+    def exists(self, path):
+        return os.path.lexists(path)
+
+    def makedirs(self, path, mode):
+        os.makedirs(path, exist_ok=True)
+        os.chmod(path, mode)
+
+    def rmdir(self, path):
+        try:
+            os.rmdir(path)
+        except OSError:
+            pass
+
+    def read(self, path):
+        with open(path) as f:
+            return f.read()
+
+    def write(self, path, text):
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        tmp = f"{path}.tmp"
+        with open(tmp, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+
+    def remove(self, path):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+    def records(self):
+        """기록 파일 경로 목록."""
+        found = []
+        if not os.path.isdir(STATE_DIR):
+            return found
+        for namespace in sorted(os.listdir(STATE_DIR)):
+            directory = os.path.join(STATE_DIR, namespace)
+            if os.path.isdir(directory):
+                found += [os.path.join(directory, name) for name in sorted(os.listdir(directory)) if name.endswith(".json")]
+        return found
+
+    def lock(self):
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        handle = open(os.path.join(STATE_DIR, ".lock"), "w")
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        return handle
+
+    def mount_views(self):
+        """마운트 네임스페이스마다 하나씩 (네임스페이스 ID, 대표 pid, mountinfo 내용). 읽을 수 없는 pid 는 건너뛴다."""
+        seen, views = set(), []
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                ns = os.readlink(f"/proc/{name}/ns/mnt")
+                if ns in seen:
+                    continue
+                with open(f"/proc/{name}/mountinfo") as f:
+                    views.append((ns, int(name), f.read()))
+                seen.add(ns)
+            except OSError:
+                continue
+        return views
+
+    def own_mount_ns(self):
+        return os.readlink("/proc/self/ns/mnt")
+
+    def mountstats(self):
+        return self.read("/proc/self/mountstats")
+
+
+def names(slot):
+    base = int(POOL.network_address) + 4 * slot
+    tag = f"{slot:03d}"
+    return {
+        "netns": f"provi-n{tag}",
+        "host_if": f"pvh{tag}",
+        "peer_if": f"pvp{tag}",
+        "host_addr": str(ipaddress.ip_address(base + 1)),
+        "peer_addr": str(ipaddress.ip_address(base + 2)),
+        "nat_chain": f"PROVI-N{tag}",
+        "fwd_chain": f"PROVI-F{tag}",
+        "gssd_unit": f"provi-pod-gssd-{tag}",
+        "pipefs": f"{PIPEFS_ROOT}/n{tag}",
+    }
+
+
+def record_path(namespace, pod):
+    return os.path.join(STATE_DIR, namespace, f"{pod}.json")
+
+
+def mount_path(namespace, pod):
+    return os.path.join(MOUNT_ROOT, namespace, pod)
+
+
+def identifier(node, namespace, pod):
+    """NAS 가 이 NFS client 를 다른 client 와 구분하는 이름. 같은 노드의 다른 netns 와 겹치면 NAS 가 둘을 같은
+    client 로 다뤄 상태가 섞인다. 네임스페이스와 Pod 이름으로 만든 해시를 앞에 두어, 뒤가 잘려도 겹치지 않게 한다."""
+    digest = hashlib.sha1(f"{namespace}/{pod}".encode()).hexdigest()[:10]
+    return f"provi-{node}-{digest}-{pod}"[:IDENTIFIER_MAX]
+
+
+def in_netns(netns, *argv):
+    # ip netns exec 는 마운트 네임스페이스도 새로 만들어, 그 안에서 한 마운트가 노드에 보이지 않는다. 네트워크
+    # 네임스페이스만 바꾸는 nsenter 를 쓴다.
+    return ["nsenter", f"--net={NETNS_DIR}/{netns}", "--", *argv]
+
+
+class Tool:
+    def __init__(self, system=None):
+        self.sys = system or System()
+
+    # ---- 기록 ----
+    def load(self, path):
+        try:
+            return json.loads(self.sys.read(path))
+        except (OSError, ValueError):
+            return None
+
+    def save(self, record):
+        self.sys.write(record_path(record["namespace"], record["pod"]), json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+
+    def all_records(self):
+        out = []
+        for path in self.sys.records():
+            record = self.load(path)
+            if record:
+                out.append(record)
+        return out
+
+    def purge_previous_boot(self):
+        """재부팅 전에 만든 기록을 지운다. netns·마운트·방화벽 규칙은 재부팅으로 이미 사라졌다."""
+        current = self.sys.boot_id()
+        for path in self.sys.records():
+            record = self.load(path)
+            if record is None or record.get("boot_id") != current:
+                self.sys.log(f"재부팅 전 기록을 지움: {path}")
+                self.sys.remove(path)
+                self.sys.rmdir(os.path.dirname(path))
+
+    # ---- 관찰 ----
+    @staticmethod
+    def client_mounts(text, peer_addr):
+        """mountinfo 내용에서 이 netns 의 주소(clientaddr)로 맺은 NFS 마운트들. (마운트 지점, 노드를 따라가는가)
+        "노드를 따라간다"는 것은 노드의 마운트가 전파되어 보이기만 하는 것(전파 표시 master)으로, 노드에서 마운트를
+        해제하면 같이 사라진다. 노드의 systemd 서비스 여러 개와 node_exporter 가 이렇게 보인다(farm7 실측 16곳).
+        컨테이너가 hostPath 로 받은 마운트는 전파 표시가 없는 독립된 마운트라 노드에서 해제해도 남는다."""
+        # 주소 뒤에 숫자가 이어지면 다른 주소다(…252.2 와 …252.22).
+        mine = re.compile(rf"clientaddr={re.escape(peer_addr)}(?![0-9.])")
+        found = []
+        for line in text.splitlines():
+            if " nfs4 " not in line or not mine.search(line):
+                continue
+            fields = line.split()
+            optional = fields[6:fields.index("-")]
+            found.append((fields[4], any(tag.startswith("master:") for tag in optional)))
+        return found
+
+    def holders(self, record, after_umount=False):
+        """이 NFS client 의 마운트를 잡고 있는 곳. 노드의 마운트 지점 하나와, 그것을 따라가기만 하는 것은 세지
+        않는다 — 그것들은 detach 가 노드에서 해제하면 사라진다. 해제한 뒤(after_umount)에는 남아 있는 것을 모두
+        센다. 따라가던 것이라도 남았다면 그 네임스페이스에서 쓰는 중이라 NFS client 가 아직 살아 있다."""
+        own, target, found = self.sys.own_mount_ns(), record["path"], []
+        for ns, pid, text in self.sys.mount_views():
+            for where, follows in self.client_mounts(text, record["peer_addr"]):
+                if not after_umount and ((ns == own and where == target) or follows):
+                    continue
+                found.append(f"pid={pid}:{where}")
+        return found
+
+    def host_mounted(self, record):
+        own, target = self.sys.own_mount_ns(), record["path"]
+        for ns, _pid, text in self.sys.mount_views():
+            if ns == own:
+                return target in [where for where, _follows in self.client_mounts(text, record["peer_addr"])]
+        return False
+
+    def netns_exists(self, netns):
+        return self.sys.exists(f"{NETNS_DIR}/{netns}")
+
+    def sockets(self, record):
+        """netns 에서 NAS 의 NFS 포트로 가는 TCP 연결 수. 다시 연결하려는 중(SYN-SENT)인 것도 센다 — 그 NFS client 가
+        아직 살아 있다는 뜻이다. rpc.gssd 가 Kerberos 서버와 맺는 연결은 세지 않는다."""
+        if not self.netns_exists(record["netns"]):
+            return 0
+        _, out, _ = self.sys.run(in_netns(record["netns"], "ss", "-Htn", "dst", f"{record['nas_ip']}:{NFS_PORT}"), check=False)
+        return len([line for line in out.splitlines() if line.strip()])
+
+    def gssd_active(self, unit):
+        rc, out, _ = self.sys.run(["systemctl", "is-active", unit], check=False)
+        return rc == 0 and out.strip() == "active"
+
+    def start_gssd(self, r):
+        """이 netns 전용 rpc.gssd 를 systemd 유닛으로 띄운다. 죽으면 systemd 가 다시 띄운다 — 꺼진 채로 두면
+        Kerberos 인증을 새로 받아야 할 때(티켓 갱신 뒤) 그 Pod 의 NFS 요청이 멈춘다."""
+        sysd = self.sys
+        sysd.run(["systemctl", "reset-failed", r["gssd_unit"]], timeout=SYSTEMD_TIMEOUT, check=False)
+        sysd.run(["systemd-run", "--quiet", f"--unit={r['gssd_unit']}",
+                  f"--description=provi NFS gssd for {r['namespace']}/{r['pod']}",
+                  "--property=Restart=on-failure", "--property=RestartSec=3",
+                  *in_netns(r["netns"], GSSD_BIN, "-f", "-M", "-p", r["pipefs"], "-d", f"/run/user/{r['uid']}", "-k", MACHINE_KEYTAB)],
+                 timeout=SYSTEMD_TIMEOUT)
+        for _ in range(20):
+            if self.gssd_active(r["gssd_unit"]):
+                return
+            sysd.sleep(0.5)
+        raise Failed(f"{r['gssd_unit']} 가 뜨지 않음")
+
+    def reusable(self, record):
+        """이미 만들어진 것을 그대로 써도 되는가. 마운트와 netns 가 살아 있으면 된다. rpc.gssd 가 꺼져 있으면 다시 띄운다."""
+        if not (self.host_mounted(record) and self.netns_exists(record["netns"])):
+            return False
+        if not self.gssd_active(record["gssd_unit"]):
+            self.sys.log(f"{record['gssd_unit']} 가 꺼져 있어 다시 띄움")
+            if self.sys.run(["systemctl", "restart", record["gssd_unit"]], timeout=SYSTEMD_TIMEOUT, check=False)[0] != 0:
+                self.start_gssd(record)
+        return True
+
+    def uplink(self):
+        """NAS 로 나가는 노드의 네트워크 장치 이름과 그 장치의 주소. 노드마다 다르다(eno2 또는 eno1np0)."""
+        nas_ip = self.sys.resolve(NAS_HOST)
+        if ipaddress.ip_address(nas_ip) not in ipaddress.ip_network(NAS_NET):
+            raise Failed(f"{NAS_HOST} 의 주소 {nas_ip} 가 {NAS_NET} 밖이다")
+        _, out, _ = self.sys.run(["ip", "-o", "route", "get", nas_ip])
+        dev = re.search(r"\bdev (\S+)", out)
+        src = re.search(r"\bsrc (\S+)", out)
+        if not dev or not src:
+            raise Failed(f"NAS 로 가는 경로를 읽지 못함: {out.strip()[:200]}")
+        return nas_ip, dev.group(1), src.group(1)
+
+    def free_slot(self, taken):
+        """기록에 없고, 같은 이름·주소를 쓰는 것이 노드에 없는 가장 작은 번호."""
+        _, addrs, _ = self.sys.run(["ip", "-o", "-4", "addr", "show"])
+        for slot in range(SLOTS):
+            n = names(slot)
+            if slot in taken or self.netns_exists(n["netns"]) or self.sys.exists(f"/sys/class/net/{n['host_if']}"):
+                continue
+            if f" {n['host_addr']}/" in addrs or f" {n['peer_addr']}/" in addrs:
+                continue
+            return slot
+        raise Failed(f"빈 번호가 없음(노드당 {SLOTS}개)")
+
+    # ---- 만들기 ----
+    def attach(self, namespace, pod, user, uid):
+        handle = self.sys.lock()
+        try:
+            self.purge_previous_boot()
+            record = self.load(record_path(namespace, pod))
+            if record:
+                if (record["user"], record["uid"]) != (user, uid):
+                    raise Failed(f"같은 Pod 이름의 기록이 다른 계정의 것이다: {record['user']}({record['uid']})")
+                # 지우려다 "아직 사용 중"으로 미뤄 둔 것(detach-pending)도 마운트가 살아 있으면 다시 쓴다 — 같은 Pod 를
+                # 다시 만들라는 요청이 미뤄 둔 지우기보다 뒤에 온 것이다.
+                if record["phase"] in ("ready", "detach-pending") and self.reusable(record):
+                    record.update(phase="ready", busy_reason=None, busy_at=None, attached_at=int(self.sys.now()))
+                    self.save(record)
+                    return self.ready(record, reused=1)
+                # 만들다 멈췄거나 일부가 사라진 상태다. 남은 것을 지우고 새로 만든다(쓰는 중이면 여기서 멈춘다).
+                self.sys.log(f"기록은 있는데 온전하지 않음(phase={record['phase']}) — 지우고 새로 만듦")
+                self.teardown(record)
+            return self.ready(self.create(namespace, pod, user, uid), reused=0)
+        finally:
+            handle.close()
+
+    def ready(self, record, reused):
+        print(f"nfs_state=ready path={record['path']} slot={record['slot']} reused={reused}", flush=True)
+        return EX_OK
+
+    def create(self, namespace, pod, user, uid):
+        sysd, node = self.sys, self.sys.hostname()
+        ccache = f"/run/user/{uid}/{CCACHE_NAME}"
+        if sysd.run(["klist", "-s", "-c", ccache], check=False)[0] != 0:
+            raise Failed(f"{user} 의 Kerberos 티켓이 없음({ccache}) — deploy 를 먼저 해야 한다")
+        nas_ip, uplink_if, node_ip = self.uplink()
+        slot = self.free_slot({r["slot"] for r in self.all_records()})
+        n = names(slot)
+        record = {
+            "namespace": namespace, "pod": pod, "user": user, "uid": uid, "slot": slot, **n,
+            "path": mount_path(namespace, pod), "identifier": identifier(node, namespace, pod),
+            "nas_ip": nas_ip, "uplink_if": uplink_if, "node_ip": node_ip,
+            "boot_id": sysd.boot_id(), "created_at": int(sysd.now()), "attached_at": int(sysd.now()),
+            "phase": "creating",
+        }
+        # 만들다 멈춰도 어느 번호를 쓰고 있었는지 남도록 먼저 적는다.
+        self.save(record)
+        try:
+            self.build(record)
+        except Exception as error:
+            sysd.log(f"만들기 실패 — 만든 것을 되돌림: {error}")
+            try:
+                self.teardown(record)
+            except Exception as undo_error:
+                sysd.log(f"되돌리기도 끝내지 못함(기록을 남김): {undo_error}")
+            raise
+        record["phase"] = "ready"
+        self.save(record)
+        return record
+
+    def build(self, r):
+        sysd, netns = self.sys, r["netns"]
+        host_if, peer_if, host_addr, peer_addr = r["host_if"], r["peer_if"], r["host_addr"], r["peer_addr"]
+
+        # 1) 디렉터리. 위쪽은 지나갈 수만 있게(711), 마운트 지점은 000 — 마운트가 없을 때 Pod 사용자가 노드의 빈
+        #    디렉터리에 쓰는 일을 막는다. /run 아래라 재부팅하면 경로 자체가 사라져, hostPath(type: Directory)로
+        #    받는 Pod 는 마운트가 없으면 시작되지 않는다.
+        for path in (RUN_DIR, MOUNT_ROOT, os.path.dirname(r["path"])):
+            sysd.makedirs(path, 0o711)
+        sysd.makedirs(PIPEFS_ROOT, 0o700)
+        sysd.makedirs(r["pipefs"], 0o700)
+        sysd.makedirs(r["path"], 0o000)
+
+        # 2) netns 와 NFS client 식별 이름. 이름은 그 netns 에서 NFS client 가 처음 만들어지기 전에만 정할 수 있다.
+        sysd.run(["ip", "netns", "add", netns])
+        sysd.run(in_netns(netns, "unshare", "--mount", "--propagation", "private", "--", "sh", "-c",
+                          f"mount -t sysfs sysfs /sys && printf %s '{r['identifier']}' > /sys/fs/nfs/net/nfs_client/identifier"))
+
+        # 3) netns 와 노드를 잇는 가상 네트워크 장치 한 쌍. 새 netns 에는 장치가 없어 이것이 유일한 통로다.
+        sysd.run(["ip", "link", "add", host_if, "type", "veth", "peer", "name", peer_if])
+        sysd.run(["nmcli", "device", "set", host_if, "managed", "no"], check=False)   # NetworkManager 가 건드리지 않게
+        sysd.run(["ip", "link", "set", "dev", host_if, "alias", f"provi:{r['namespace']}/{r['pod']}"])
+        sysd.run(["ip", "link", "set", peer_if, "netns", netns])
+        sysd.run(["ip", "addr", "add", f"{host_addr}/30", "dev", host_if])
+        sysd.run(["ip", "link", "set", host_if, "up"])
+        sysd.run(in_netns(netns, "ip", "addr", "add", f"{peer_addr}/30", "dev", peer_if))
+        sysd.run(in_netns(netns, "ip", "link", "set", "lo", "up"))
+        sysd.run(in_netns(netns, "ip", "link", "set", peer_if, "up"))
+        sysd.run(in_netns(netns, "ip", "route", "add", NAS_NET, "via", host_addr))
+
+        # 4) 방화벽. NAS 는 노드 주소만 알므로 netns 에서 나가는 주소를 노드 주소로 바꾼다(SNAT). 전달 기본 정책이
+        #    차단(DROP)인 노드가 있어 허용 규칙을 항상 넣는다.
+        ipt = ["iptables", "-w"]
+        sysd.run(ipt + ["-t", "nat", "-N", r["nat_chain"]])
+        sysd.run(ipt + ["-t", "nat", "-A", r["nat_chain"], "-s", f"{peer_addr}/32", "-d", NAS_NET, "-o", r["uplink_if"],
+                        "-j", "SNAT", "--to-source", r["node_ip"]])
+        sysd.run(ipt + ["-t", "nat", "-I", "POSTROUTING", "1", "-s", f"{peer_addr}/32", "-j", r["nat_chain"]])
+        sysd.run(ipt + ["-N", r["fwd_chain"]])
+        sysd.run(ipt + ["-A", r["fwd_chain"], "-i", host_if, "-s", f"{peer_addr}/32", "-d", NAS_NET, "-j", "ACCEPT"])
+        sysd.run(ipt + ["-A", r["fwd_chain"], "-o", host_if, "-d", f"{peer_addr}/32", "-m", "conntrack",
+                        "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
+        sysd.run(ipt + ["-I", "FORWARD", "1", "-i", host_if, "-j", r["fwd_chain"]])
+        sysd.run(ipt + ["-I", "FORWARD", "1", "-o", host_if, "-j", r["fwd_chain"]])
+        sysd.run(in_netns(netns, "ping", "-c1", "-W2", r["nas_ip"]))
+
+        # 5) 이 netns 전용 rpc_pipefs 와 rpc.gssd. 커널의 NFS client 는 Kerberos 인증을 rpc.gssd 에 맡기는데, 노드의
+        #    rpc.gssd 는 다른 netns 의 요청을 받지 못한다. 사용자 티켓은 노드에 배포된 /run/user/<uid> 의 것을 쓴다.
+        sysd.run(in_netns(netns, "mount", "-t", "rpc_pipefs", "sunrpc", r["pipefs"]))
+        self.start_gssd(r)
+
+        # 6) 마운트. 요청 수 상한은 마운트하는 순간의 노드 설정값이 그 연결에 고정된다.
+        _, before, _ = sysd.run(["sysctl", "-n", SLOT_SYSCTL])
+        before = before.strip()
+        sysd.run(["sysctl", "-q", "-w", f"{SLOT_SYSCTL}={SLOT_LIMIT}"])
+        try:
+            sysd.run(in_netns(netns, "mount", "-t", "nfs4", "-o", MOUNT_OPTS, f"{NAS_HOST}:{NAS_EXPORT}", r["path"]),
+                     timeout=MOUNT_TIMEOUT)
+        finally:
+            sysd.run(["sysctl", "-q", "-w", f"{SLOT_SYSCTL}={before}"], check=False)
+
+        # 7) 확인. 마운트가 이 netns 의 주소로 맺어졌는지 본다 — 노드의 NFS client 로 붙었다면 나누는 의미가 없다.
+        if not self.host_mounted(r):
+            raise Failed(f"마운트가 {r['peer_addr']} 주소로 보이지 않음: {r['path']}")
+        count = self.sockets(r)
+        if count != 1:
+            raise Failed(f"netns 에서 NAS 로 가는 TCP 연결이 1개가 아님: {count}")
+
+    # ---- 지우기 ----
+    def detach(self, namespace, pod, min_age=0):
+        handle = self.sys.lock()
+        try:
+            self.purge_previous_boot()
+            record = self.load(record_path(namespace, pod))
+            if not record:
+                print("nfs_state=absent", flush=True)
+                return EX_OK
+            age = int(self.sys.now()) - record.get("attached_at", record["created_at"])
+            if age < min_age:
+                # 기록은 그대로 둔다. 지우기를 미뤄 둔 것(detach-pending)으로 바꾸지도 않는다.
+                print(f"nfs_state=busy reason=attached_{age}s_ago", flush=True)
+                return EX_BUSY
+            try:
+                self.teardown(record)
+            except Busy as busy:
+                record.update(phase="detach-pending", busy_reason=str(busy), busy_at=int(self.sys.now()))
+                self.save(record)
+                print(f"nfs_state=busy reason={str(busy).replace(' ', '_')}", flush=True)
+                return EX_BUSY
+            print("nfs_state=removed", flush=True)
+            return EX_OK
+        finally:
+            handle.close()
+
+    def teardown(self, r):
+        """남아 있는 것만 지운다. 조건이 맞지 않으면 아무것도 지우지 않고 Busy 를 올린다."""
+        sysd, netns = self.sys, r["netns"]
+        held = self.holders(r)
+        if held:
+            raise Busy(f"holders={len(held)}({','.join(held[:3])})")
+        if self.host_mounted(r):
+            rc, _, err = sysd.run(["umount", r["path"]], timeout=UMOUNT_TIMEOUT, check=False)
+            if rc != 0:
+                raise Busy(f"umount_rc={rc}({err.strip()[:80]})")
+        held = self.holders(r, after_umount=True)
+        if held:
+            raise Busy(f"holders_after_umount={len(held)}({','.join(held[:3])})")
+        # 마운트를 해제해도 NFS client 가 남은 요청을 보내는 동안에는 연결이 살아 있다. 그동안 netns 를 지우면
+        # 그 client 는 네트워크 없이 남는다.
+        waited, count = 0.0, self.sockets(r)
+        while count and waited < SOCKET_WAIT:
+            sysd.sleep(1.0)
+            waited += 1.0
+            count = self.sockets(r)
+        if count:
+            raise Busy(f"tcp={count}")
+
+        sysd.run(["systemctl", "stop", r["gssd_unit"]], timeout=SYSTEMD_TIMEOUT, check=False)
+        sysd.run(["systemctl", "reset-failed", r["gssd_unit"]], timeout=SYSTEMD_TIMEOUT, check=False)
+        sysd.run(["umount", r["pipefs"]], check=False)
+        ipt = ["iptables", "-w"]
+        sysd.run(ipt + ["-D", "FORWARD", "-i", r["host_if"], "-j", r["fwd_chain"]], check=False)
+        sysd.run(ipt + ["-D", "FORWARD", "-o", r["host_if"], "-j", r["fwd_chain"]], check=False)
+        sysd.run(ipt + ["-F", r["fwd_chain"]], check=False)
+        sysd.run(ipt + ["-X", r["fwd_chain"]], check=False)
+        sysd.run(ipt + ["-t", "nat", "-D", "POSTROUTING", "-s", f"{r['peer_addr']}/32", "-j", r["nat_chain"]], check=False)
+        sysd.run(ipt + ["-t", "nat", "-F", r["nat_chain"]], check=False)
+        sysd.run(ipt + ["-t", "nat", "-X", r["nat_chain"]], check=False)
+        sysd.run(["ip", "link", "del", r["host_if"]], check=False)
+        if self.netns_exists(netns):
+            sysd.run(["ip", "netns", "del", netns], check=False)
+        sysd.rmdir(r["path"])
+        sysd.rmdir(os.path.dirname(r["path"]))
+        sysd.rmdir(r["pipefs"])
+        left = self.leftovers(r)
+        if left:
+            raise Failed(f"지운 뒤에도 남음: {', '.join(left)}")
+        path = record_path(r["namespace"], r["pod"])
+        sysd.remove(path)
+        sysd.rmdir(os.path.dirname(path))
+
+    def leftovers(self, r):
+        left = []
+        if self.netns_exists(r["netns"]):
+            left.append(f"netns {r['netns']}")
+        if self.sys.exists(f"/sys/class/net/{r['host_if']}"):
+            left.append(f"장치 {r['host_if']}")
+        if self.sys.exists(r["path"]):
+            left.append(f"디렉터리 {r['path']}")
+        if self.gssd_active(r["gssd_unit"]):
+            left.append(f"유닛 {r['gssd_unit']}")
+        return left
+
+    # ---- 다시 연결 ----
+    def established(self, record):
+        """netns 에서 NAS 의 NFS 포트로 맺어져 있는 TCP 연결의 이쪽 포트 번호들."""
+        _, out, _ = self.sys.run(in_netns(record["netns"], "ss", "-Htn", "state", "established",
+                                          "dst", f"{record['nas_ip']}:{NFS_PORT}"), check=False)
+        return re.findall(rf"{re.escape(record['peer_addr'])}:(\d+)\s", out)
+
+    def connects(self, record):
+        """이 마운트가 지금까지 NAS 에 TCP 연결을 맺은 횟수(커널의 마운트 통계). 마운트가 노드에 보이지 않으면 None.
+        다시 연결할 때 커널이 같은 포트 번호를 다시 쓰므로, 다시 연결됐는지는 포트 번호가 아니라 이 횟수로 안다."""
+        inside = False
+        for line in self.sys.mountstats().splitlines():
+            if line.startswith("device "):
+                inside = f" mounted on {record['path']} with fstype nfs4" in line
+            elif inside and line.strip().startswith("xprt:"):
+                return int(line.split()[4])
+        return None
+
+    def reconnect(self, namespace, pod):
+        handle = self.sys.lock()
+        try:
+            self.purge_previous_boot()
+            record = self.load(record_path(namespace, pod))
+            if not record or not self.netns_exists(record["netns"]):
+                raise Failed(f"{namespace}/{pod} 의 NFS client 가 이 노드에 없음")
+            closed, count = len(self.established(record)), self.connects(record)
+            # 연결만 끊는다. 이 netns 에서 NAS 의 NFS 포트로 가는 연결은 이 Pod 의 NFS client 것뿐이다.
+            self.sys.run(in_netns(record["netns"], "ss", "-HKtn", "state", "established",
+                                  "dst", f"{record['nas_ip']}:{NFS_PORT}"))
+        finally:
+            handle.close()
+        # 다시 연결되기를 기다리는 동안에는 잠금을 쥐지 않는다(다른 Pod 의 attach·detach 를 막지 않게).
+        waited = 0.0
+        while waited < RECONNECT_WAIT:
+            self.sys.sleep(1.0)
+            waited += 1.0
+            now = self.connects(record)
+            if self.established(record) and (count is None or now is None or now > count):
+                print(f"nfs_state=reconnected closed={closed} sec={int(waited)}", flush=True)
+                return EX_OK
+        print(f"nfs_state=reconnecting closed={closed} waited={int(waited)}", flush=True)
+        return EX_BUSY
+
+    # ---- 목록 ----
+    def list(self):
+        handle = self.sys.lock()
+        try:
+            self.purge_previous_boot()
+            for r in sorted(self.all_records(), key=lambda r: r["slot"]):
+                print(f"{r['namespace']} {r['pod']} user={r['user']} uid={r['uid']} slot={r['slot']} phase={r['phase']} "
+                      f"mounted={int(self.host_mounted(r))} holders={len(self.holders(r))} tcp={self.sockets(r)} "
+                      f"created_at={r['created_at']} attached_at={r.get('attached_at', r['created_at'])}", flush=True)
+            return EX_OK
+        finally:
+            handle.close()
+
+
+def parse(argv):
+    parser = argparse.ArgumentParser(prog="provi-phase7b-lab-pod-nfs", description="Pod 하나에 독립 NFS client 를 만들어 주고 지운다")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("attach", "detach", "reconnect"):
+        sub = commands.add_parser(name)
+        sub.add_argument("--namespace", required=True)
+        sub.add_argument("--pod", required=True)
+        if name == "attach":
+            sub.add_argument("--user", required=True)
+            sub.add_argument("--uid", required=True)
+        elif name == "detach":
+            sub.add_argument("--min-age", default="0")
+    commands.add_parser("list")
+    args = parser.parse_args(argv)
+    if args.command in ("attach", "detach", "reconnect"):
+        if not NAME_RE.match(args.namespace) or not NAME_RE.match(args.pod):
+            parser.error("namespace·pod 이름 형식이 맞지 않음")
+    if args.command == "detach":
+        if not args.min_age.isdigit():
+            parser.error("--min-age 는 0 이상의 숫자여야 함")
+        args.min_age = int(args.min_age)
+    if args.command == "attach":
+        if not USER_RE.match(args.user):
+            parser.error("계정 이름 형식이 맞지 않음")
+        if not args.uid.isdigit() or int(args.uid) < 1000:
+            parser.error("uid 는 1000 이상의 숫자여야 함")
+        args.uid = int(args.uid)
+    return args
+
+
+def main(argv=None, system=None):
+    args = parse(sys.argv[1:] if argv is None else argv)
+    tool = Tool(system)
+    syslog.openlog("provi-phase7b-lab-pod-nfs", syslog.LOG_PID, syslog.LOG_DAEMON)
+    try:
+        if args.command == "attach":
+            return tool.attach(args.namespace, args.pod, args.user, args.uid)
+        if args.command == "detach":
+            return tool.detach(args.namespace, args.pod, args.min_age)
+        if args.command == "reconnect":
+            return tool.reconnect(args.namespace, args.pod)
+        return tool.list()
+    except Busy as busy:
+        tool.sys.log(f"{args.command} 멈춤(사용 중): {busy}")
+        print(f"nfs_state=busy reason={str(busy).replace(' ', '_')}", flush=True)
+        return EX_BUSY
+    except Failed as failed:
+        tool.sys.log(f"{args.command} 실패: {failed}")
+        print(f"nfs_state=failed reason={str(failed).replace(' ', '_')[:300]}", flush=True)
+        return EX_FAIL
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0:
+        print("root 로 실행해야 한다", file=sys.stderr)
+        sys.exit(EX_FAIL)
+    sys.exit(main())

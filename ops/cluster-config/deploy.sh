@@ -8,10 +8,16 @@ Usage:
   deploy.sh --target farm|lab --action probe
   deploy.sh --target farm|lab --action upgrade --image-tag <40-char-source-sha> \
     --image-digest <sha256:64-char-registry-digest>
+  deploy.sh --target lab --action activate --image-tag <40-char-source-sha> \
+    --image-digest <sha256:64-char-registry-digest> \
+    --profile-sha256 <64-char-runtime-profile-digest> \
+    --excluded-baseline-sha256 <64-char-LAB5-LAB10-baseline-digest>
 
 This command only probes or upgrades an existing Config Server Helm release with the
 exact chart and digest-pinned image from one protected source commit.
 It never installs, deletes, or recreates a release, Secret, database, or PVC.
+The LAB activate action delegates the reviewed writer=0 -> canary -> active state
+machine to activate-lab.sh and consumes only pre-provisioned runtime contracts.
 EOF
 }
 
@@ -24,6 +30,8 @@ TARGET=
 ACTION=
 IMAGE_TAG=
 IMAGE_DIGEST=
+PROFILE_SHA256=
+EXCLUDED_BASELINE_SHA256=
 while (($#)); do
   case "$1" in
     --target)
@@ -46,6 +54,16 @@ while (($#)); do
       IMAGE_DIGEST=$2
       shift 2
       ;;
+    --profile-sha256)
+      (($# >= 2)) || fail '--profile-sha256 requires a value'
+      PROFILE_SHA256=$2
+      shift 2
+      ;;
+    --excluded-baseline-sha256)
+      (($# >= 2)) || fail '--excluded-baseline-sha256 requires a value'
+      EXCLUDED_BASELINE_SHA256=$2
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -64,13 +82,27 @@ case "$ACTION" in
   probe)
     [[ -z "$IMAGE_TAG" ]] || fail 'probe must not receive --image-tag'
     [[ -z "$IMAGE_DIGEST" ]] || fail 'probe must not receive --image-digest'
+    [[ -z "$PROFILE_SHA256" ]] || fail 'probe must not receive --profile-sha256'
+    [[ -z "$EXCLUDED_BASELINE_SHA256" ]] || fail 'probe must not receive --excluded-baseline-sha256'
     ;;
   upgrade)
     [[ "$IMAGE_TAG" =~ ^[0-9a-f]{40}$ ]] || fail 'upgrade requires a lowercase 40-character source SHA image tag'
     [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] \
       || fail 'upgrade requires a sha256 registry image digest'
+    [[ -z "$PROFILE_SHA256" ]] || fail 'upgrade must not receive --profile-sha256'
+    [[ -z "$EXCLUDED_BASELINE_SHA256" ]] || fail 'upgrade must not receive --excluded-baseline-sha256'
     ;;
-  *) fail '--action must be probe or upgrade' ;;
+  activate)
+    [[ "$TARGET" == lab ]] || fail 'activate is LAB-only'
+    [[ "$IMAGE_TAG" =~ ^[0-9a-f]{40}$ ]] || fail 'activate requires a lowercase 40-character source SHA image tag'
+    [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] \
+      || fail 'activate requires a sha256 registry image digest'
+    [[ "$PROFILE_SHA256" =~ ^[0-9a-f]{64}$ ]] \
+      || fail 'activate requires the reviewed runtime profile SHA-256'
+    [[ "$EXCLUDED_BASELINE_SHA256" =~ ^[0-9a-f]{64}$ ]] \
+      || fail 'activate requires the reviewed LAB5/LAB10 baseline SHA-256'
+    ;;
+  *) fail '--action must be probe, upgrade, or activate' ;;
 esac
 
 for command in awk bash chmod cmp git grep helm hostname id jq kubectl mktemp rm rmdir sha256sum sleep sort stat tr; do
@@ -86,8 +118,8 @@ CHART="$REPO_ROOT/config-server/Chart"
   || fail 'refusing a modified, staged, or untracked source checkout'
 SOURCE_SHA=$(git -C "$REPO_ROOT" rev-parse HEAD)
 [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || fail 'source checkout is not pinned to a full commit SHA'
-if [[ "$ACTION" == upgrade && "$IMAGE_TAG" != "$SOURCE_SHA" ]]; then
-  fail 'upgrade image tag must equal the exact checked-out source SHA'
+if [[ "$ACTION" != probe && "$IMAGE_TAG" != "$SOURCE_SHA" ]]; then
+  fail 'mutating action image tag must equal the exact checked-out source SHA'
 fi
 CHART_SHA256=$(git -C "$REPO_ROOT" archive --format=tar HEAD config-server/Chart \
   | sha256sum | awk '{print $1}')
@@ -137,6 +169,16 @@ kubectl get nodes -o json | jq -e '
   (.items | length) > 0 and
   all(.items[]; any(.status.conditions[]?; .type == "Ready" and .status == "True"))
 ' >/dev/null || fail 'one or more cluster Nodes are not Ready'
+
+if [[ "$ACTION" == activate ]]; then
+  ACTIVATOR="$SCRIPT_DIR/activate-lab.sh"
+  [[ -f "$ACTIVATOR" && ! -L "$ACTIVATOR" ]] || fail 'LAB activation entrypoint is absent or symlinked'
+  exec bash "$ACTIVATOR" \
+    --image-tag "$IMAGE_TAG" \
+    --image-digest "$IMAGE_DIGEST" \
+    --profile-sha256 "$PROFILE_SHA256" \
+    --excluded-baseline-sha256 "$EXCLUDED_BASELINE_SHA256"
+fi
 
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/provi-cluster-config.XXXXXXXX")
 # This flag means that the mutating Helm command has been dispatched, not that it
