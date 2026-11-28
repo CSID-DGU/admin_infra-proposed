@@ -147,14 +147,19 @@ publish_evidence_file() {
   temporary=$(mktemp "$EVIDENCE_DIR/.publish.XXXXXXXX") || return 1
   if ! install -m 0600 -- "$source" "$temporary" \
     || ! cmp -s -- "$source" "$temporary" \
-    || ! ln -- "$temporary" "$target"; then
+    || [[ $(stat -Lc '%U:%G:%a:%h' "$temporary") != svmanager:svmanager:600:1 ]]; then
     rm -f -- "$temporary"
     return 1
   fi
-  rm -f -- "$temporary"
-  [[ -f "$target" && ! -L "$target" ]] || return 1
-  [[ $(stat -Lc '%U:%G:%a:%h' "$target") == svmanager:svmanager:600:1 ]] || return 1
-  cmp -s -- "$source" "$target"
+  # The no-clobber hard link is the publication commit point. Every content and
+  # metadata check is completed before it. Once the link succeeds, never report
+  # failure and trigger live-state rollback while a terminal marker is visible.
+  if ! ln -- "$temporary" "$target"; then
+    rm -f -- "$temporary"
+    return 1
+  fi
+  rm -f -- "$temporary" || :
+  return 0
 }
 
 prepare_evidence_destination() {
@@ -191,13 +196,25 @@ prepare_evidence_destination() {
 
 persist_evidence() {
   local result=$1 file digest
-  local -a evidence_files=(
-    release-before.txt release-final.txt recovery.txt secret-contract.tsv
+  local -a success_files=(
+    release-before.txt release-final.txt secret-contract.tsv
     storage-known-host-fingerprint.txt protected-before.tsv protected-after.tsv
     runtime-before.txt runtime-after-canary.txt runtime-final.txt
     probe-before.txt probe-after-canary.txt probe-final.txt canary-result.txt
   )
+  local -a failure_optional_files=(recovery.txt)
+  local -a evidence_files=()
+  local -a manifest_files=(evidence-preflight.txt)
   [[ "$EVIDENCE_PREPARED" == yes ]] || return 1
+  [[ "$result" == success || "$result" == failed ]] || return 1
+  if [[ "$result" == success ]]; then
+    evidence_files=("${success_files[@]}")
+    for file in "${success_files[@]}"; do
+      [[ -f "$WORK_DIR/$file" && ! -L "$WORK_DIR/$file" ]] || return 1
+    done
+  else
+    evidence_files=("${success_files[@]}" "${failure_optional_files[@]}")
+  fi
   printf 'result=%s\nrecorded_at=%s\nhost=lab-mgmt\nuser=svmanager\nnamespace=%s\nrelease=%s\nsource_sha=%s\nimage_digest=%s\nprofile_sha256=%s\nexcluded_baseline_sha256=%s\nprevious_revision=%s\nfinal_revision=%s\nchange_started=%s\ncanary_dispatched=%s\ncanary_cleanup_confirmed=%s\nactive_attempted=%s\nrecovery_action=%s\nrecovery_status=%s\nrecovery_target_revision=%s\nrecovery_observed_revision=%s\nrecovery_helm_status=%s\nrecovery_writer_zero_verified=%s\n' \
     "$result" "$(date --iso-8601=seconds)" "$NAMESPACE" "$RELEASE" "$IMAGE_TAG" \
     "$IMAGE_DIGEST" "$PROFILE_SHA256" "$EXCLUDED_BASELINE_SHA256" \
@@ -214,9 +231,17 @@ persist_evidence() {
     [[ -f "$WORK_DIR/$file" ]] || continue
     publish_evidence_file "$WORK_DIR/$file" "$EVIDENCE_DIR/$file" || return 1
   done
+  if [[ "$result" == success ]]; then
+    manifest_files+=("${success_files[@]}")
+  else
+    for file in "${evidence_files[@]}"; do
+      [[ -f "$EVIDENCE_DIR/$file" && ! -L "$EVIDENCE_DIR/$file" ]] || continue
+      manifest_files+=("$file")
+    done
+  fi
   : >"$WORK_DIR/evidence-manifest.unsorted" || return 1
-  for file in evidence-preflight.txt "${evidence_files[@]}"; do
-    [[ -f "$EVIDENCE_DIR/$file" && ! -L "$EVIDENCE_DIR/$file" ]] || continue
+  for file in "${manifest_files[@]}"; do
+    [[ -f "$EVIDENCE_DIR/$file" && ! -L "$EVIDENCE_DIR/$file" ]] || return 1
     digest=$(sha256sum "$EVIDENCE_DIR/$file" | awk '{print $1}') || return 1
     [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
     printf '%s  %s\n' "$digest" "$file" >>"$WORK_DIR/evidence-manifest.unsorted" \
@@ -224,6 +249,8 @@ persist_evidence() {
   done
   LC_ALL=C sort "$WORK_DIR/evidence-manifest.unsorted" \
     >"$WORK_DIR/evidence-manifest-$result.txt" || return 1
+  [[ $(wc -l <"$WORK_DIR/evidence-manifest-$result.txt") -eq ${#manifest_files[@]} ]] \
+    || return 1
   EVIDENCE_MANIFEST_SHA256=$(sha256sum "$WORK_DIR/evidence-manifest-$result.txt" | awk '{print $1}') \
     || return 1
   [[ "$EVIDENCE_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]] || return 1

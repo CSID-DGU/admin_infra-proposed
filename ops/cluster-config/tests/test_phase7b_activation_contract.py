@@ -162,6 +162,9 @@ def test_activation_evidence_publication_is_no_clobber_and_preserves_safe_audits
     assert 'cmp -s -- "$source" "$target"' in publisher
     assert 'ln -- "$temporary" "$target"' in publisher
     assert "svmanager:svmanager:600:1" in publisher
+    assert "hard link is the publication commit point" in publisher
+    assert 'rm -f -- "$temporary" || :' in publisher
+    assert publisher.rstrip().endswith("return 0")
 
     persistence_start = source.index("persist_evidence() {")
     persistence_end = source.index("\n}\ncleanup()", persistence_start)
@@ -197,6 +200,13 @@ def test_activation_evidence_publication_is_no_clobber_and_preserves_safe_audits
     assert '>"$WORK_DIR/evidence-manifest-$result.txt" || return 1' in persistence
     assert '[[ "$EVIDENCE_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]] || return 1' in persistence
     assert '[[ "$EVIDENCE_RESULT_SHA256" =~ ^[0-9a-f]{64}$ ]] || return 1' in persistence
+    assert '[[ "$result" == success || "$result" == failed ]] || return 1' in persistence
+    assert 'if [[ "$result" == success ]]' in persistence
+    assert '[[ -f "$WORK_DIR/$file" && ! -L "$WORK_DIR/$file" ]] || return 1' in persistence
+    assert 'manifest_files+=("${success_files[@]}")' in persistence
+    assert '${#manifest_files[@]}' in persistence
+    assert "release-final.txt" in persistence
+    assert "recovery.txt" in persistence
     for field in (
         "recovery_action",
         "recovery_status",
