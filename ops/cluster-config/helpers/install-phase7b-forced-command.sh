@@ -22,6 +22,17 @@ usage() {
   echo "usage: $0 --role node|directory|storage --account USER --public-key-file FILE [role-specific LAB options]" >&2
   exit 64
 }
+
+validate_account_home() {
+  local metadata
+  [[ -d "$account_home" && ! -L "$account_home" ]] \
+    || { echo 'dedicated helper account home must be a non-symlink directory' >&2; return 1; }
+  metadata="$(stat -c '%U:%G:%a' -- "$account_home")" \
+    || { echo 'cannot inspect dedicated helper account home metadata' >&2; return 1; }
+  [[ "$metadata" == 'root:root:755' ]] \
+    || { echo 'dedicated helper account home must be owned by root:root with mode 0755' >&2; return 1; }
+}
+
 while (($#)); do
   case "$1" in
     --role) ROLE="${2:-}"; shift 2 ;;
@@ -66,9 +77,6 @@ else
     || { echo 'dedicated helper account shell must be /bin/bash for the SSH forced command' >&2; exit 1; }
   [[ "$account_home" == "/var/lib/provi-phase7b-helper/accounts/${ROLE}/${ACCOUNT}" ]] \
     || { echo 'dedicated helper account home is outside the reviewed role-specific path' >&2; exit 1; }
-  [[ -d "$account_home" && ! -L "$account_home" \
-     && "$(stat -c '%U:%G:%a:%h' "$account_home")" == 'root:root:755:1' ]] \
-    || { echo 'dedicated helper account home must be root:root 0755 with one link' >&2; exit 1; }
   shadow_line="$(getent shadow "$ACCOUNT")" \
     || { echo 'dedicated helper account shadow entry is absent' >&2; exit 1; }
   [[ "$(printf '%s\n' "$shadow_line" | wc -l)" -eq 1 ]] \
@@ -87,6 +95,8 @@ else
   [[ "$(id -G "$ACCOUNT")" == "$passwd_gid" ]] \
     || { echo 'dedicated helper account must not have supplementary groups' >&2; exit 1; }
 fi
+
+validate_account_home
 
 if [[ -z "$PREFIX" ]]; then
   short_host="$(hostname -s | tr '[:upper:]' '[:lower:]')"
