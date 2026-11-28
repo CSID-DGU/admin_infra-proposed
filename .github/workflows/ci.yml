@@ -43,6 +43,8 @@ jobs:
         run: |
           bash -n ops/cluster-config/deploy.sh
           python -m pytest -q ops/cluster-config/tests
+      - name: Master Admin chart contract
+        run: python -m pytest -q ops/master-admin/Chart/tests
       - name: harness
         working-directory: harness
         env:

@@ -114,6 +114,9 @@ def test_shadow_write_and_exposure_guards_are_rendered():
     redis_script = redis["spec"]["containers"][0]["args"][0]
     assert "+@read" in redis_script
     assert "+@all" not in redis_script
+    assert "user default off" not in redis_script
+    assert redis_script.count("user default reset on") == 1
+    assert "nopass" not in redis_script
     redis_receipt = redis["spec"]["initContainers"][0]["args"][0]
     assert "artifact_sha256=2222222222222222222222222222222222222222222222222222222222222222" in redis_receipt
     assert 'test ! -L "$receipt"' in redis_receipt
@@ -185,6 +188,92 @@ def test_shadow_write_and_exposure_guards_are_rendered():
         }
     ]
     assert monitoring_rule["ports"] == [{"protocol": "TCP", "port": 9090}]
+
+
+def test_redis_runtime_tmpfs_is_prepared_without_mutating_retained_data():
+    indexed = by_kind_name(rendered_objects())
+    redis = pod_template(indexed[("StatefulSet", "master-admin-redis")])
+    init_containers = redis["spec"]["initContainers"]
+    assert [container["name"] for container in init_containers] == [
+        "verify-restore-receipt",
+        "prepare-redis-runtime",
+    ]
+
+    runtime = init_containers[1]
+    redis_container = redis["spec"]["containers"][0]
+    assert runtime["image"] == redis_container["image"]
+    assert runtime["imagePullPolicy"] == redis_container["imagePullPolicy"]
+    assert runtime["command"] == ["/bin/sh", "-ec"]
+    runtime_script = runtime["args"][0]
+    assert "test -d /run/redis" in runtime_script
+    assert "test ! -L /run/redis" in runtime_script
+    assert runtime_script.index("chmod 0700 /run/redis") < runtime_script.index(
+        "chown 999:999 /run/redis"
+    )
+    assert "999:999:700" in runtime_script
+    assert "/data" not in runtime_script
+
+    security = runtime["securityContext"]
+    assert security == {
+        "runAsNonRoot": False,
+        "runAsUser": 0,
+        "runAsGroup": 0,
+        "allowPrivilegeEscalation": False,
+        "readOnlyRootFilesystem": True,
+        "capabilities": {"drop": ["ALL"], "add": ["CHOWN"]},
+    }
+    assert runtime["volumeMounts"] == [
+        {"name": "runtime", "mountPath": "/run/redis"}
+    ]
+    volumes = {volume["name"]: volume for volume in redis["spec"]["volumes"]}
+    assert volumes["runtime"]["emptyDir"] == {
+        "medium": "Memory",
+        "sizeLimit": "8Mi",
+    }
+    assert "fsGroup" not in redis["spec"]["securityContext"]
+    assert "fsGroupChangePolicy" not in redis["spec"]["securityContext"]
+
+
+def test_redis_acl_has_exactly_one_mode_specific_default_user_directive():
+    cases = (
+        ((), "+@read +ping +select -@dangerous", "+@all"),
+        (
+            (
+                "--set-string", "dataMode=RESTORE",
+                "--set", "mysql.readOnly=false",
+                "--set", "redis.readOnly=false",
+                "--set", "adminBackend.replicas=0",
+                "--set", "adminFrontend.replicas=0",
+                "--set-string", "mysql.expectedReceiptSha256=",
+                "--set-string", "redis.expectedReceiptSha256=",
+            ),
+            "+@all",
+            "-@dangerous",
+        ),
+        (
+            (
+                "--set-string", "dataMode=ACTIVE",
+                "--set-string", "runtimeMode=ACTIVE",
+                "--set", "activation.confirmSingleWriter=true",
+                "--set", "mysql.readOnly=false",
+                "--set", "redis.readOnly=false",
+                "--set", "adminBackend.replicas=0",
+                "--set", "adminFrontend.replicas=0",
+            ),
+            "+@all -@dangerous",
+            "user default off",
+        ),
+    )
+    for overrides, required, forbidden in cases:
+        indexed = by_kind_name(rendered_objects(*overrides))
+        redis = pod_template(indexed[("StatefulSet", "master-admin-redis")])
+        script = redis["spec"]["containers"][0]["args"][0]
+        assert script.count("user default reset on") == 1
+        assert "user default on" not in script
+        assert "nopass" not in script
+        assert "~* &*" in script
+        assert required in script
+        assert forbidden not in script
 
 
 def test_provenance_and_immutable_images_are_live_workload_identity():
@@ -316,7 +405,8 @@ def test_restore_mode_is_the_only_empty_pv_bootstrap_contract():
     redis = pod_template(indexed[("StatefulSet", "master-admin-redis")])
     for datastore in (mysql, redis):
         init_containers = datastore["spec"]["initContainers"]
-        assert len(init_containers) == 1
+        expected_count = 2 if datastore is redis else 1
+        assert len(init_containers) == expected_count
         empty_gate = init_containers[0]
         assert empty_gate["name"] == "verify-empty-restore-target"
         assert empty_gate["image"] == datastore["spec"]["containers"][0]["image"]
@@ -344,6 +434,11 @@ def test_restore_mode_is_the_only_empty_pv_bootstrap_contract():
         assert empty_gate["volumeMounts"] == [
             {"name": "data", "mountPath": "/data", "readOnly": True}
         ]
+    redis_runtime = redis["spec"]["initContainers"][1]
+    assert redis_runtime["name"] == "prepare-redis-runtime"
+    assert redis_runtime["volumeMounts"] == [
+        {"name": "runtime", "mountPath": "/run/redis"}
+    ]
     assert "--read-only=OFF" in mysql["spec"]["containers"][0]["args"]
     assert "+@all" in redis["spec"]["containers"][0]["args"][0]
     assert "-@dangerous" not in redis["spec"]["containers"][0]["args"][0]
