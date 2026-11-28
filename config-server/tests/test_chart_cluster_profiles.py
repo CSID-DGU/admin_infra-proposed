@@ -25,6 +25,18 @@ def _render(release, values, *extra):
     return rendered.stdout
 
 
+def _render_failure(release, values, *extra):
+    helm = shutil.which("helm")
+    if not helm:
+        pytest.skip("helm is not installed")
+    rendered = subprocess.run(
+        [helm, "template", release, str(CHART), "-f", str(CHART / values), *extra],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert rendered.returncode != 0
+    return rendered.stderr
+
+
 def test_chart_source_has_no_implicit_management_desktop_or_farm_env_output():
     values = (CHART / "values.yaml").read_text()
     helpers = (CHART / "templates" / "_helpers.tpl").read_text()
@@ -100,6 +112,105 @@ def test_farm_profile_keeps_existing_mutation_rbac():
     assert 'resources: ["pods", "pods/exec", "pods/log", "services"]' in body
     assert 'resources: ["secrets"]' in body
     assert 'verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]' in body
+
+
+def test_phase7b_writer_zero_profile_is_full_but_has_no_writer():
+    rendered = _render("lab-config-server", "fixtures/values-lab-phase7b.yaml")
+    assert 'name: CONFIG_API_READ_ONLY\n              value: "true"' in rendered
+    assert 'name: CONFIG_API_CANARY_ONLY\n              value: "false"' in rendered
+    assert 'name: POD_NFS_MOUNT_ROOT\n              value: "/run/provi/lab-nfs"' in rendered
+    assert 'name: NAS_IDMAP_DOMAIN\n              value: "lab"' in rendered
+    assert 'name: NFS_USER_SHARE_PATH\n              value: "/294t/dcloud/share/user-share"' in rendered
+    assert 'name: HOME_MOUNT_ROOT_TEMPLATE\n              value: "/home/tako{index}/share/user-share"' in rendered
+    assert "/294t/dcloud/share/kube_share/lab-operation" not in rendered
+    assert "claimName: lab-config-ledger" in rendered
+    assert 'name: INFRA_SSH_COMMAND_PROFILE\n              value: "lab-node-v1"' in rendered
+    assert 'name: INFRA_AD_SSH_COMMAND_PROFILE\n              value: "lab-directory-v1"' in rendered
+    assert 'name: NAS_SSH_COMMAND_PROFILE\n              value: "lab-storage-v1"' in rendered
+    assert "optional: false" in rendered
+    assert "name: lab-config-server-controller" not in rendered
+    assert "name: lab-config-server-gpu-check" not in rendered
+    assert "name: lab-config-server-krb5-reconcile" not in rendered
+    assert "nas.farm" not in rendered
+    assert "FARM\\\\" not in rendered
+
+
+def test_phase7b_canary_profile_has_one_controller_and_a_separate_gate_secret():
+    rendered = _render(
+        "lab-config-server", "fixtures/values-lab-phase7b.yaml",
+        "--set", "api.readOnly=false",
+        "--set", "api.canaryOnly=true",
+        "--set", "controller.enabled=true",
+    )
+    assert "name: lab-config-server-controller" in rendered
+    assert 'name: CONFIG_API_CANARY_ONLY\n              value: "true"' in rendered
+    assert 'name: "lab-config-server-phase7b-canary-gate"' in rendered
+    assert "name: lab-config-server-gpu-check" not in rendered
+    assert "name: lab-config-server-krb5-reconcile" not in rendered
+
+
+def test_phase7b_active_profile_enables_controller_and_both_cronjobs_without_canary_token():
+    rendered = _render(
+        "lab-config-server", "fixtures/values-lab-phase7b.yaml",
+        "--set", "api.readOnly=false",
+        "--set", "controller.enabled=true",
+        "--set", "cronjobs.gpuCheck.enabled=true",
+        "--set", "cronjobs.gpuCheck.suspend=false",
+        "--set", "cronjobs.krb5Reconcile.enabled=true",
+        "--set", "cronjobs.krb5Reconcile.suspend=false",
+    )
+    assert "name: lab-config-server-controller" in rendered
+    assert "name: lab-config-server-gpu-check" in rendered
+    assert "name: lab-config-server-krb5-reconcile" in rendered
+    assert 'name: CONFIG_API_CANARY_ONLY\n              value: "false"' in rendered
+    assert "CONFIG_API_CANARY_TOKEN" not in rendered
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        ("--set", "controller.enabled=true"),
+        ("--set", "nfs.server=nas.farm"),
+        ("--set", "nas.ssh.host=192.168.2.30"),
+        ("--set", "nfs.userSharePath=/volume1/share/lab"),
+        ("--set", "nfs.userSharePath=/294t/lab/users"),
+        ("--set", "nfs.podMountRoot=/run/provi/nfs"),
+        ("--set", "nas.idmapDomain=FARM"),
+        ("--set", "nas.idmapDomain=LAB"),
+        ("--set", "cluster.ssh.commandProfile=farm-node-v1"),
+        ("--set", "phase7b.canary.cleanupNode=lab5"),
+    ],
+)
+def test_phase7b_rejects_partial_writer_states_and_farm_contract_reuse(overrides):
+    stderr = _render_failure(
+        "lab-config-server", "fixtures/values-lab-phase7b.yaml", *overrides
+    )
+    assert "LAB Phase 7-B" in stderr
+
+
+def test_phase7b_separates_worker_nfs_data_and_storage_management_ssh_endpoints():
+    rendered = _render("lab-config-server", "fixtures/values-lab-phase7b.yaml")
+    assert 'name: NAS_SSH_HOST\n              value: "192.168.1.20"' in rendered
+    assert 'name: NAS_SSH_PORT\n              value: "6953"' in rendered
+    assert 'name: NFS_SERVER\n              value: "100.100.100.100"' in rendered
+    assert "/volume1/share" not in rendered
+
+
+def test_phase7b_rejects_unmeasured_nfs_ledger_path_while_using_local_ledger_pvc():
+    stderr = _render_failure(
+        "lab-config-server", "fixtures/values-lab-phase7b.yaml",
+        "--set-string", "nfs.kubeSharePath=/294t/unmeasured/ledger",
+    )
+    assert "lab-config-ledger PVC" in stderr
+    assert "nfs.kubeSharePath" in stderr
+
+
+def test_phase7b_rejects_home_mount_template_that_differs_from_phase6_evidence():
+    stderr = _render_failure(
+        "lab-config-server", "fixtures/values-lab-phase7b.yaml",
+        "--set-string", "cluster.homeMountRootTemplate=/home/tako{index}/tako{index}-data",
+    )
+    assert "/home/tako{index}/share/user-share" in stderr
 
 
 def test_farm_maintenance_profile_closes_admission_and_background_writers():
@@ -319,16 +430,13 @@ def test_lab_phase7b_latch_must_be_a_boolean():
 
 def test_phase7b_latch_allows_lab_lifecycle_values_only_after_explicit_release():
     rendered = _render(
-        "lab-config", "values-lab.example.yaml",
-        "--set", "lab.lifecycleDependenciesReady=true",
+        "lab-config", "fixtures/values-lab-phase7b.yaml",
         "--set", "api.readOnly=false",
         "--set", "controller.enabled=true",
         "--set", "cronjobs.gpuCheck.enabled=true",
+        "--set", "cronjobs.gpuCheck.suspend=false",
         "--set", "cronjobs.krb5Reconcile.enabled=true",
-        "--set-string", "nfs.server=198.51.100.31",
-        "--set-string", "nfs.userSharePath=/volume/users",
-        "--set-string", "nfs.kubeSharePath=/volume/ledger",
-        "--set-string", "kubeShare.claimName=",
+        "--set", "cronjobs.krb5Reconcile.suspend=false",
     )
     assert 'name: CONFIG_API_READ_ONLY\n              value: "false"' in rendered
     assert "name: lab-config-controller" in rendered
@@ -346,30 +454,18 @@ def test_lab_lifecycle_latch_never_changes_farm_rendering():
 
 
 @pytest.mark.parametrize(
-    ("value", "resource_name", "other_resource_name"),
+    "value",
     [
-        (
-            "cronjobs.gpuCheck.enabled=true",
-            "lab-config-gpu-check",
-            "lab-config-krb5-reconcile",
-        ),
-        (
-            "cronjobs.krb5Reconcile.enabled=true",
-            "lab-config-krb5-reconcile",
-            "lab-config-gpu-check",
-        ),
+        "cronjobs.gpuCheck.enabled=true",
+        "cronjobs.krb5Reconcile.enabled=true",
     ],
 )
-def test_lab_cronjobs_can_be_enabled_independently_after_initial_validation(
-        value, resource_name, other_resource_name):
-    rendered = _render(
-        "lab-config", "values-lab.example.yaml",
-        "--set", "lab.lifecycleDependenciesReady=true",
-        "--set", "api.readOnly=false",
+def test_lab_cronjobs_cannot_be_enabled_independently_during_phase7b(value):
+    stderr = _render_failure(
+        "lab-config", "fixtures/values-lab-phase7b.yaml",
         "--set", value,
     )
-    assert f"name: {resource_name}" in rendered
-    assert f"name: {other_resource_name}" not in rendered
+    assert "원자적 writer 상태" in stderr
 
 
 def test_legacy_values_render_with_the_exact_immutable_selectors_and_compatible_paths():
@@ -458,10 +554,9 @@ def test_chart_rejects_lab_with_farm_legacy_selector():
         pytest.skip(f"helm cannot run in this environment: {version.stderr.strip()}")
     rendered = subprocess.run(
         [helm, "template", "lab-config", str(CHART),
-         "--set", "cluster.id=lab",
-         "--set", "lab.lifecycleDependenciesReady=true",
+         "-f", str(CHART / "fixtures/values-lab-phase7b.yaml"),
          "--set", "compatibility.deploymentSelectorMode=legacy",
-         "--set", "image.tag=test"],
+         ],
         capture_output=True, text=True, timeout=30,
     )
     assert rendered.returncode != 0
@@ -471,11 +566,7 @@ def test_chart_rejects_lab_with_farm_legacy_selector():
 def test_lab_release_does_not_inherit_farm_ssh_values():
     rendered = _render(
         "lab-config",
-        "values.yaml",
-        "--set", "cluster.id=lab",
-        "--set", "lab.lifecycleDependenciesReady=true",
-        "--set", "compatibility.deploymentSelectorMode=release",
-        "--set", "image.tag=test",
+        "fixtures/values-lab-phase7b.yaml",
         "--set", "farm.ssh.user=farm-secret-user",
         "--set", "farm.ssh.keyPath=/farm-secret/id_ed25519",
         "--set", "farm.adSsh.user=farm-ad-secret-user",
@@ -490,37 +581,24 @@ def test_lab_release_does_not_inherit_farm_ssh_values():
         assert farm_value not in rendered
 
 
-def test_lab_release_ignores_legacy_farm_kdc_host_without_direct_client_config():
-    rendered = _render(
+def test_lab_release_rejects_legacy_kdc_host_without_explicit_kdc_hosts():
+    stderr = _render_failure(
         "lab-config",
-        "values.yaml",
-        "--set", "cluster.id=lab",
-        "--set", "lab.lifecycleDependenciesReady=true",
-        "--set", "compatibility.deploymentSelectorMode=release",
-        "--set", "image.tag=test",
-        "--set", "krb5.realm=LAB.EXAMPLE",
+        "fixtures/values-lab-phase7b.yaml",
+        "--set-json", "krb5.kdcHosts=[]",
         "--set", "krb5.kdcHost=192.0.2.10",
     )
-    assert "default_realm = LAB.EXAMPLE" in rendered
-    assert "192.0.2.10" not in rendered
-    assert "[realms]" not in rendered
-    assert "\n            kdc =" not in rendered
-    assert "\n            admin_server =" not in rendered
+    assert "명시적인 LAB Kerberos" in stderr
 
 
 def test_lab_release_uses_only_its_explicit_kdc_and_domain_settings():
     rendered = _render(
         "lab-config",
-        "values.yaml",
-        "--set", "cluster.id=lab",
-        "--set", "lab.lifecycleDependenciesReady=true",
-        "--set", "compatibility.deploymentSelectorMode=release",
-        "--set", "image.tag=test",
-        "--set", "krb5.realm=LAB.EXAMPLE",
-        "--set", "krb5.kdcHosts[0]=198.51.100.10",
+        "fixtures/values-lab-phase7b.yaml",
         "--set", "krb5.kdcHost=192.0.2.10",
     )
-    assert "kdc = 198.51.100.10" in rendered
+    assert "kdc = 100.100.100.102" in rendered
+    assert "default_realm = LAB.DECS.INTERNAL" in rendered
     assert "192.0.2.10" not in rendered
     assert ".ailab.dgu" not in rendered
 

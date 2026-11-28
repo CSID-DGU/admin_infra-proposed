@@ -1,0 +1,87 @@
+#!/bin/bash
+# LAB Config Server node forced-command boundary.  This wrapper never evaluates
+# SSH_ORIGINAL_COMMAND as shell text.  Mutating lifecycle actions are delegated
+# only after an exact grammar check; probe/audit-runtime are read-only locally.
+set -euo pipefail
+
+readonly PROFILE='lab-node-v1'
+readonly DELEGATE='/usr/local/sbin/provi-phase7b-lab-node-admin'
+readonly NAME_RE='[a-z_][a-z0-9_-]{0,31}'
+readonly ID_RE='[0-9]+'
+readonly K8S_RE='[a-z0-9]([-a-z0-9.]{0,61}[a-z0-9])?'
+
+die() { echo "phase7b-node-dispatch: $*" >&2; exit 64; }
+
+node_name="$(/bin/hostname -s | /usr/bin/tr '[:upper:]' '[:lower:]')"
+case "$node_name" in
+  lab1|lab2|lab3|lab4|lab6|lab7|lab8|lab9) ;;
+  lab5|lab10) die "lifecycle/helper access is forbidden on excluded node $node_name" ;;
+  *) die "unreviewed LAB node identity: $node_name" ;;
+esac
+
+original="${SSH_ORIGINAL_COMMAND:-}"
+[[ "$original" == "$PROFILE "* ]] || die 'missing or invalid command profile'
+action="${original#"$PROFILE "}"
+
+case "$action" in
+  probe)
+    [[ -x "$DELEGATE" ]] || die 'delegate is absent'
+    command -v nc >/dev/null 2>&1 || die 'nc is required for the read-only dependency probe'
+    nc -z -w 3 100.100.100.102 88 >/dev/null 2>&1 || die 'worker to KDC path is unreachable'
+    nc -z -w 3 100.100.100.100 2049 >/dev/null 2>&1 || die 'worker to NFS path is unreachable'
+    printf 'probe=ok kdc=reachable nfs=reachable\n'
+    exit 0
+    ;;
+  audit-runtime)
+    # Deliberately read-only.  It records identity rather than full container
+    # configuration, and never invokes docker/systemctl/findmnt mutation verbs.
+    {
+      printf 'node=%s\n' "$node_name"
+      if command -v docker >/dev/null 2>&1; then
+        mapfile -t container_ids < <(docker ps -aq --no-trunc | LC_ALL=C sort)
+        for container_id in "${container_ids[@]}"; do
+          docker inspect --format \
+            '{{.Id}}|{{.Name}}|{{.Config.Image}}|{{.State.Status}}|{{.RestartCount}}' \
+            "$container_id"
+        done
+      else
+        printf 'docker=absent\n'
+      fi
+      if command -v findmnt >/dev/null 2>&1; then
+        findmnt -rn -o TARGET,SOURCE,FSTYPE,OPTIONS 2>/dev/null \
+          | /usr/bin/grep -E '(^|/)(provi|decs|nfs)| nfs[0-9]* ' || true
+      else
+        printf 'findmnt=absent\n'
+      fi
+      if command -v systemctl >/dev/null 2>&1; then
+        systemctl show decs-lab-nfs-client.service \
+          -p LoadState -p ActiveState -p SubState -p UnitFileState 2>/dev/null || true
+      else
+        printf 'systemctl=absent\n'
+      fi
+    } | LC_ALL=C /usr/bin/sort | /usr/bin/sha256sum \
+      | /usr/bin/awk '{print "runtime_sha256=" $1}'
+    exit 0
+    ;;
+esac
+
+case "$action" in
+  list|nfs-list|idmap-group-sync) ;;
+  check-identity\ *|deploy\ *)
+    [[ "$action" =~ ^(check-identity|deploy)\ ${NAME_RE}\ ${ID_RE}$ ]] || die 'invalid node action'
+    ;;
+  remove\ *)
+    [[ "$action" =~ ^remove\ ${NAME_RE}$ ]] || die 'invalid node action'
+    ;;
+  nfs-attach\ *)
+    [[ "$action" =~ ^nfs-attach\ ${NAME_RE}\ ${ID_RE}\ ${K8S_RE}\ ${K8S_RE}$ ]] || die 'invalid nfs-attach action'
+    ;;
+  nfs-detach\ *)
+    [[ "$action" =~ ^nfs-detach\ ${K8S_RE}\ ${K8S_RE}(\ ${ID_RE})?$ ]] || die 'invalid nfs-detach action'
+    ;;
+  *) die 'action is outside the LAB node allowlist' ;;
+esac
+
+[[ -x "$DELEGATE" ]] || die 'delegate is absent'
+export SSH_ORIGINAL_COMMAND="$action"
+exec "$DELEGATE"

@@ -32,6 +32,10 @@ API-only 계약을 모두 만족하지 않으면 `helm template`과 `helm upgrad
 - FARM NFS와 `emptyDir` 대신 사용할 독립 원장·image-store PVC를 각각
   `kubeShare.claimName`, `imageStore.claimName`에 지정
 
+Phase 7-B에서도 LAB 원장은 Phase 7-A의 `lab-config-ledger` PVC를 유지한다.
+따라서 `nfs.kubeSharePath`는 비워 두며, `nfs.server`와 `nfs.userSharePath`는
+worker-side 사용자 NFS lifecycle에만 사용한다.
+
 Storage/Kerberos/NFS와 lifecycle 쓰기 경로를 한 번에 검증하는 Phase 7-B 변경에서만 latch를
 `true`로 전환한다. latch만 먼저 열거나 의존성 하나만 미리 여는 중간 상태는 운영 배포 절차로
 사용하지 않는다. 이 검증은 `cluster.id=lab`에만 적용되므로 FARM 렌더링에는 영향을 주지 않는다.

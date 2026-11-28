@@ -18,6 +18,13 @@ bash ops/cluster-config/deploy.sh --target farm --action upgrade \
 bash ops/cluster-config/deploy.sh --target lab --action upgrade \
   --image-tag 0123456789abcdef0123456789abcdef01234567 \
   --image-digest sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+# Phase 7-B: writer=0 probe -> 1회 canary -> 전체 writer를 한 run에서 전환
+bash ops/cluster-config/deploy.sh --target lab --action activate \
+  --image-tag 0123456789abcdef0123456789abcdef01234567 \
+  --image-digest sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+  --profile-sha256 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+  --excluded-baseline-sha256 cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 ```
 
 FARM 명령은 `farm-mgmt`의 `svmanager`, LAB 명령은 `lab-mgmt`의 `svmanager`에서만 실행된다. 두 호스트 모두
@@ -35,6 +42,80 @@ LAB 전용 MySQL·Redis가 Ready인지를 확인하며, controller와 GPU/Kerber
 따라서 이 배포 스크립트를 우회해 Helm을 직접 실행하더라도 Storage/Kerberos/NFS나 lifecycle
 writer 하나만 열린 혼합 values는 렌더 단계에서 거절된다. Phase 7-B가 끝나기 전에는 latch를
 `true`로 바꾸지 않는다.
+
+## Phase 7-B 전체 운영 전환
+
+`activate`는 LAB 전용이며 다음 세 Helm revision을 한 workflow action에서 순서대로 소유한다.
+
+1. `writer=0`: LAB Storage/Kerberos/NFS/helper profile을 모두 넣되 API는 read-only,
+   controller와 두 CronJob은 0개다. 이 상태에서 dependency와 known_hosts를 먼저 검증한다.
+2. `canary`: 일반 Admin BE API token에 더해 `X-Activation-Canary-Token`이 일치하는 쓰기만
+   받고 controller는 정확히 1개, CronJob은 0개다. `lab-canary-phase7b` 예약 계정을
+   root-owned profile이 지정한 cleanup node로 한 번만 생성하고, 실제 keytab 배포와 Pod별
+   NFS attach/readiness/detach까지 통과한 뒤 회수한다.
+3. `active`: canary가 완전히 회수된 뒤 canary gate를 제거하고 controller 1개와 두 CronJob을
+   함께 활성화한다.
+
+LAB1~4와 LAB6~9에만 `lab-node-v1 audit-runtime` 읽기 전용 helper 요청을 보낸다. helper 응답의 digest는
+Docker container identity, `decs-lab-nfs-client`, 관련 mount와 systemd unit 상태를 포함해야 하며,
+전환 전후 어느 관리 대상 노드의 digest라도 다르면 중단한다. LAB5/LAB10은 Config Server endpoint
+inventory와 helper 설치/호출에서 완전히 제외한다. 두 노드는 운영자가 별도로 수집한 root-owned read-only
+baseline의 digest만 activation 전에 검증하므로 기존 Docker workload, `decs-lab-nfs-client`, mount,
+systemd state를 Config Server가 건드리지 않는다. activation 경로에는 `docker`, `systemctl`, `mount`, `umount`,
+재부팅 또는 node drain 명령이 없으며 기존 LAB 비-Config Pod의 UID/node/restart count도 보존한다.
+
+FARM의 `nas.farm`, `FARM\\user`, `/run/provi/nfs` 계약은 LAB에 재사용하지 않는다. LAB values는
+각각 `lab-node-v1`, `lab-directory-v1`, `lab-storage-v1` forced-command profile, LAB 전용
+idmap domain, `/run/provi/lab-*` mount root를 명시해야 한다. NFS data endpoint는 worker 전용
+`100.100.100.100`, Storage management SSH는 Config Pod가 도달 가능한 `192.168.1.20:6953`으로
+분리한다. 실측된 user storage root는 `/294t/dcloud/share/user-share`, NAS idmap short
+domain은 lowercase `lab`이다. `/volume1/share`, `/294t/lab/users`와 FARM endpoint는 거절한다.
+Config Server 원장은 Phase 7-A의 `lab-config-ledger` PVC를 계속 사용하므로
+`nfs.kubeSharePath`는 비워 둔다. 관리 노드의 사용자 홈 mount 경로는 Phase 6에서 실측한
+`/home/tako{index}/share/user-share`만 허용한다.
+`known_hosts`는 optional이 아니며
+`[192.168.1.20]:6953`의 ED25519 key가 물리 콘솔 확인 fingerprint
+`SHA256:GX1HNVCCsmWDzMwqzTytn/odmctgfbTyOc5aKhAJfyM`과 일치해야 한다.
+Config Pod/LAB-MGMT는 worker-side KDC/NFS 주소로 직접 접속하지 않는다. 대신 여덟 managed worker의
+`lab-node-v1 probe`가 각 worker에서 KDC `100.100.100.102:88`과 NFS
+`100.100.100.100:2049` 도달성을 검증한다. 관리망에 KDC/NFS를 새로 노출하지 않는다.
+
+### 배포 전에 운영자가 별도로 제공할 입력
+
+소스 저장소나 workflow 로그에는 실제 key, token, password, host fingerprint를 넣지 않는다.
+
+- LAB-MGMT의 `/etc/provi/lab-config-server/phase7b-values.yaml`
+  - metadata: `root:svmanager:0640`
+  - endpoint/사용자/PVC/Secret 이름만 포함
+  - GitHub workflow에는 비밀값이 아닌 SHA-256만 repository variable
+    `LAB_PHASE7B_PROFILE_SHA256`로 전달
+- LAB-MGMT의 `/etc/provi/lab-config-server/lab5-lab10-runtime-baseline`
+  - metadata: `root:svmanager:0640`
+  - LAB5/LAB10에서 운영자가 별도로 수집한 두 read-only digest만 포함
+  - SHA-256은 repository variable `LAB_PHASE7B_EXCLUDED_BASELINE_SHA256`로 전달
+- `provi.dgu.ac.kr/phase7b-ready=true` annotation과 정확한 key를 가진 Kubernetes Secret
+  - `lab-config-server-infra-ssh/id_ed25519`
+  - `lab-config-server-infra-ad-ssh/id_ed25519`
+  - `lab-config-server-nas-ssh/id_ed25519`
+  - `lab-config-server-ssh-known-hosts/known_hosts`
+  - `lab-config-server-phase7b-canary-gate/token`
+- 각 대상 호스트에 전용 locked/non-interactive helper account를 먼저 만들고,
+  `ops/cluster-config/helpers/install-phase7b-forced-command.sh`를 role별로 실행해 LAB
+  dispatcher·delegate·parameter profile을 no-clobber로 설치한다. account는 installer가
+  생성하지 않으며 사전 검증에 실패하면 중단한다. rollback은
+  `rollback-phase7b-forced-command.sh <role>`이 hash-bound 영수증으로 이번 설치 산출물만 회수한다.
+  - `lab-node-v1`: `probe`, `audit-runtime`, `check-identity`, `deploy`, `remove`, `list`,
+    `nfs-attach`, `nfs-detach`, `nfs-list`, `idmap-group-sync` exact allowlist
+  - `lab-directory-v1`: `probe`, `create`, `await-replicated`, `delete`, `group-create`,
+    `group-addmember`, `group-removemember` exact allowlist
+  - `lab-storage-v1`: `probe`와 Config Server의 home stat/create/chown/chmod/delete,
+    idmap group 조회, GSS flush, home-size exact allowlist
+  - LAB5/LAB10에는 node helper를 설치하지 않는다. 설치/rollback은 기존
+    `decs-lab-nfs-client`, Docker container, mount, systemd unit을 변경하지 않는다.
+
+따라서 GitHub repository **Secret 추가는 필요 없다**. `admin_infra`의 LAB workflow에는
+`activate` choice, image build 조건(`upgrade || activate`), 위 두 repository variable 전달만 별도 PR로
+추가해야 한다. 이 저장소 변경은 해당 workflow를 임의로 수정하거나 실제 배포를 시작하지 않는다.
 
 외부 포트 전달 구간도 클러스터별로 분리한다. FARM 사용자 Service는 `30000~30079`, LAB 사용자
 Service는 `30130~32767`만 사용하고 `30080~30129`는 FARM 관리·인프라·Master 예외용으로 남긴다. LAB upgrade는
@@ -70,7 +151,7 @@ TCP port까지 정확히 비교한다.
 - 전체 proposed stack 실행
 - 애플리케이션 Secret 생성·복사·교체(Helm 자체 release 이력 Secret은 기존 release upgrade/rollback 과정에서 갱신됨)
 - DB·Redis·PVC 생성 또는 schema 변경
-- Storage/Kerberos/NFS 연동 활성화
+- `probe`/`upgrade`에서 Storage/Kerberos/NFS 연동 활성화(`activate`만 별도 단계 계약으로 수행)
 - FARM과 LAB 간 설정 복사
 
 `upgrade`는 기존 release의 계산된 values 전체를 rootless 임시 디렉터리에 mode `0600`으로 저장하고, 보호된

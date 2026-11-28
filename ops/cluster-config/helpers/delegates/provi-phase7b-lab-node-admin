@@ -1,0 +1,452 @@
+#!/bin/bash
+# /usr/local/sbin/ailab-krb5-admin
+# ailab-krb5 계정의 authorized_keys forced-command로만 실행됨. 직접 호출 금지.
+#
+# v3 변경점 (v2 대비)
+#  - 설정 파일이 실제로 달라졌을 때만 다시 쓰고, 그때만 daemon-reload 한다.
+#    v2는 내용이 같아도 매번 덮어써서 스스로 재로딩을 필요하게 만들었다. 재로딩은
+#    막 시작된 사용자 세션과 겹치면 90초까지 멈출 수 있어(그 세션의 소리 서버가
+#    블루투스를 기다린다) 배포가 100초를 넘기는 원인이 됐다.
+#  - 첫 티켓은 systemd를 거치지 않고 갱신 스크립트를 직접 실행해 발급한다.
+#    systemd가 바빠도 keytab 배포와 티켓 확인은 끝난다.
+#  - 타이머 등록은 시간 제한을 두고 실행하며, 실패하면 실패로 보고한다.
+#    타이머가 없으면 24시간 뒤 티켓이 만료되어 홈 디렉터리 접근이 끊긴다.
+#  - 티켓은 임시 파일에 받아 성공했을 때만 제자리로 옮긴다(발급 실패 시 빈 파일 방지).
+#  - 갱신 타이머에서 Persistent=true 를 뺐다. 단조 타이머에는 쓸모가 없고, 같은 노드에
+#    같은 사용자를 다시 배포하면 남아 있던 기록 파일 때문에 다음 실행 시각이 사라져
+#    타이머가 다시 울리지 않았다(티켓이 10시간 뒤 만료되어 홈·팀 폴더 접근이 끊김).
+#    이미 멈춘 타이머는 sync-timers 로 되살린다.
+#
+# 액션:
+#   list                        이 노드에 keytab 이 있는 사용자 이름 목록
+#   check-identity <사용자> <uid> 이 노드에서 사용자와 홈 소유자가 uid 로 보이는지 한 번 보고 상태를 출력
+#                               (ready / name_pending / home_pending). 아무것도 만들지 않는다
+#   deploy <사용자> <uid>        keytab(stdin, base64) 설치 → 티켓 발급 → 갱신 타이머 등록
+#   refresh <사용자>             티켓을 keytab 으로 강제 재발급(AD 그룹 변경 반영용)
+#   remove <사용자>              타이머 해제, 티켓·환경 파일·keytab 삭제
+#   sync-timers                 유닛 파일을 맞추고, 다음 실행 시각이 없는 갱신 타이머를 되살림
+#   idmap-group-sync            공유 그룹 이름을 /etc/idmapd.conf [Static] 에 등록한다
+#   nfs-attach <사용자> <uid> <네임스페이스> <Pod>
+#                               Pod 전용 netns 를 만들고 그 안에서 NAS 를 마운트한다(Pod 별 독립 NFS client).
+#                               deploy 뒤에 부른다 — 사용자 티켓이 있어야 한다. 이미 있으면 그대로 성공한다
+#   nfs-detach <네임스페이스> <Pod> [초]
+#                               마운트를 해제하고 netns 를 지운다. 아직 쓰는 중이면 지우지 않고 종료 코드 75 를 낸다.
+#                               초를 주면 마지막 nfs-attach 뒤 그 시간이 지나지 않은 것도 지우지 않는다(종료 코드 75)
+#   nfs-list                    이 노드에 만들어져 있는 Pod 별 NFS client 목록
+#                               (세 명령의 실제 동작은 /usr/local/sbin/provi-phase7b-lab-pod-nfs 가 한다)
+
+set -euo pipefail
+
+CONFIG=/etc/provi/phase7b-lab-node.env
+[[ -f "$CONFIG" && ! -L "$CONFIG" ]] || { echo "unsafe LAB helper config" >&2; exit 1; }
+[[ "$(stat -c '%U:%G:%a:%h' "$CONFIG")" == 'root:root:644:1' ]] \
+  || { echo "unsafe LAB helper config metadata" >&2; exit 1; }
+# The installer emits only validated shell assignment literals into this root-owned file.
+source "$CONFIG"
+[[ "${LAB_KRB5_REALM:-}" =~ ^[A-Z0-9][A-Z0-9.-]{1,126}$ ]] || { echo "invalid LAB realm" >&2; exit 1; }
+[[ "${LAB_NIS_DOMAIN:-}" == lab ]] || { echo "LAB NIS domain must be exact lowercase lab" >&2; exit 1; }
+[[ "${LAB_NODE_HOME_ROOT_TEMPLATE:-}" == /*'{index}'* ]] || { echo "invalid LAB home root template" >&2; exit 1; }
+
+VALID_USERNAME_RE='^[a-z_][a-z0-9_-]{0,31}$'
+REALM="$LAB_KRB5_REALM"
+# systemd 본체(PID 1)에 보내는 호출은 모두 이 값을 쓴다. 노드에 로그인이 생길 때마다 뜨던
+# 소리 서버가 블루투스를 기다리면 PID 1이 최대 90초 멈추는데, 우리 계정에서만 막아도 다른
+# 계정이 만든 멈춤에는 똑같이 걸린다. 90초보다 짧게 끊으면 그 배포가 실패로 끝난다.
+SYSTEMCTL_TIMEOUT=120
+REFRESH_TIMEOUT=45
+
+read -r ACTION USERNAME UID_ARG <<< "${SSH_ORIGINAL_COMMAND:-}"
+
+case "$ACTION" in
+  list)
+    ls /etc/provi/lab-krb/keytabs/ 2>/dev/null | sed 's/\.keytab$//'
+    exit 0
+    ;;
+  # Pod 별 독립 NFS client. 받는 값의 개수와 뜻이 다른 명령과 달라 여기서 따로 읽는다. 값의 형식 검사는
+  # provi-pod-nfs 가 한다(이름 형식이 틀리면 아무것도 하지 않고 종료 코드 2). 값은 인자로만 넘기므로 셸이 해석하지 않는다.
+  nfs-attach)
+    read -r _ NFS_USER NFS_UID NFS_NAMESPACE NFS_POD _ <<< "${SSH_ORIGINAL_COMMAND:-}"
+    exec /usr/local/sbin/provi-phase7b-lab-pod-nfs attach --namespace "$NFS_NAMESPACE" --pod "$NFS_POD" --user "$NFS_USER" --uid "$NFS_UID"
+    ;;
+  nfs-detach)
+    read -r _ NFS_NAMESPACE NFS_POD NFS_MIN_AGE _ <<< "${SSH_ORIGINAL_COMMAND:-}"
+    exec /usr/local/sbin/provi-phase7b-lab-pod-nfs detach --namespace "$NFS_NAMESPACE" --pod "$NFS_POD" --min-age "${NFS_MIN_AGE:-0}"
+    ;;
+  nfs-list)
+    exec /usr/local/sbin/provi-phase7b-lab-pod-nfs list
+    ;;
+esac
+
+if [[ "$ACTION" != "sync-timers" && "$ACTION" != "idmap-group-sync" ]]; then
+  [[ "$USERNAME" =~ $VALID_USERNAME_RE ]] || { echo "invalid username" >&2; exit 1; }
+fi
+
+KEYTAB="/etc/provi/lab-krb/keytabs/${USERNAME}.keytab"
+ENVFILE="/etc/provi/lab-krb/refresh.d/${USERNAME}.env"
+# 게스트 이미지 entrypoint.sh의 KRB5CCNAME 기본값과 파일명을 맞춘다 — 이미지 쪽을 안 건드려도 되게.
+CCACHE_FILE="/run/user/${UID_ARG}/krb5cc_ailab"
+TIMER="provi-lab-krb-refresh@${USERNAME}.timer"
+
+# 내용이 이미 같으면 쓰지 않는다(0=새로 씀, 1=그대로).
+write_if_changed() {
+  local dest=$1 mode=$2 tmp
+  tmp="$(mktemp)"
+  cat > "$tmp"
+  if cmp -s "$tmp" "$dest"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  install -o root -g root -m "$mode" "$tmp" "$dest"
+  rm -f "$tmp"
+  return 0
+}
+
+install_decs_krb_refresh_units() {
+  local changed=0
+
+  if write_if_changed /usr/local/sbin/provi-lab-krb-refresh 0755 <<'DECS_KRB_REFRESH'
+#!/bin/bash
+set -euo pipefail
+
+env_file="${1:?refresh env file is required}"
+if [[ ! -f "$env_file" ]]; then
+  echo "Missing Kerberos refresh env file: $env_file" >&2
+  exit 1
+fi
+
+# shellcheck disable=SC1090
+source "$env_file"
+
+: "${DECS_KRB_PRINCIPAL:?}"
+: "${DECS_KRB_KEYTAB:?}"
+: "${DECS_KRB_CCACHE:?}"
+: "${DECS_KRB_CCACHE_DIR:?}"
+: "${DECS_KRB_UID:?}"
+: "${DECS_KRB_GID:?}"
+
+kinit_timeout="${DECS_KRB_KINIT_TIMEOUT:-30}"
+reissue_before_seconds="${DECS_KRB_REISSUE_BEFORE_SECONDS:-86400}"
+
+ccache_path="$DECS_KRB_CCACHE"
+if [[ "$ccache_path" == FILE:* ]]; then
+  ccache_path="${ccache_path#FILE:}"
+fi
+
+install -d -o "$DECS_KRB_UID" -g "$DECS_KRB_GID" -m 0700 "$DECS_KRB_CCACHE_DIR"
+
+tmp_ccache=""
+
+cleanup_tmp_ccache() {
+  if [[ -n "$tmp_ccache" ]]; then
+    rm -f -- "$tmp_ccache"
+    tmp_ccache=""
+  fi
+}
+trap cleanup_tmp_ccache EXIT
+
+new_tmp_ccache() {
+  cleanup_tmp_ccache
+  tmp_ccache="$(mktemp "${ccache_path}.tmp.XXXXXX")"
+}
+
+publish_tmp_ccache() {
+  klist -s -c "FILE:${tmp_ccache}"
+  chown "$DECS_KRB_UID:$DECS_KRB_GID" "$tmp_ccache"
+  chmod 0600 "$tmp_ccache"
+  mv -f -- "$tmp_ccache" "$ccache_path"
+  tmp_ccache=""
+}
+
+issue_from_keytab() {
+  new_tmp_ccache
+  rm -f -- "$tmp_ccache"
+  timeout "$kinit_timeout" kinit -k -t "$DECS_KRB_KEYTAB" \
+    -c "FILE:${tmp_ccache}" "$DECS_KRB_PRINCIPAL"
+  publish_tmp_ccache
+}
+
+# 그룹은 티켓 PAC 에 실려 온다. kinit -R 은 옛 PAC 을 그대로 들고 오므로, AD 에서 그룹을
+# 바꾼 뒤에는 renew 를 건너뛰고 keytab 으로 새로 받아야 한다(admin_infra-proposed#153).
+should_reissue="${DECS_KRB_FORCE_REISSUE:-false}"
+if [[ "$should_reissue" != "true" ]] && klist -s -c "$DECS_KRB_CCACHE" 2>/dev/null; then
+  deadline_text="$(klist -c "$DECS_KRB_CCACHE" 2>/dev/null | awk '
+    /krbtgt\// && expires == "" { expires = $3 " " $4 }
+    /^[[:space:]]*renew until[[:space:]]/ { sub(/^[[:space:]]*renew until[[:space:]]*/, ""); print; found = 1; exit }
+    END { if (!found && expires != "") print expires }
+  ')"
+  if [[ -n "$deadline_text" ]]; then
+    deadline_epoch="$(date -d "$deadline_text" +%s 2>/dev/null || true)"
+    now_epoch="$(date +%s)"
+    if [[ -n "$deadline_epoch" ]] && [[ $((deadline_epoch - now_epoch)) -le "$reissue_before_seconds" ]]; then
+      should_reissue=true
+    fi
+  fi
+fi
+
+if [[ "$should_reissue" == "false" ]] && klist -s -c "$DECS_KRB_CCACHE" 2>/dev/null; then
+  new_tmp_ccache
+  cp --preserve=mode,ownership -- "$ccache_path" "$tmp_ccache"
+  if timeout "$kinit_timeout" kinit -R -c "FILE:${tmp_ccache}" >/dev/null 2>&1; then
+    publish_tmp_ccache
+    exit 0
+  fi
+  cleanup_tmp_ccache
+fi
+
+issue_from_keytab
+DECS_KRB_REFRESH
+  then
+    changed=1
+  fi
+
+  if write_if_changed /etc/systemd/system/provi-lab-krb-refresh@.service 0644 <<'DECS_KRB_SERVICE'
+[Unit]
+Description=Refresh DECS Kerberos credential cache for %i
+[Service]
+Type=oneshot
+TimeoutStartSec=45
+ExecStart=/usr/local/sbin/provi-lab-krb-refresh /etc/provi/lab-krb/refresh.d/%i.env
+DECS_KRB_SERVICE
+  then
+    changed=1
+  fi
+
+  if write_if_changed /etc/systemd/system/provi-lab-krb-refresh@.timer 0644 <<'DECS_KRB_TIMER'
+[Unit]
+Description=Refresh DECS Kerberos credential cache for %i
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1h
+AccuracySec=5min
+[Install]
+WantedBy=timers.target
+DECS_KRB_TIMER
+  then
+    changed=1
+  fi
+
+  # 파일이 그대로면 systemd가 다시 읽을 이유가 없다.
+  if [[ "$changed" == 1 ]]; then
+    timeout "$SYSTEMCTL_TIMEOUT" systemctl daemon-reload
+  fi
+}
+
+# 새 계정(또는 삭제 뒤 다시 만든 계정)은 모든 DC 에 들어간 뒤에도 이 노드와 NAS 에서 한동안 틀리게
+# 보인다. 계정이 생기기 전의 조회 결과를 여러 층이 캐시하기 때문이다(2026-09-26 실측: DC 복제 12:00:15,
+# 노드 이름 조회 12:04:27 — 첫 조회로부터 winbind cache time 300초, NAS 는 12:02 에 엉뚱한 uid 였다가
+# 12:05 에 정상, 노드에서 본 홈 소유자 12:06:27). 그 사이 컨테이너가 뜨면 사용자가 자기 홈에 쓰지 못한다.
+# 이 캐시들은 여기서 비울 수 없다(net cache flush 는 winbind 이름 캐시를 지우지 못하고, NAS 는 권한 밖).
+# 그래서 config-server 가 check-identity 를 짧게 여러 번 불러 준비될 때까지 기다린다. 이 동작은 한 번
+# 보고 곧바로 끝나며 아무것도 만들지 않는다 — 끊기거나 겹쳐 돌아도 남는 것이 없다.
+# deploy 안에서 기다리지 않는 이유: SSH 가 끊겨도 원격 명령은 계속 돌아, 늦게 끝난 deploy 가 롤백(remove)
+# 뒤에 keytab 과 갱신 타이머를 되살린다.
+# 이 노드의 홈 마운트 위치. remount-farm-user-share-krb.sh 가 같은 규칙으로 마운트한다.
+node_home_root() {
+  local host num
+  host="$(hostname | tr '[:upper:]' '[:lower:]')"
+  num="${host#lab}"
+  [[ "$num" =~ ^[0-9]+$ ]] || { echo "cannot derive home mount from hostname: ${host}" >&2; return 1; }
+  printf '%s\n' "${LAB_NODE_HOME_ROOT_TEMPLATE//\{index\}/$num}"
+}
+
+# 한 번 보고 상태 한 줄을 출력한다: ready / name_pending / home_pending.
+check_identity() {
+  local got home keys
+  got="$(timeout 10 getent passwd "$USERNAME" | cut -d: -f3 || true)"
+  if [[ "$got" != "$UID_ARG" ]]; then
+    echo "identity_state=name_pending got=${got:-none}"
+    return 0
+  fi
+  home="$(node_home_root)/${USERNAME}"
+  got="$(timeout 10 stat -c '%u' "$home" 2>/dev/null || true)"
+  if [[ "$got" == "$UID_ARG" ]]; then
+    echo "identity_state=ready"
+    return 0
+  fi
+  # 이름은 이제 풀리는데, 이 노드 커널이 그 이름의 옛 매핑(nobody)을 들고 있으면 600초를 더 기다리게
+  # 된다. 그 키가 있을 때만 비운다 — 비우면 다음 조회가 방금 풀린 값으로 채운다. NAS 가 아직 이 uid 를
+  # 모르면(guest 로 보냄) 그런 키가 없으므로 비우지 않는다. 목록 형식이 달라 못 찾으면 캐시 만료까지
+  # 기다리게 될 뿐 틀린 결과는 없다.
+  # 목록을 먼저 받아 둔다 — grep -q 가 일찍 끝나면 pipefail 아래서 앞 명령의 SIGPIPE 가 실패로 잡힌다.
+  keys="$(nfsidmap -l 2>/dev/null || true)"
+  if grep -qE "^[[:space:]]*uid:([^@[:space:]]*\\\\)?${USERNAME}@" <<< "$keys"; then
+    nfsidmap -c >/dev/null 2>&1 || true
+  fi
+  echo "identity_state=home_pending owner=${got:-unreadable}"
+}
+
+case "$ACTION" in
+  check-identity)
+    [[ "$UID_ARG" =~ ^[0-9]+$ ]] || { echo "invalid uid" >&2; exit 1; }
+    check_identity
+    ;;
+  deploy)
+    [[ "$UID_ARG" =~ ^[0-9]+$ ]] || { echo "invalid uid" >&2; exit 1; }
+
+    install -d -o root -g root -m 0755 /etc/provi/lab-krb
+    install -d -o root -g root -m 0700 /etc/provi/lab-krb/keytabs
+    install -d -o root -g root -m 0700 /etc/provi/lab-krb/refresh.d
+
+    # keytab 바이트는 stdin으로 전달됨
+    base64 -d > "$KEYTAB"
+    chmod 400 "$KEYTAB"
+
+    cat > "$ENVFILE" <<EOF
+DECS_KRB_PRINCIPAL=${USERNAME}@${REALM}
+DECS_KRB_KEYTAB=${KEYTAB}
+DECS_KRB_CCACHE=FILE:${CCACHE_FILE}
+DECS_KRB_CCACHE_DIR=/run/user/${UID_ARG}
+DECS_KRB_UID=${UID_ARG}
+DECS_KRB_GID=${UID_ARG}
+EOF
+    chmod 400 "$ENVFILE"
+
+    install_decs_krb_refresh_units
+
+    # 첫 티켓은 직접 발급한다. systemd 경유(enable --now / start)는 그 순간 systemd가
+    # 바쁘면 통째로 멈추는데, 발급 자체는 systemd와 무관한 작업이다.
+    # 강제 재발급으로 받는다 — 같은 노드에 이 사용자의 다른 Pod 가 있어 유효한 ccache 가
+    # 남아 있으면 갱신 스크립트가 kinit -R 을 타고, -R 은 옛 PAC(그룹 정보)을 그대로
+    # 들고 온다. 그러면 방금 만든 Pod 가 옛 그룹으로 동작한다(admin_infra-proposed#153).
+    DECS_KRB_FORCE_REISSUE=true timeout "$REFRESH_TIMEOUT" /usr/local/sbin/provi-lab-krb-refresh "$ENVFILE"
+
+    # klist -s는 root(이 스크립트 실행 주체)가 자기 소유 파일을 읽는 것이라 소유권
+    # 불일치를 못 잡는다 — stat으로 실제 대상 uid 소유인지 확인
+    ccache_owner="$(stat -c '%u' "$CCACHE_FILE" 2>/dev/null || echo -1)"
+    if [[ "$ccache_owner" != "$UID_ARG" ]]; then
+      echo "ccache ownership mismatch: expected uid ${UID_ARG}, got ${ccache_owner}" >&2
+      exit 1
+    fi
+    KRB5CCNAME="FILE:${CCACHE_FILE}" klist -s
+
+    # 이후 1시간마다 갱신할 타이머를 건다. 여기서 실패하면 티켓이 24시간 뒤 만료되므로
+    # 조용히 넘기지 않고 실패로 보고한다(--no-reload: 지금 켜는 데는 재로딩이 필요 없다).
+    if ! timeout "$SYSTEMCTL_TIMEOUT" systemctl enable --no-reload "$TIMER" >/dev/null; then
+      echo "failed to enable ${TIMER}" >&2
+      exit 1
+    fi
+    if ! timeout "$SYSTEMCTL_TIMEOUT" systemctl is-active --quiet "$TIMER"; then
+      if ! timeout "$SYSTEMCTL_TIMEOUT" systemctl start "$TIMER"; then
+        echo "failed to start ${TIMER}" >&2
+        exit 1
+      fi
+    fi
+    ;;
+  refresh)
+    # AD 에서 그룹 멤버십이 바뀐 뒤 호출한다. 갱신 타이머는 renew 만료 24시간 전까지
+    # kinit -R 을 선호하고 -R 은 옛 PAC 을 유지하므로, 강제하지 않으면 그룹 변경이 최대
+    # 약 6일 반영되지 않는다(admin_infra-proposed#153).
+    [[ -f "$ENVFILE" ]] || { echo "no refresh env for ${USERNAME} on this node" >&2; exit 1; }
+    # 티켓은 임시 파일에 받아 성공했을 때만 옮긴다 — 중간에 ccache 가 비는 순간이 없어야
+    # rpc.gssd 가 그 틈에 실패하지 않는다. provi-lab-krb-refresh 가 그렇게 동작한다.
+    DECS_KRB_FORCE_REISSUE=true timeout "$REFRESH_TIMEOUT" /usr/local/sbin/provi-lab-krb-refresh "$ENVFILE"
+    # shellcheck disable=SC1090
+    source "$ENVFILE"
+    KRB5CCNAME="$DECS_KRB_CCACHE" klist -s
+    echo "decs_krb_refreshed username=${USERNAME}"
+    ;;
+  remove)
+    timeout "$SYSTEMCTL_TIMEOUT" systemctl disable --now --no-reload "$TIMER" >/dev/null 2>&1 || true
+    timeout "$SYSTEMCTL_TIMEOUT" systemctl reset-failed \
+      "provi-lab-krb-refresh@${USERNAME}.service" "$TIMER" >/dev/null 2>&1 || true
+    if [[ -f "$ENVFILE" ]]; then
+      # shellcheck disable=SC1090
+      source "$ENVFILE"
+      rm -f "${DECS_KRB_CCACHE#FILE:}" 2>/dev/null || true
+    fi
+    rm -f "$ENVFILE" "$KEYTAB"
+    ;;
+  sync-timers)
+    # 유닛 파일을 먼저 맞춘다 — Persistent=true 가 남아 있으면 되살려도 다음 재배포 때 또 멈춘다.
+    install_decs_krb_refresh_units
+    sync_failed=0
+    for keytab in /etc/provi/lab-krb/keytabs/*.keytab; do
+      [[ -e "$keytab" ]] || continue
+      user="$(basename "$keytab" .keytab)"
+      timer="provi-lab-krb-refresh@${user}.timer"
+      timeout "$SYSTEMCTL_TIMEOUT" systemctl is-enabled --quiet "$timer" || continue
+      next="$(timeout "$SYSTEMCTL_TIMEOUT" systemctl show -p NextElapseUSecMonotonic --value "$timer")"
+      [[ -z "$next" || "$next" == "infinity" ]] || continue
+      # 타이머 재시작으로는 안 살아난다. 갱신 서비스를 한 번 돌리면 그 실행 시각을 기준으로
+      # 1시간 간격이 다시 잡히고, 그 사이 만료된 티켓도 새로 받는다.
+      # 한 사용자가 실패해도 나머지는 되살리고, 실패는 끝에 보고한다.
+      if timeout "$SYSTEMCTL_TIMEOUT" systemctl start --no-block "provi-lab-krb-refresh@${user}.service"; then
+        echo "decs_krb_timer_revived username=${user}"
+      else
+        echo "failed to revive ${timer}" >&2
+        sync_failed=1
+      fi
+    done
+    [[ "$sync_failed" == 0 ]] || exit 1
+    ;;
+  idmap-group-sync)
+    # NFSv4(sec=krb5)는 chgrp 때 그룹을 "이름@도메인"으로 NAS에 보내고, NAS는 FARM\ 가 붙은 이름만 받는다.
+    # AD 멤버 노드는 winbind use default domain = yes 라 FARM\ 를 떼고 보내 group-dir-share의 chgrp이 실패한다.
+    # 해당 옵션을 끄면 check-identity 의 getent passwd <이름> 이 깨져 Pod 생성이 멈춰버리는 문제가 발생한다.
+    # 대신 공유 그룹마다 [Static]에 FARM\ 이 붙은 이름 한 줄을 추가한다.
+    #nfsidmap은 요청마다 이 파일을 새로 읽으므로 재시작도 캐시 비우기도 하지 않는다.
+    IDMAPD_CONF=/etc/idmapd.conf
+    default_domain="$(testparm -s --parameter-name='winbind use default domain' 2>/dev/null || true)"
+    case "$default_domain" in
+      Yes) ;;
+      No) echo "idmap_group_state=skipped"; exit 0 ;;   # DC는 원래 FARM\ 를 붙여 보낸다
+      *) echo "cannot read 'winbind use default domain': ${default_domain:-empty}" >&2; exit 1 ;;
+    esac
+
+    # 운영, 실험 스택 config-server가 같은 노드를 호출하므로 읽고 쓰는 동안 한 번에 하나만 추가할 수 있게 lock을 사용한다.
+    exec 9>/run/lock/ailab-idmapd.lock
+    flock -w 30 9 || { echo "idmapd.conf lock timeout" >&2; exit 1; }
+
+    added=()
+    declare -A queued=()
+    rc=0
+    while IFS= read -r group || [[ -n "$group" ]]; do
+      [[ -n "$group" ]] || continue
+      if [[ ! "$group" =~ $VALID_USERNAME_RE ]]; then
+        echo "idmap_group_state=invalid group=${group}"; rc=1; continue
+      fi
+      # @localdomain 한 줄만 둔다. 같은 gid 에 @farm.decs.internal 줄까지 있으면 어느 이름이 나갈지 정해지지 않는다.
+      line="${LAB_NIS_DOMAIN}\\${group}@localdomain = ${group}"
+      if grep -qxF -- "$line" "$IDMAPD_CONF" || [[ -n "${queued[$group]:-}" ]]; then
+        echo "idmap_group_state=present group=${group}"; continue
+      fi
+      # 로컬 그룹(예: sudo)을 AD 이름으로 내보내면 안 된다. AD에 아직 없는 그룹이어도 미리 써 둬도 된다(추가될 것이기 때문에)
+      if getent -s files group "$group" >/dev/null; then
+        echo "idmap_group_state=conflict group=${group}"; rc=1; continue
+      fi
+      queued[$group]=1
+      added+=("$group")
+    done
+
+    if (( ${#added[@]} > 0 )); then
+      last_section="$(grep -E '^[[:space:]]*\[' "$IDMAPD_CONF" | tail -n 1 | tr -d '[:space:]' || true)"
+      [[ "$last_section" == "[Static]" ]] || { echo "[Static] is not the last section of $IDMAPD_CONF" >&2; exit 1; }
+      [[ -z "$(tail -c 1 "$IDMAPD_CONF")" ]] || { echo "$IDMAPD_CONF does not end with a newline" >&2; exit 1; }
+
+      backup="${IDMAPD_CONF}.decs-idmap-alias-$(date +%Y%m%d%H%M%S)"
+      [[ -e "$backup" ]] || cp -p -- "$IDMAPD_CONF" "$backup"
+      cp -p -- "$IDMAPD_CONF" "${IDMAPD_CONF}.new"
+      for group in "${added[@]}"; do
+        printf '%s\\%s@localdomain = %s\n' "$LAB_NIS_DOMAIN" "$group" "$group" >> "${IDMAPD_CONF}.new"
+      done
+      # 추가만 있어야 한다 — 하나라도 다르면 원본을 그대로 두고 멈춘다. mv 는 한 번에 바뀌어
+      # nfsidmap 이 반쯤 쓰인 파일을 읽는 순간이 없다.
+      n_add="$(diff -- "$IDMAPD_CONF" "${IDMAPD_CONF}.new" | grep -c '^>' || true)"
+      n_del="$(diff -- "$IDMAPD_CONF" "${IDMAPD_CONF}.new" | grep -c '^<' || true)"
+      if [[ "$n_add" != "${#added[@]}" || "$n_del" != 0 ]]; then
+        rm -f -- "${IDMAPD_CONF}.new"
+        echo "unexpected idmapd.conf change (added ${n_add}, removed ${n_del}); left unchanged" >&2
+        exit 1
+      fi
+      mv -f -- "${IDMAPD_CONF}.new" "$IDMAPD_CONF"
+      for group in "${added[@]}"; do
+        echo "idmap_group_state=added group=${group}"
+      done
+    fi
+    exit "$rc"
+    ;;
+  *)
+    echo "unknown action: $ACTION" >&2
+    exit 1
+    ;;
+esac

@@ -1,0 +1,14 @@
+{{- if and (eq (include "containerssh-config-server.clusterId" .) "lab") .Values.lab.lifecycleDependenciesReady }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "containerssh-config-server.fullname" . }}-phase7b-contract
+  labels:
+    {{- include "containerssh-config-server.labels" . | nindent 4 }}
+data:
+  storageHost: {{ .Values.nas.ssh.host | quote }}
+  storagePort: {{ .Values.nas.ssh.port | quote }}
+  canaryUsername: {{ .Values.phase7b.canary.username | quote }}
+  canaryCleanupNode: {{ .Values.phase7b.canary.cleanupNode | quote }}
+  excludedNodes: {{ join "," .Values.phase7b.excludedNodes | quote }}
+{{- end }}

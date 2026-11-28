@@ -1,0 +1,66 @@
+# Phase 7-B LAB forced-command helpers
+
+이 디렉터리는 LAB Config Server가 사용하는 세 SSH 키의 원격 권한 경계다. 세
+dispatcher는 `SSH_ORIGINAL_COMMAND`의 프로필과 현재 Config Server가 실제로 보내는
+명령 문법만 허용한다.
+
+- `provi-phase7b-node-dispatch`: `lab-node-v1`; LAB1–4, LAB6–9만 허용한다.
+  LAB5/LAB10에서는 `probe`를 포함한 모든 호출을 거부한다. 설치기에 포함된 LAB 전용
+  `provi-phase7b-lab-node-admin`과 `provi-phase7b-lab-pod-nfs`만 호출한다.
+- `provi-phase7b-directory-dispatch`: `lab-directory-v1`; 설치기에 포함된 LAB 전용
+  `provi-phase7b-lab-directory-admin`의 계정·그룹 명령 중 현재 호출 집합만 전달한다.
+- `provi-phase7b-storage-dispatch`: `lab-storage-v1`; Config Server의 홈 조회·생성·
+  권한 설정·GSS flush·크기 조회·삭제·id 그룹 조회만 셸 평가 없이 실행한다.
+  root mutation은 storage root를 구성요소별 `O_NOFOLLOW`로 연 directory fd에
+  상대적으로 수행하므로 검사 뒤 pathname/symlink 교체로 root 밖을 건드릴 수 없다.
+
+설치기는 계정을 만들거나 기존 delegate를 인수하지 않는다. 각 역할의 전용 계정은
+설치 전 외부 입력으로 준비되어 있어야 하며 다음 계약을 모두 만족하지 않으면 설치가
+중단된다.
+
+- UID 1000–59999(65534 제외), 계정명과 같은 단독 private primary group, supplementary
+  group 없음
+- 잠긴 password/shadow credential과 `/bin/bash` shell. 이 shell은 SSH forced-command
+  실행에만 필요하며 password 로그인은 허용하지 않는다.
+- home은 `/var/lib/provi-phase7b-helper/accounts/<role>/<account>`이고 root:root 0755,
+  symlink가 아닌 단일 link 디렉터리
+
+공개키 파일은 한 줄짜리 ED25519 공개키여야 한다. 전용 계정의 `.ssh`와
+`authorized_keys`는 root 소유가 되며, 키의 forced-command는
+`sudo -n /usr/local/sbin/provi-phase7b-*-dispatch` 하나뿐이다. 설치기는 이 dispatcher
+하나만 NOPASSWD로 허용하는 root 소유 sudoers 조각을 함께 설치하므로 계정 자신이
+forced-command나 root 권한 경계를 우회할 수 없다.
+
+역할별 설치 입력은 아래 계약을 따른다. LAB idmap short domain은 대문자 `LAB`가 아닌
+정확히 소문자 `lab`이고, storage user root와 node NFS export는 모두
+`/294t/dcloud/share/user-share`, NFS data host는 `100.100.100.100`이다.
+
+```bash
+sudo ./install-phase7b-forced-command.sh \
+  --role node --account lab-node-helper --public-key-file /root/lab-node-helper.pub \
+  --realm '<REVIEWED_LAB_REALM>' --idmap-domain lab \
+  --home-root-template '/home/tako{index}/share/user-share' \
+  --nas-host 100.100.100.100 --nas-export /294t/dcloud/share/user-share \
+  --nas-network '<REVIEWED_LAB_NFS_CIDR>' --pod-mount-root /run/provi/lab-nfs
+
+sudo ./install-phase7b-forced-command.sh \
+  --role directory --account lab-directory-helper --public-key-file /root/lab-directory-helper.pub \
+  --realm '<REVIEWED_LAB_REALM>' --idmap-domain lab
+
+sudo ./install-phase7b-forced-command.sh \
+  --role storage --account lab-storage-helper --public-key-file /root/lab-storage-helper.pub \
+  --storage-root /294t/dcloud/share/user-share --idmap-domain lab
+```
+
+롤백은 설치 영수증, dispatcher 해시, storage 설정 해시, 관리된 키 줄 수가 모두
+일치할 때만 실행된다.
+
+```bash
+sudo ./rollback-phase7b-forced-command.sh node
+```
+
+설치와 롤백은 Docker, mount, systemd, `sshd_config`를 변경하지 않는다. 노드의
+`audit-runtime`도 Docker identity, 관련 mount와 unit 상태를 읽어 digest만 출력한다.
+실제 lifecycle 명령은 이 디렉터리에 포함되어 함께 설치되는 LAB 전용 delegate만
+수행한다. 기존 FARM delegate, `decs-lab-nfs-client`, Docker 컨테이너, mount, systemd
+unit은 설치·롤백 과정에서 변경하지 않는다.

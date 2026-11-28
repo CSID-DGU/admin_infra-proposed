@@ -1,0 +1,43 @@
+#!/bin/bash
+# LAB directory forced-command boundary.
+set -euo pipefail
+
+readonly PROFILE='lab-directory-v1'
+readonly DELEGATE='/usr/local/sbin/provi-phase7b-lab-directory-admin'
+readonly NAME_RE='[a-z_][a-z0-9_-]{0,31}'
+readonly ID_RE='[0-9]+'
+die() { echo "phase7b-directory-dispatch: $*" >&2; exit 64; }
+
+original="${SSH_ORIGINAL_COMMAND:-}"
+[[ "$original" == "$PROFILE "* ]] || die 'missing or invalid command profile'
+action="${original#"$PROFILE "}"
+
+if [[ "$action" == probe ]]; then
+  [[ -x "$DELEGATE" ]] || die 'delegate is absent'
+  printf 'probe=ok\n'
+  exit 0
+fi
+
+case "$action" in
+  create\ *)
+    [[ "$action" =~ ^create\ ${NAME_RE}\ ${ID_RE}\ ${ID_RE}$ ]] || die 'invalid create action'
+    ;;
+  await-replicated\ *)
+    [[ "$action" =~ ^await-replicated\ ${NAME_RE}\ ${ID_RE}$ ]] || die 'invalid await-replicated action'
+    ;;
+  delete\ *)
+    [[ "$action" =~ ^delete\ ${NAME_RE}$ ]] || die 'invalid delete action'
+    ;;
+  group-create\ *)
+    [[ "$action" =~ ^group-create\ ${NAME_RE}\ ${ID_RE}$ ]] || die 'invalid group-create action'
+    ;;
+  group-addmember\ *|group-removemember\ *)
+    [[ "$action" =~ ^(group-addmember|group-removemember)\ ${NAME_RE}\ ${NAME_RE}$ ]] \
+      || die 'invalid group membership action'
+    ;;
+  *) die 'action is outside the LAB directory allowlist' ;;
+esac
+
+[[ -x "$DELEGATE" ]] || die 'delegate is absent'
+export SSH_ORIGINAL_COMMAND="$action"
+exec "$DELEGATE"
