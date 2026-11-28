@@ -106,6 +106,7 @@ def test_lab_api_bootstrap_writer_and_dependency_gates_are_explicit():
         'lab-config-redis.ailab-operation.svc.cluster.local',
         '.verifyMode == "noprobe"',
         '.api.readOnly == true',
+        '.nfs.podMountRoot == "/run/provi/lab-nfs"',
         'CONFIG_API_READ_ONLY',
         'read_only == true',
         'storageclass lab-config-local',
@@ -136,6 +137,7 @@ def test_lab_phase7a_ssh_placeholder_bridge_is_exact_and_postcheck_is_strict():
     bootstrap = source[bootstrap_start:bootstrap_end]
 
     for override in (
+        '--set-string "nfs.podMountRoot=/run/provi/lab-nfs"',
         '--set-string "cluster.ssh.keyPath="',
         '--set-string "cluster.adSsh.keyPath="',
         '--set-string "nas.ssh.keyPath="',
@@ -198,8 +200,14 @@ def test_lab_values_validator_executes_exact_phase7a_transition_matrix():
     normalized["cluster"]["ssh"]["keyPath"] = ""
     normalized["cluster"]["adSsh"]["keyPath"] = ""
     normalized["nas"]["ssh"]["keyPath"] = ""
+    normalized["nfs"]["podMountRoot"] = "/run/provi/lab-nfs"
     assert _run_lab_values_validator(normalized, True).returncode == 0
     assert _run_lab_values_validator(normalized, False).returncode == 0
+
+    wrong_root = deepcopy(normalized)
+    wrong_root["nfs"]["podMountRoot"] = "/run/provi/nfs"
+    assert _run_lab_values_validator(wrong_root, True).returncode == 0
+    assert _run_lab_values_validator(wrong_root, False).returncode != 0
 
     for field_path in (
         ("cluster", "ssh", "keyPath"),

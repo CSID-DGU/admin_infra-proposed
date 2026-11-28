@@ -655,12 +655,22 @@ def test_lab_api_profile_wires_only_lab_foundation_and_local_storage_contracts()
         'name: "lab-config-server-api-token"',
         "claimName: REPLACE_WITH_LAB_IMAGE_STORE_PVC",
         "claimName: REPLACE_WITH_LAB_KUBE_SHARE_PVC",
+        'name: POD_NFS_MOUNT_ROOT\n              value: "/run/provi/lab-nfs"',
     ):
         assert exact_value in rendered
     assert "kind: PersistentVolume" not in rendered
     assert "kind: PersistentVolumeClaim" not in rendered
     assert "nfs:" not in rendered
     assert "192.168.2." not in rendered
+
+
+def test_lab_api_only_profile_rejects_the_farm_compatible_pod_nfs_root():
+    stderr = _render_failure(
+        "lab-config", "values-lab.example.yaml",
+        "--set-string", "nfs.podMountRoot=/run/provi/nfs",
+    )
+    assert "Phase 7-B 전 LAB" in stderr
+    assert "/run/provi/lab-nfs" in stderr
 
 
 def test_release_can_pin_the_config_server_image_by_registry_digest():

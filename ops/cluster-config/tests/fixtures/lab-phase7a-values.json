@@ -25,7 +25,12 @@
       "nodes": []
     }
   },
-  "nfs": {"server": "", "userSharePath": "", "kubeSharePath": ""},
+  "nfs": {
+    "server": "",
+    "userSharePath": "",
+    "kubeSharePath": "",
+    "podMountRoot": "/run/provi/nfs"
+  },
   "nas": {
     "ssh": {
       "host": "",
