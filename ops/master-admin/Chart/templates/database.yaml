@@ -298,6 +298,33 @@ spec:
               mountPath: /data
               readOnly: true
       {{- end }}
+        # The memory-backed runtime volume is created root:root by kubelet,
+        # while the Redis process deliberately runs as 999:999.  Prepare only
+        # that disposable tmpfs here; do not apply fsGroup to the retained
+        # /data volume because its root-owned restore receipt is immutable.
+        - name: prepare-redis-runtime
+          image: {{ include "provi-master-admin.redisImage" . | quote }}
+          imagePullPolicy: {{ .Values.redis.image.pullPolicy }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              test -d /run/redis
+              test ! -L /run/redis
+              chmod 0700 /run/redis
+              chown 999:999 /run/redis
+              test "$(stat -Lc '%u:%g:%a' /run/redis)" = "999:999:700"
+          securityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN"]
+          volumeMounts:
+            - name: runtime
+              mountPath: /run/redis
       containers:
         - name: redis
           image: {{ include "provi-master-admin.redisImage" . | quote }}
@@ -317,17 +344,16 @@ spec:
                   'appendfsync everysec' \
                   'save 900 1' \
                   'save 300 10' \
-                  'save 60 10000' \
-                  'user default off'
+                  'save 60 10000'
                 {{- if eq .Values.dataMode "RESTORE" }}
                 # RESTORE is isolated: application replicas and ingress are zero.
                 # The maintenance importer needs the native RESTORE command so
                 # Redis can persist a binary-safe RDB clone into the target AOF.
-                printf 'user default on >%s ~* +@all\n' "$REDIS_PASSWORD"
+                printf 'user default reset on >%s ~* &* +@all\n' "$REDIS_PASSWORD"
                 {{- else if .Values.redis.readOnly }}
-                printf 'user default on >%s ~* +@read +ping +select -@dangerous\n' "$REDIS_PASSWORD"
+                printf 'user default reset on >%s ~* &* +@read +ping +select -@dangerous\n' "$REDIS_PASSWORD"
                 {{- else }}
-                printf 'user default on >%s ~* +@all -@dangerous\n' "$REDIS_PASSWORD"
+                printf 'user default reset on >%s ~* &* +@all -@dangerous\n' "$REDIS_PASSWORD"
                 {{- end }}
               } > /run/redis/redis.conf
               exec redis-server /run/redis/redis.conf

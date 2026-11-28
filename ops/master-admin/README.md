@@ -36,7 +36,13 @@ RESTORE는 FE/BE가 0대이고 Ingress가 없을 때만 렌더되며, MySQL/Redi
 검증하고, 메모리의 검증된 데이터로 AOF를 만든 뒤 일반 AOF 설정으로 두 번 재시작해
 다시 검증해야 한다. 복구용 Pod를 만들기 전에 각 local PV 루트는 `999:999:0700`으로
 미리 준비한다. MySQL/Redis Pod에는 `fsGroup`을 설정하지 않는다. kubelet의 재귀 소유권
-변경이 복구 영수증을 바꾸지 못하게 하기 위해서다. 복구가 끝나면 임시 파일을 먼저
+변경이 복구 영수증을 바꾸지 못하게 하기 위해서다. Redis 설정 파일은 retained `/data`가
+아니라 memory `emptyDir`인 `/run/redis`에
+생성한다. 전용 initContainer가 이 tmpfs 하나만 `999:999:0700`으로 준비하며, Redis 본체는
+UID/GID 999로 실행된다. 현재 모드의 `user default` ACL은 `reset on`으로 기존 기본 권한과
+`nopass` 상태를 먼저 제거한 뒤 정확히 한 번만 생성한다.
+따라서 tmpfs 쓰기 권한을 맞추기 위해 retained 데이터 볼륨이나 복구 영수증의 소유권을
+변경하지 않는다. 복구가 끝나면 임시 파일을 먼저
 검증한 뒤 각 PV 루트에 아래 `root:root:0444` 영수증을 원자적으로 설치한다. 시각은 UTC
 RFC3339 초 단위다.
 
