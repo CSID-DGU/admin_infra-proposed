@@ -156,10 +156,10 @@ def test_activation_evidence_publication_is_no_clobber_and_preserves_safe_audits
     publisher_start = source.index("publish_evidence_file() {")
     publisher_end = source.index("\n}\n\nprepare_evidence_destination", publisher_start)
     publisher = source[publisher_start:publisher_end]
-    assert '[[ ! -e "$target" && ! -L "$target" ]]' in publisher
+    assert 'if [[ -e "$target" || -L "$target" ]]' in publisher
+    assert 'cmp -s -- "$source" "$target"' in publisher
     assert 'ln -- "$temporary" "$target"' in publisher
     assert "svmanager:svmanager:600:1" in publisher
-    assert 'cmp -s -- "$source" "$target"' in publisher
 
     persistence_start = source.index("persist_evidence() {")
     persistence_end = source.index("\n}\ncleanup()", persistence_start)
@@ -182,6 +182,9 @@ def test_activation_evidence_publication_is_no_clobber_and_preserves_safe_audits
         assert safe_file in persistence
     assert "known_hosts" not in persistence
     assert "secret.json" not in persistence
+    assert persistence.rfind('publish_evidence_file "$WORK_DIR/result.txt"') > persistence.rfind(
+        "canary-result.txt"
+    )
 
 
 def test_activation_has_no_host_runtime_mutator_commands():

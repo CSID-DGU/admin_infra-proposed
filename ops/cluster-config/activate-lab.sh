@@ -120,7 +120,12 @@ publish_evidence_file() {
   local source=$1 target=$2 temporary=
   [[ -f "$source" && ! -L "$source" ]] || return 1
   validate_evidence_directory || return 1
-  [[ ! -e "$target" && ! -L "$target" ]] || return 1
+  if [[ -e "$target" || -L "$target" ]]; then
+    [[ -f "$target" && ! -L "$target" ]] || return 1
+    [[ $(stat -Lc '%U:%G:%a:%h' "$target") == svmanager:svmanager:600:1 ]] || return 1
+    cmp -s -- "$source" "$target"
+    return
+  fi
   temporary=$(mktemp "$EVIDENCE_DIR/.publish.XXXXXXXX") || return 1
   if ! install -m 0600 -- "$source" "$temporary" \
     || ! cmp -s -- "$source" "$temporary" \
@@ -175,13 +180,18 @@ persist_evidence() {
     "${PREVIOUS_REVISION:-unavailable}" "${FINAL_REVISION:-unavailable}" "$CHANGE_STARTED" \
     "$CANARY_DISPATCHED" "$CANARY_CLEANUP_CONFIRMED" "$ACTIVE_ATTEMPTED" \
     >"$WORK_DIR/result.txt"
-  for file in result.txt release-before.txt release-final.txt secret-contract.tsv \
+  # Publish the terminal result last. If an earlier file publication fails, a
+  # success marker can therefore never describe an incomplete evidence set.
+  # Exact existing files are accepted by publish_evidence_file so the EXIT trap
+  # can finish a partially published failure set without overwriting anything.
+  for file in release-before.txt release-final.txt secret-contract.tsv \
     storage-known-host-fingerprint.txt protected-before.tsv protected-after.tsv \
     runtime-before.txt runtime-after-canary.txt runtime-final.txt \
     probe-before.txt probe-after-canary.txt probe-final.txt canary-result.txt; do
     [[ -f "$WORK_DIR/$file" ]] || continue
     publish_evidence_file "$WORK_DIR/$file" "$EVIDENCE_DIR/$file" || return 1
   done
+  publish_evidence_file "$WORK_DIR/result.txt" "$EVIDENCE_DIR/result.txt"
 }
 cleanup() {
   local rc=$?
