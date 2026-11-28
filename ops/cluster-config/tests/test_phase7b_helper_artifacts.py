@@ -179,6 +179,97 @@ def test_installer_uses_root_owned_forced_sudo_boundary_and_receipted_rollback()
     assert "this installer never creates accounts" in install
     assert "LAB delegate already exists; refusing to claim any pre-existing file" in install
     assert '[[ ! -e "$delegate" ||' not in install
+    assert "stat -c '%U:%G:%a' -- \"$account_home\"" in install
+    assert "stat -c '%U:%G:%a:%h' \"$account_home\"" not in install
+    assert "dedicated helper account home must be root:root 0755 with one link" not in install
+
+
+def run_storage_installer_with_disposable_root(tmp_path, home_state):
+    prefix = tmp_path / "install-root"
+    home_parent = prefix / "home"
+    home_parent.mkdir(parents=True)
+    account_home = home_parent / "lab-storage-helper"
+    if home_state == "symlink":
+        outside = tmp_path / "outside-home"
+        outside.mkdir()
+        account_home.symlink_to(outside, target_is_directory=True)
+    else:
+        account_home.mkdir()
+        # A normal directory gains one link for every direct child. This makes
+        # the regression explicit: a valid account home commonly has nlink > 1.
+        (account_home / "existing-child").mkdir()
+        account_home.chmod(0o700 if home_state == "mode" else 0o755)
+
+    public_key = tmp_path / "helper.pub"
+    public_key.write_text(
+        "ssh-ed25519 "
+        "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "
+        "phase7b-test\n"
+    )
+    env = os.environ.copy()
+    env["PHASE7B_INSTALL_ROOT"] = str(prefix)
+
+    if home_state == "owner":
+        fake_bin = tmp_path / "fake-bin"
+        fake_bin.mkdir()
+        fake_stat = fake_bin / "stat"
+        fake_stat.write_text(
+            "#!/bin/bash\n"
+            "if [[ \"${!#}\" == \"$TEST_ACCOUNT_HOME\" && \"${1:-}\" == -c ]]; then\n"
+            "  printf '%s\\n' 'nobody:nogroup:755'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exec /usr/bin/stat \"$@\"\n"
+        )
+        fake_stat.chmod(0o755)
+        env["TEST_ACCOUNT_HOME"] = str(account_home)
+        env["PATH"] = f"{fake_bin}:{env['PATH']}"
+
+    command = [
+        str(HELPERS / "install-phase7b-forced-command.sh"),
+        "--role", "storage",
+        "--account", "lab-storage-helper",
+        "--public-key-file", str(public_key),
+        "--storage-root", "/294t/dcloud/share/user-share",
+        "--idmap-domain", "lab",
+    ]
+    if os.geteuid() != 0:
+        unshare = shutil.which("unshare")
+        if not unshare:
+            pytest.skip("behavioral installer test needs root or unshare")
+        probe = subprocess.run(
+            [unshare, "-Ur", "true"], capture_output=True, text=True
+        )
+        if probe.returncode != 0:
+            pytest.skip("unprivileged user namespaces are unavailable")
+        command = [unshare, "-Ur", *command]
+
+    return subprocess.run(command, env=env, text=True, capture_output=True), account_home
+
+
+def test_installer_accepts_valid_account_home_with_normal_directory_link_count(tmp_path):
+    result, account_home = run_storage_installer_with_disposable_root(tmp_path, "valid")
+
+    assert account_home.stat().st_nlink >= 3
+    assert result.returncode == 0, result.stderr
+    assert "PHASE7B_HELPER_INSTALL=success" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("home_state", "expected_error"),
+    [
+        ("mode", "must be owned by root:root with mode 0755"),
+        ("owner", "must be owned by root:root with mode 0755"),
+        ("symlink", "must be a non-symlink directory"),
+    ],
+)
+def test_installer_rejects_unsafe_account_home_metadata(
+    tmp_path, home_state, expected_error
+):
+    result, _ = run_storage_installer_with_disposable_root(tmp_path, home_state)
+
+    assert result.returncode != 0
+    assert expected_error in result.stderr
 
 
 def test_helper_dependencies_are_required_only_by_the_actions_that_use_them():
