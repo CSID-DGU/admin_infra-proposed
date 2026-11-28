@@ -133,11 +133,11 @@ if [[ "$ROLE" == node ]]; then
      && "$MOUNT_OPTIONS" =~ ^[A-Za-z0-9=,._-]+$ && ",${MOUNT_OPTIONS}," == *,sec=krb5,* ]] \
     || { echo 'safe NAS network and Kerberos mount options are required' >&2; exit 1; }
   for command in base64 flock getent ip iptables kinit klist mount nc nsenter rpc.gssd \
-    ss systemctl systemd-run testparm timeout umount unshare; do
+    ss systemctl systemd-run timeout umount unshare; do
     command -v "$command" >/dev/null 2>&1 || { echo "required node helper command is absent: $command" >&2; exit 1; }
   done
 elif [[ "$ROLE" == directory ]]; then
-  for command in base64 dig ldbsearch python3 samba-tool; do
+  for command in base64 dig python3 samba-tool; do
     command -v "$command" >/dev/null 2>&1 || { echo "required directory helper command is absent: $command" >&2; exit 1; }
   done
 elif [[ "$ROLE" != directory ]]; then

@@ -1,7 +1,10 @@
 import importlib.machinery
 import importlib.util
 import os
+import shlex
+import shutil
 import subprocess
+import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -176,6 +179,159 @@ def test_installer_uses_root_owned_forced_sudo_boundary_and_receipted_rollback()
     assert "this installer never creates accounts" in install
     assert "LAB delegate already exists; refusing to claim any pre-existing file" in install
     assert '[[ ! -e "$delegate" ||' not in install
+
+
+def test_helper_dependencies_are_required_only_by_the_actions_that_use_them():
+    install = read("install-phase7b-forced-command.sh")
+    node = read("delegates/provi-phase7b-lab-node-admin")
+    directory = read("delegates/provi-phase7b-lab-directory-admin")
+
+    # Neither command is used by the directory delegate, and testparm is only
+    # needed by the node delegate's idmap-group-sync action on Samba members.
+    assert "ldbsearch" not in install
+    assert "ldbsearch" not in directory
+    assert "testparm" not in install
+    assert "SMB_CONF=/etc/samba/smb.conf" in node
+    assert '[[ ! -e "$SMB_CONF" && ! -L "$SMB_CONF" ]]' in node
+    assert "default_domain=No" in node
+    assert 'testparm_path="$(command -v testparm 2>/dev/null || true)"' in node
+    assert '[[ "$testparm_path" == /* && -f "$testparm_path" && -x "$testparm_path" ]]' in node
+    assert (
+        'if ! default_domain="$("$testparm_path" -s '
+        "--parameter-name='winbind use default domain' \"$SMB_CONF\" 2>/dev/null)\"; then"
+        in node
+    )
+
+    idmap_block = node.split("  idmap-group-sync)", 1)[1]
+    idmap_block = idmap_block.split("    # 운영, 실험 스택", 1)[0]
+    assert 'case "$default_domain" in' in idmap_block
+    assert "Yes) ;;" in idmap_block
+    assert 'No) echo "idmap_group_state=skipped"; exit 0 ;;' in idmap_block
+    assert "cannot parse 'winbind use default domain'" in idmap_block
+    assert "cannot read 'winbind use default domain'" in idmap_block
+    assert "install" not in idmap_block
+
+
+def run_idmap_group_sync(tmp_path, *, smb_conf, testparm_output=None, testparm_rc=0):
+    """Execute the delegate's exact idmap action body against disposable paths."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    flock = shutil.which("flock")
+    assert flock, "behavioral delegate tests require flock"
+    (fake_bin / "flock").symlink_to(flock)
+
+    idmapd = tmp_path / "idmapd.conf"
+    original_idmapd = "[General]\nDomain = localdomain\n\n[Static]\n"
+    idmapd.write_text(original_idmapd)
+    smb = tmp_path / "smb.conf"
+    if smb_conf:
+        smb.write_text("[global]\nwinbind use default domain = yes\n")
+
+    if testparm_output is not None:
+        testparm = fake_bin / "testparm"
+        testparm.write_text(
+            "#!/bin/bash\n"
+            f"printf '%s\\n' \"$@\" > {shlex.quote(str(tmp_path / 'testparm.args'))}\n"
+            "printf '%s' \"$FAKE_TESTPARM_OUTPUT\"\n"
+            "exit \"$FAKE_TESTPARM_RC\"\n"
+        )
+        testparm.chmod(0o755)
+
+    node = read("delegates/provi-phase7b-lab-node-admin")
+    action = node.split("  idmap-group-sync)", 1)[1]
+    action = action.split("\n    ;;\n  *)", 1)[0]
+    action = textwrap.dedent(action)
+    assert action.count("IDMAPD_CONF=/etc/idmapd.conf") == 1
+    assert action.count("SMB_CONF=/etc/samba/smb.conf") == 1
+    assert action.count("exec 9>/run/lock/ailab-idmapd.lock") == 1
+    action = action.replace(
+        "IDMAPD_CONF=/etc/idmapd.conf",
+        f"IDMAPD_CONF={shlex.quote(str(idmapd))}",
+        1,
+    ).replace(
+        "SMB_CONF=/etc/samba/smb.conf",
+        f"SMB_CONF={shlex.quote(str(smb))}",
+        1,
+    ).replace(
+        "exec 9>/run/lock/ailab-idmapd.lock",
+        f"exec 9>{shlex.quote(str(tmp_path / 'idmapd.lock'))}",
+        1,
+    )
+    script = "set -euo pipefail\nLAB_NIS_DOMAIN=lab\n" + action
+    env = {
+        "PATH": str(fake_bin),
+        "FAKE_TESTPARM_OUTPUT": testparm_output or "",
+        "FAKE_TESTPARM_RC": str(testparm_rc),
+    }
+    result = subprocess.run(
+        ["/bin/bash", "-c", script], input="", env=env, text=True, capture_output=True
+    )
+    args_path = tmp_path / "testparm.args"
+    parser_args = args_path.read_text().splitlines() if args_path.exists() else None
+    return result, idmapd.read_text(), original_idmapd, parser_args
+
+
+def test_idmap_group_sync_skips_without_samba_config_or_testparm(tmp_path):
+    result, idmapd, original, parser_args = run_idmap_group_sync(
+        tmp_path, smb_conf=False
+    )
+
+    assert result.returncode == 0
+    assert result.stdout == "idmap_group_state=skipped\n"
+    assert parser_args is None
+    assert idmapd == original
+
+
+@pytest.mark.parametrize(
+    ("testparm_output", "expected_stdout"),
+    [("Yes\n", ""), ("No\n", "idmap_group_state=skipped\n")],
+)
+def test_idmap_group_sync_parses_the_exact_present_samba_config(
+    tmp_path, testparm_output, expected_stdout
+):
+    result, idmapd, original, parser_args = run_idmap_group_sync(
+        tmp_path, smb_conf=True, testparm_output=testparm_output
+    )
+
+    assert result.returncode == 0
+    assert result.stdout == expected_stdout
+    assert parser_args == [
+        "-s",
+        "--parameter-name=winbind use default domain",
+        str(tmp_path / "smb.conf"),
+    ]
+    assert idmapd == original
+
+
+@pytest.mark.parametrize(
+    ("testparm_output", "testparm_rc", "expected_error"),
+    [
+        (None, 0, "testparm is unavailable"),
+        ("Yes\n", 23, "cannot parse 'winbind use default domain'"),
+        ("yes\n", 0, "cannot read 'winbind use default domain': yes"),
+    ],
+)
+def test_idmap_group_sync_fails_closed_without_changing_idmapd(
+    tmp_path, testparm_output, testparm_rc, expected_error
+):
+    result, idmapd, original, parser_args = run_idmap_group_sync(
+        tmp_path,
+        smb_conf=True,
+        testparm_output=testparm_output,
+        testparm_rc=testparm_rc,
+    )
+
+    assert result.returncode != 0
+    assert expected_error in result.stderr
+    assert idmapd == original
+    if testparm_output is None:
+        assert parser_args is None
+    else:
+        assert parser_args == [
+            "-s",
+            "--parameter-name=winbind use default domain",
+            str(tmp_path / "smb.conf"),
+        ]
 
 
 def test_exact_lab_storage_and_idmap_contract_is_consistent():

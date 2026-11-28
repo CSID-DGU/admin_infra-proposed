@@ -64,3 +64,10 @@ sudo ./rollback-phase7b-forced-command.sh node
 실제 lifecycle 명령은 이 디렉터리에 포함되어 함께 설치되는 LAB 전용 delegate만
 수행한다. 기존 FARM delegate, `decs-lab-nfs-client`, Docker 컨테이너, mount, systemd
 unit은 설치·롤백 과정에서 변경하지 않는다.
+
+설치기는 실제 delegate가 사용하지 않는 `ldbsearch`를 directory role의 사전 조건으로
+요구하지 않는다. Node role도 설치 시 `testparm`을 요구하거나 대체 명령을 만들지 않는다.
+`idmap-group-sync` 실행 시 `/etc/samba/smb.conf`가 없으면 Samba의 canonical default인
+`winbind use default domain = No`로 판단해 쓰기 없이 건너뛴다. 설정 파일이 존재하는
+노드에서는 그 시점에 실제 `testparm` 실행 파일과 정확한 `Yes`/`No` 결과를 요구하며,
+명령이 없거나 파싱 실패·다른 출력이면 `/etc/idmapd.conf`를 변경하기 전에 실패한다.

@@ -386,10 +386,26 @@ EOF
     # 대신 공유 그룹마다 [Static]에 FARM\ 이 붙은 이름 한 줄을 추가한다.
     #nfsidmap은 요청마다 이 파일을 새로 읽으므로 재시작도 캐시 비우기도 하지 않는다.
     IDMAPD_CONF=/etc/idmapd.conf
-    default_domain="$(testparm -s --parameter-name='winbind use default domain' 2>/dev/null || true)"
+    SMB_CONF=/etc/samba/smb.conf
+    if [[ ! -e "$SMB_CONF" && ! -L "$SMB_CONF" ]]; then
+      # Samba configuration이 없는 일반 LAB worker의 canonical default는 No다. 이 경우
+      # idmap alias가 필요하지 않으므로 testparm 패키지를 요구하지 않고 바로 끝낸다.
+      default_domain=No
+    else
+      # Samba configuration이 있는 AD member에서만 실제 parser가 필요하다. Installer가
+      # fake testparm을 만들거나 이 오류를 숨기지 않으며, command/output이 불완전하면
+      # idmapd.conf를 쓰기 전에 fail closed 한다.
+      testparm_path="$(command -v testparm 2>/dev/null || true)"
+      [[ "$testparm_path" == /* && -f "$testparm_path" && -x "$testparm_path" ]] \
+        || { echo "cannot inspect existing $SMB_CONF: testparm is unavailable" >&2; exit 1; }
+      if ! default_domain="$("$testparm_path" -s --parameter-name='winbind use default domain' "$SMB_CONF" 2>/dev/null)"; then
+        echo "cannot parse 'winbind use default domain' from $SMB_CONF" >&2
+        exit 1
+      fi
+    fi
     case "$default_domain" in
       Yes) ;;
-      No) echo "idmap_group_state=skipped"; exit 0 ;;   # DC는 원래 FARM\ 를 붙여 보낸다
+      No) echo "idmap_group_state=skipped"; exit 0 ;;   # non-member/DC는 원래 domain을 붙여 보낸다
       *) echo "cannot read 'winbind use default domain': ${default_domain:-empty}" >&2; exit 1 ;;
     esac
 
