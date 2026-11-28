@@ -190,7 +190,7 @@ prepare_evidence_destination() {
 }
 
 persist_evidence() {
-  local result=$1 file
+  local result=$1 file digest
   local -a evidence_files=(
     release-before.txt release-final.txt recovery.txt secret-contract.tsv
     storage-known-host-fingerprint.txt protected-before.tsv protected-after.tsv
@@ -205,7 +205,7 @@ persist_evidence() {
     "$CANARY_DISPATCHED" "$CANARY_CLEANUP_CONFIRMED" "$ACTIVE_ATTEMPTED" \
     "$RECOVERY_ACTION" "$RECOVERY_STATUS" "$RECOVERY_TARGET_REVISION" \
     "$RECOVERY_OBSERVED_REVISION" "$RECOVERY_HELM_STATUS" "$RECOVERY_WRITER_ZERO_VERIFIED" \
-    >"$WORK_DIR/result.txt"
+    >"$WORK_DIR/result.txt" || return 1
   # Publish the terminal result last. If an earlier file publication fails, a
   # success marker can therefore never describe an incomplete evidence set.
   # Exact existing files are accepted by publish_evidence_file so the EXIT trap
@@ -214,18 +214,23 @@ persist_evidence() {
     [[ -f "$WORK_DIR/$file" ]] || continue
     publish_evidence_file "$WORK_DIR/$file" "$EVIDENCE_DIR/$file" || return 1
   done
-  : >"$WORK_DIR/evidence-manifest.unsorted"
+  : >"$WORK_DIR/evidence-manifest.unsorted" || return 1
   for file in evidence-preflight.txt "${evidence_files[@]}"; do
     [[ -f "$EVIDENCE_DIR/$file" && ! -L "$EVIDENCE_DIR/$file" ]] || continue
-    printf '%s  %s\n' "$(sha256sum "$EVIDENCE_DIR/$file" | awk '{print $1}')" "$file" \
-      >>"$WORK_DIR/evidence-manifest.unsorted"
+    digest=$(sha256sum "$EVIDENCE_DIR/$file" | awk '{print $1}') || return 1
+    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s  %s\n' "$digest" "$file" >>"$WORK_DIR/evidence-manifest.unsorted" \
+      || return 1
   done
-  LC_ALL=C sort "$WORK_DIR/evidence-manifest.unsorted" >"$WORK_DIR/evidence-manifest-$result.txt"
+  LC_ALL=C sort "$WORK_DIR/evidence-manifest.unsorted" \
+    >"$WORK_DIR/evidence-manifest-$result.txt" || return 1
   EVIDENCE_MANIFEST_SHA256=$(sha256sum "$WORK_DIR/evidence-manifest-$result.txt" | awk '{print $1}') \
     || return 1
+  [[ "$EVIDENCE_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]] || return 1
   publish_evidence_file "$WORK_DIR/evidence-manifest-$result.txt" \
     "$EVIDENCE_DIR/evidence-manifest-$result.txt" || return 1
   EVIDENCE_RESULT_SHA256=$(sha256sum "$WORK_DIR/result.txt" | awk '{print $1}') || return 1
+  [[ "$EVIDENCE_RESULT_SHA256" =~ ^[0-9a-f]{64}$ ]] || return 1
   # This is deliberately the final fallible command in the function.
   publish_evidence_file "$WORK_DIR/result.txt" "$EVIDENCE_DIR/result.txt"
 }

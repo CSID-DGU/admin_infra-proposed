@@ -190,6 +190,13 @@ def test_activation_evidence_publication_is_no_clobber_and_preserves_safe_audits
     )
     assert '"$EVIDENCE_DIR/evidence-manifest-$result.txt"' in persistence
     assert "final fallible command" in persistence
+    assert '>"$WORK_DIR/result.txt" || return 1' in persistence
+    assert ': >"$WORK_DIR/evidence-manifest.unsorted" || return 1' in persistence
+    assert 'digest=$(sha256sum "$EVIDENCE_DIR/$file"' in persistence
+    assert '[[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1' in persistence
+    assert '>"$WORK_DIR/evidence-manifest-$result.txt" || return 1' in persistence
+    assert '[[ "$EVIDENCE_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]] || return 1' in persistence
+    assert '[[ "$EVIDENCE_RESULT_SHA256" =~ ^[0-9a-f]{64}$ ]] || return 1' in persistence
     for field in (
         "recovery_action",
         "recovery_status",
