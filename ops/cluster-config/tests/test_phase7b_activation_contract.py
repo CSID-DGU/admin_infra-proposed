@@ -141,6 +141,8 @@ def test_activation_has_host_lock_and_preflights_private_user_owned_evidence():
     assert "sudo -n" not in source
     assert "EVIDENCE_ROOT=/home/svmanager/.local/state/provi/phase7b" in source
     assert "svmanager must use its reviewed private primary group" in source
+    assert "svmanager primary group is not exclusive" in source
+    assert "svmanager primary group has another explicit member" in source
     assert "validate_private_directory /home/svmanager svmanager svmanager" in source
     assert "Phase 7-B evidence root must be svmanager:svmanager 0700" in source
     assert 'mkdir -m 0700 -- "$EVIDENCE_DIR"' in source
@@ -167,6 +169,7 @@ def test_activation_evidence_publication_is_no_clobber_and_preserves_safe_audits
     for safe_file in (
         "release-before.txt",
         "release-final.txt",
+        "recovery.txt",
         "secret-contract.tsv",
         "storage-known-host-fingerprint.txt",
         "protected-before.tsv",
@@ -185,6 +188,75 @@ def test_activation_evidence_publication_is_no_clobber_and_preserves_safe_audits
     assert persistence.rfind('publish_evidence_file "$WORK_DIR/result.txt"') > persistence.rfind(
         "canary-result.txt"
     )
+    assert '"$EVIDENCE_DIR/evidence-manifest-$result.txt"' in persistence
+    assert "final fallible command" in persistence
+    for field in (
+        "recovery_action",
+        "recovery_status",
+        "recovery_target_revision",
+        "recovery_observed_revision",
+        "recovery_helm_status",
+        "recovery_writer_zero_verified",
+    ):
+        assert field in persistence
+
+
+def test_activation_recovery_captures_outcome_and_apply_stage_propagates_failures():
+    source = ACTIVATE.read_text()
+    cleanup_start = source.index("cleanup() {")
+    cleanup_end = source.index("\n}\ntrap cleanup EXIT", cleanup_start)
+    cleanup = source[cleanup_start:cleanup_end]
+    assert "RECOVERY_ACTION=writer-zero" in cleanup
+    assert "RECOVERY_ACTION=retain-isolated-canary" in cleanup
+    assert "RECOVERY_ACTION=helm-rollback" in cleanup
+    assert "RECOVERY_STATUS=success" in cleanup
+    assert "RECOVERY_STATUS=failed" in cleanup
+    assert 'helm status "$RELEASE"' in cleanup
+    assert 'live_helm_status=%s' in cleanup
+    assert "RECOVERY_TARGET_REVISION=$PREVIOUS_REVISION" in cleanup
+    assert "RECOVERY_WRITER_ZERO_VERIFIED=yes" in cleanup
+    assert "verify_writer_zero_live_contract" in cleanup
+    assert '[[ "$COMMITTED" != yes ]]' in cleanup
+
+    apply_start = source.index("apply_stage() {")
+    apply_end = source.index("\n}\n\nverify_writer_zero_live_contract()", apply_start)
+    apply_stage = source[apply_start:apply_end]
+    assert "--rollback-on-failure || return 1" in apply_stage
+    assert apply_stage.count("|| return 1") == 3
+
+    verify_start = source.index("verify_writer_zero_live_contract() {")
+    verify_end = source.index("\n}\n\napi_pod()", verify_start)
+    verifier = source[verify_start:verify_end]
+    assert 'get deployment "$RELEASE"' in verifier
+    assert "get deployments" in verifier
+    assert "get cronjobs" in verifier
+    assert ".spec.suspend == true" in verifier
+
+
+def test_activation_does_not_materialize_private_key_secrets_and_closes_commit_signal_gap():
+    source = ACTIVATE.read_text()
+    assert '"$WORK_DIR/secret.json"' not in source
+    assert 'get secret "$name" -o json | jq -e' in source
+    assert "trap '' INT TERM" in source
+    assert source.index("trap '' INT TERM") < source.index("persist_evidence success")
+    assert source.index("persist_evidence success") < source.index("COMMITTED=yes")
+    assert "EVIDENCE_MANIFEST_SHA256=%s" in source
+    assert "EVIDENCE_RESULT_SHA256=%s" in source
+
+
+def test_activation_rechecks_source_state_and_records_strong_protected_pod_identity():
+    source = ACTIVATE.read_text()
+    assert "revalidate_phase7a_source_state" in source
+    recheck_call = source.rfind("revalidate_phase7a_source_state")
+    assert recheck_call < source.index("\nCHANGE_STARTED=yes\n", recheck_call)
+    snapshot_start = source.index("snapshot_protected_pods() {")
+    snapshot_end = source.index("\n}\nsnapshot_protected_pods", snapshot_start)
+    snapshot = source[snapshot_start:snapshot_end]
+    assert 'type == "Ready" and .status == "True"' in snapshot
+    assert ".containerID" in snapshot
+    assert ".restartCount" in snapshot
+    assert "LAB API is not ready after activation" in source
+    assert "one or more LAB Nodes are not Ready after activation" in source
 
 
 def test_activation_has_no_host_runtime_mutator_commands():
