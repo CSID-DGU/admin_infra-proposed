@@ -133,12 +133,55 @@ def test_activation_uses_equal_reset_value_semantics_and_checks_live_cronjobs():
     assert source.rfind("find_unfinished_jobs", 0, active) > source.index("probe-after-canary.txt")
 
 
-def test_activation_has_host_lock_and_preserves_root_owned_failure_evidence():
+def test_activation_has_host_lock_and_preflights_private_user_owned_evidence():
     source = ACTIVATE.read_text()
     assert "flock -n 9" in source
     assert "/run/lock/provi-phase7b-lab-activation.lock" in source
     assert "persist_evidence failed" in source
-    assert "sudo -n install -d -o root -g root -m 0700" in source
+    assert "sudo -n" not in source
+    assert "EVIDENCE_ROOT=/home/svmanager/.local/state/provi/phase7b" in source
+    assert "svmanager must use its reviewed private primary group" in source
+    assert "validate_private_directory /home/svmanager svmanager svmanager" in source
+    assert "Phase 7-B evidence root must be svmanager:svmanager 0700" in source
+    assert 'mkdir -m 0700 -- "$EVIDENCE_DIR"' in source
+    assert '[[ ! -e "$EVIDENCE_DIR" && ! -L "$EVIDENCE_DIR" ]]' in source
+    assert 'publish_evidence_file "$WORK_DIR/evidence-preflight.txt"' in source
+    assert source.index("\nprepare_evidence_destination\n") < source.index(
+        "\nCHANGE_STARTED=yes\n"
+    )
+
+
+def test_activation_evidence_publication_is_no_clobber_and_preserves_safe_audits():
+    source = ACTIVATE.read_text()
+    publisher_start = source.index("publish_evidence_file() {")
+    publisher_end = source.index("\n}\n\nprepare_evidence_destination", publisher_start)
+    publisher = source[publisher_start:publisher_end]
+    assert '[[ ! -e "$target" && ! -L "$target" ]]' in publisher
+    assert 'ln -- "$temporary" "$target"' in publisher
+    assert "svmanager:svmanager:600:1" in publisher
+    assert 'cmp -s -- "$source" "$target"' in publisher
+
+    persistence_start = source.index("persist_evidence() {")
+    persistence_end = source.index("\n}\ncleanup()", persistence_start)
+    persistence = source[persistence_start:persistence_end]
+    for safe_file in (
+        "release-before.txt",
+        "release-final.txt",
+        "secret-contract.tsv",
+        "storage-known-host-fingerprint.txt",
+        "protected-before.tsv",
+        "protected-after.tsv",
+        "runtime-before.txt",
+        "runtime-after-canary.txt",
+        "runtime-final.txt",
+        "probe-before.txt",
+        "probe-after-canary.txt",
+        "probe-final.txt",
+        "canary-result.txt",
+    ):
+        assert safe_file in persistence
+    assert "known_hosts" not in persistence
+    assert "secret.json" not in persistence
 
 
 def test_activation_has_no_host_runtime_mutator_commands():

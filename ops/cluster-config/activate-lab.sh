@@ -40,8 +40,8 @@ done
 [[ "$PROFILE_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail 'invalid profile SHA-256'
 [[ "$EXCLUDED_BASELINE_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail 'invalid excluded-node baseline SHA-256'
 
-for command in awk base64 cmp date flock git grep helm hostname id jq kubectl mktemp python3 rm \
-  sha256sum sort ssh-keygen stat sudo tee wc; do
+for command in awk base64 chmod cmp date flock git grep helm hostname id install jq kubectl \
+  ln mkdir mktemp python3 rm rmdir sha256sum sort ssh-keygen stat tee wc; do
   command -v "$command" >/dev/null || fail "required command not found: $command"
 done
 
@@ -58,6 +58,7 @@ RELEASE=lab-config-server
 
 [[ $(hostname -s) == lab-mgmt ]] || fail 'run activation only on lab-mgmt'
 [[ $(id -un) == svmanager ]] || fail 'run activation as svmanager'
+[[ $(id -gn) == svmanager ]] || fail 'svmanager must use its reviewed private primary group'
 [[ ${KUBECONFIG:-} == "$KUBECONFIG_EXPECTED" ]] || fail "KUBECONFIG must be $KUBECONFIG_EXPECTED"
 [[ $(stat -Lc '%U:%G:%a' "$KUBECONFIG") == root:svmanager:640 ]] || fail 'unexpected kubeconfig metadata'
 [[ -f "$PROFILE" && ! -L "$PROFILE" ]] || fail 'reviewed Phase 7-B runtime profile is absent or symlinked'
@@ -88,22 +89,98 @@ kubectl get nodes -o json | jq -e '
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/provi-phase7b.XXXXXXXX")
 chmod 700 "$WORK_DIR"
 EVIDENCE_ID="phase7b-lab-activation-$(date +%Y%m%d-%H%M%S)-$$"
-EVIDENCE_DIR="/var/backups/provi/$EVIDENCE_ID"
+EVIDENCE_ROOT=/home/svmanager/.local/state/provi/phase7b
+EVIDENCE_DIR="$EVIDENCE_ROOT/$EVIDENCE_ID"
+EVIDENCE_STARTED_AT=$(date --iso-8601=seconds)
 PREVIOUS_REVISION=
+FINAL_REVISION=
 CHANGE_STARTED=no
 CANARY_DISPATCHED=no
 CANARY_CLEANUP_CONFIRMED=no
 ACTIVE_ATTEMPTED=no
 COMMITTED=no
+EVIDENCE_PREPARED=no
+
+validate_private_directory() {
+  local path=$1 expected_owner=$2 expected_group=$3 require_mode=${4:-}
+  local owner group mode mode_value
+  [[ -d "$path" && ! -L "$path" ]] || return 1
+  IFS=: read -r owner group mode < <(stat -Lc '%U:%G:%a' "$path")
+  [[ "$owner" == "$expected_owner" && "$group" == "$expected_group" ]] || return 1
+  mode_value=$((8#$mode))
+  (( (mode_value & 0022) == 0 )) || return 1
+  [[ -z "$require_mode" || "$mode" == "$require_mode" ]] || return 1
+}
+
+validate_evidence_directory() {
+  validate_private_directory "$EVIDENCE_DIR" svmanager svmanager 700 || return 1
+}
+
+publish_evidence_file() {
+  local source=$1 target=$2 temporary=
+  [[ -f "$source" && ! -L "$source" ]] || return 1
+  validate_evidence_directory || return 1
+  [[ ! -e "$target" && ! -L "$target" ]] || return 1
+  temporary=$(mktemp "$EVIDENCE_DIR/.publish.XXXXXXXX") || return 1
+  if ! install -m 0600 -- "$source" "$temporary" \
+    || ! cmp -s -- "$source" "$temporary" \
+    || ! ln -- "$temporary" "$target"; then
+    rm -f -- "$temporary"
+    return 1
+  fi
+  rm -f -- "$temporary"
+  [[ -f "$target" && ! -L "$target" ]] || return 1
+  [[ $(stat -Lc '%U:%G:%a:%h' "$target") == svmanager:svmanager:600:1 ]] || return 1
+  cmp -s -- "$source" "$target"
+}
+
+prepare_evidence_destination() {
+  local path
+  validate_private_directory /home root root || fail 'unsafe /home metadata for Phase 7-B evidence'
+  validate_private_directory /home/svmanager svmanager svmanager \
+    || fail 'unsafe svmanager home metadata for Phase 7-B evidence'
+  for path in \
+    /home/svmanager/.local \
+    /home/svmanager/.local/state \
+    /home/svmanager/.local/state/provi \
+    "$EVIDENCE_ROOT"; do
+    if [[ ! -e "$path" && ! -L "$path" ]]; then
+      mkdir -m 0700 -- "$path" || fail "could not create Phase 7-B evidence path: $path"
+    fi
+    validate_private_directory "$path" svmanager svmanager \
+      || fail "unsafe Phase 7-B evidence path metadata: $path"
+  done
+  [[ $(stat -Lc '%U:%G:%a' "$EVIDENCE_ROOT") == svmanager:svmanager:700 ]] \
+    || fail 'Phase 7-B evidence root must be svmanager:svmanager 0700'
+  [[ ! -e "$EVIDENCE_DIR" && ! -L "$EVIDENCE_DIR" ]] \
+    || fail 'Phase 7-B evidence destination already exists'
+  mkdir -m 0700 -- "$EVIDENCE_DIR" \
+    || fail 'could not reserve the no-clobber Phase 7-B evidence destination'
+  validate_evidence_directory \
+    || fail 'reserved Phase 7-B evidence destination has unsafe metadata'
+  printf 'prepared_at=%s\nhost=lab-mgmt\nuser=svmanager\nevidence_id=%s\nsource_sha=%s\nimage_digest=%s\nprofile_sha256=%s\nexcluded_baseline_sha256=%s\n' \
+    "$EVIDENCE_STARTED_AT" "$EVIDENCE_ID" "$IMAGE_TAG" "$IMAGE_DIGEST" \
+    "$PROFILE_SHA256" "$EXCLUDED_BASELINE_SHA256" >"$WORK_DIR/evidence-preflight.txt"
+  publish_evidence_file "$WORK_DIR/evidence-preflight.txt" "$EVIDENCE_DIR/evidence-preflight.txt" \
+    || fail 'could not publish the no-clobber Phase 7-B evidence preflight marker'
+  EVIDENCE_PREPARED=yes
+}
+
 persist_evidence() {
   local result=$1 file
-  printf 'result=%s\nsource_sha=%s\nprofile_sha256=%s\nexcluded_baseline_sha256=%s\n' \
-    "$result" "$IMAGE_TAG" "$PROFILE_SHA256" "$EXCLUDED_BASELINE_SHA256" >"$WORK_DIR/result.txt"
-  sudo -n install -d -o root -g root -m 0700 "$EVIDENCE_DIR" || return 1
-  for file in result.txt runtime-before.txt runtime-after-canary.txt runtime-final.txt \
+  [[ "$EVIDENCE_PREPARED" == yes ]] || return 1
+  printf 'result=%s\nrecorded_at=%s\nhost=lab-mgmt\nuser=svmanager\nnamespace=%s\nrelease=%s\nsource_sha=%s\nimage_digest=%s\nprofile_sha256=%s\nexcluded_baseline_sha256=%s\nprevious_revision=%s\nfinal_revision=%s\nchange_started=%s\ncanary_dispatched=%s\ncanary_cleanup_confirmed=%s\nactive_attempted=%s\n' \
+    "$result" "$(date --iso-8601=seconds)" "$NAMESPACE" "$RELEASE" "$IMAGE_TAG" \
+    "$IMAGE_DIGEST" "$PROFILE_SHA256" "$EXCLUDED_BASELINE_SHA256" \
+    "${PREVIOUS_REVISION:-unavailable}" "${FINAL_REVISION:-unavailable}" "$CHANGE_STARTED" \
+    "$CANARY_DISPATCHED" "$CANARY_CLEANUP_CONFIRMED" "$ACTIVE_ATTEMPTED" \
+    >"$WORK_DIR/result.txt"
+  for file in result.txt release-before.txt release-final.txt secret-contract.tsv \
+    storage-known-host-fingerprint.txt protected-before.tsv protected-after.tsv \
+    runtime-before.txt runtime-after-canary.txt runtime-final.txt \
     probe-before.txt probe-after-canary.txt probe-final.txt canary-result.txt; do
     [[ -f "$WORK_DIR/$file" ]] || continue
-    sudo -n install -o root -g root -m 0600 "$WORK_DIR/$file" "$EVIDENCE_DIR/$file" || return 1
+    publish_evidence_file "$WORK_DIR/$file" "$EVIDENCE_DIR/$file" || return 1
   done
 }
 cleanup() {
@@ -125,7 +202,7 @@ cleanup() {
     fi
   fi
   if (( rc != 0 )); then
-    persist_evidence failed || printf '[CRITICAL] Could not preserve root-owned failure evidence at %s.\n' "$EVIDENCE_DIR" >&2
+    persist_evidence failed || printf '[CRITICAL] Could not preserve svmanager-owned failure evidence at %s.\n' "$EVIDENCE_DIR" >&2
   fi
   rm -f -- "$WORK_DIR"/*
   rmdir -- "$WORK_DIR" 2>/dev/null || true
@@ -135,10 +212,16 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Reserve and validate the user-owned evidence destination before any Helm or
+# Kubernetes mutation. This must remain before the first CHANGE_STARTED=yes.
+prepare_evidence_destination
+
 helm status "$RELEASE" -n "$NAMESPACE" -o json >"$WORK_DIR/status.json"
 jq -e '.info.status == "deployed"' "$WORK_DIR/status.json" >/dev/null || fail 'LAB release is not deployed'
 PREVIOUS_REVISION=$(jq -r '.version' "$WORK_DIR/status.json")
 [[ "$PREVIOUS_REVISION" =~ ^[1-9][0-9]*$ ]] || fail 'invalid current Helm revision'
+printf 'release=%s\nnamespace=%s\nrevision=%s\nstatus=deployed\nstage=phase7a-api-only\n' \
+  "$RELEASE" "$NAMESPACE" "$PREVIOUS_REVISION" >"$WORK_DIR/release-before.txt"
 helm get values "$RELEASE" -n "$NAMESPACE" --all -o json >"$WORK_DIR/current-values.json"
 jq -e '
   .cluster.id == "lab" and
@@ -171,7 +254,9 @@ validate_secret() {
     .metadata.annotations["provi.dgu.ac.kr/phase7b-ready"] == "true" and
     (.data[$key] | type == "string" and length > 0)
   ' "$WORK_DIR/secret.json" >/dev/null || fail "Secret contract is not ready: $name/$key"
+  printf '%s\t%s\tready=true\n' "$name" "$key" >>"$WORK_DIR/secret-contract.tsv"
 }
+: >"$WORK_DIR/secret-contract.tsv"
 validate_secret lab-config-server-infra-ssh id_ed25519
 validate_secret lab-config-server-infra-ad-ssh id_ed25519
 validate_secret lab-config-server-nas-ssh id_ed25519
@@ -202,6 +287,9 @@ ssh-keygen -F "$KNOWN_HOST_LOOKUP" -f "$WORK_DIR/known_hosts" | awk '!/^#/ {prin
 mapfile -t STORAGE_FINGERPRINTS < <(ssh-keygen -l -E sha256 -f "$WORK_DIR/storage-known-hosts" | awk '$4 == "(ED25519)" {print $2}' | sort -u)
 [[ ${#STORAGE_FINGERPRINTS[@]} -eq 1 && ${STORAGE_FINGERPRINTS[0]} == 'SHA256:GX1HNVCCsmWDzMwqzTytn/odmctgfbTyOc5aKhAJfyM' ]] \
   || fail 'Storage known_hosts ED25519 fingerprint does not match the physical-console binding'
+printf 'endpoint=%s:%s\nkey_type=ED25519\nfingerprint=%s\n' \
+  "$STORAGE_HOST" "$STORAGE_PORT" "${STORAGE_FINGERPRINTS[0]}" \
+  >"$WORK_DIR/storage-known-host-fingerprint.txt"
 
 stage_args() {
   local stage=$1
@@ -351,7 +439,15 @@ for cronjob in "${RELEASE}-gpu-check" "${RELEASE}-krb5-reconcile"; do
   [[ $(kubectl -n "$NAMESPACE" get cronjob "$cronjob" -o jsonpath='{.spec.suspend}') == false ]] \
     || fail "CronJob remains suspended after active commit: $cronjob"
 done
-persist_evidence success || fail 'could not preserve root-owned activation evidence'
+helm status "$RELEASE" -n "$NAMESPACE" -o json >"$WORK_DIR/final-status.json"
+jq -e '.info.status == "deployed"' "$WORK_DIR/final-status.json" >/dev/null \
+  || fail 'final LAB release status is not deployed'
+FINAL_REVISION=$(jq -r '.version' "$WORK_DIR/final-status.json")
+[[ "$FINAL_REVISION" =~ ^[1-9][0-9]*$ && "$FINAL_REVISION" -gt "$PREVIOUS_REVISION" ]] \
+  || fail 'final LAB Helm revision did not advance'
+printf 'release=%s\nnamespace=%s\nrevision=%s\nstatus=deployed\nstage=phase7b-active\n' \
+  "$RELEASE" "$NAMESPACE" "$FINAL_REVISION" >"$WORK_DIR/release-final.txt"
+persist_evidence success || fail 'could not preserve svmanager-owned activation evidence'
 COMMITTED=yes
 
 printf '%s\n' '[SUCCESS] LAB Config Server Phase 7-B full activation completed.'
