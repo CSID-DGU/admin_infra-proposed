@@ -368,6 +368,13 @@ validate_lab_values() {
       .nfs.server == "" and
       .nfs.userSharePath == "" and
       .nfs.kubeSharePath == "" and
+      (
+        .nfs.podMountRoot == "/run/provi/lab-nfs"
+        or (
+          $allow_legacy_phase7a and
+          ((.nfs.podMountRoot // "/run/provi/nfs") == "/run/provi/nfs")
+        )
+      ) and
       .nas.ssh.host == "" and
       .nas.ssh.port == "" and
       .nas.ssh.user == "disabled-until-phase7b" and
@@ -835,6 +842,7 @@ if [[ "$TARGET" == lab ]]; then
     --set lab.lifecycleDependenciesReady=false
     --set "nodeport.min=$EXPECTED_NODEPORT_MIN"
     --set "nodeport.max=$EXPECTED_NODEPORT_MAX"
+    --set-string "nfs.podMountRoot=/run/provi/lab-nfs"
     --set-string "cluster.ssh.keyPath="
     --set-string "cluster.adSsh.keyPath="
     --set-string "nas.ssh.keyPath="

@@ -41,6 +41,9 @@ Phase 7-B 전 LAB은 저장소·Kerberos·NFS·원격 작업을 일부만 연 �
 {{- if or (ne .Values.nfs.server "") (ne .Values.nfs.userSharePath "") (ne .Values.nfs.kubeSharePath "") -}}
 {{- fail "Phase 7-B 전 LAB은 nfs.server/userSharePath/kubeSharePath를 비워야 합니다" -}}
 {{- end -}}
+{{- if ne .Values.nfs.podMountRoot "/run/provi/lab-nfs" -}}
+{{- fail "Phase 7-B 전 LAB도 /run/provi/lab-nfs 전용 pod NFS mount root를 사용해야 합니다" -}}
+{{- end -}}
 {{- if not (kindIs "slice" .Values.krb5.kdcHosts) -}}
 {{- fail "Phase 7-B 전 LAB의 krb5.kdcHosts는 빈 list여야 합니다" -}}
 {{- end -}}

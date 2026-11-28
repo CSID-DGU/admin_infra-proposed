@@ -44,6 +44,9 @@ nfs:
   server: ""
   userSharePath: ""
   kubeSharePath: ""
+  # API-only 단계에서도 LAB 런타임은 FARM 호환 기본 root를 사용하지 않는다.
+  # 이 값만 지정하는 것은 NFS mount나 lifecycle dependency를 활성화하지 않는다.
+  podMountRoot: /run/provi/lab-nfs
 
 nas:
   ssh:
