@@ -33,6 +33,16 @@ validate_account_home() {
     || { echo 'dedicated helper account home must be owned by root:root with mode 0755' >&2; return 1; }
 }
 
+validate_config_root() {
+  local metadata
+  [[ -d "$config_root" && ! -L "$config_root" ]] \
+    || { echo 'Phase 7-B config root must be a non-symlink directory' >&2; return 1; }
+  metadata="$(stat -c '%U:%G:%a' -- "$config_root")" \
+    || { echo 'cannot inspect Phase 7-B config root metadata' >&2; return 1; }
+  [[ "$metadata" == 'root:root:755' ]] \
+    || { echo 'Phase 7-B config root must be owned by root:root with mode 0755' >&2; return 1; }
+}
+
 while (($#)); do
   case "$1" in
     --role) ROLE="${2:-}"; shift 2 ;;
@@ -164,6 +174,7 @@ marker="provi-phase7b-${ROLE}"
 forced_path="/usr/local/sbin/provi-phase7b-${ROLE}-dispatch"
 managed_line="restrict,command=\"sudo -n ${forced_path}\" ${key_type} ${key_body} ${marker}"
 sudoers="$PREFIX/etc/sudoers.d/provi-phase7b-${ROLE}-${ACCOUNT}"
+config_root="$PREFIX/etc/provi"
 
 [[ ! -e "$receipt" ]] || { echo "receipt already exists: $receipt" >&2; exit 1; }
 for path in "$dispatcher" "$authorized_keys" "$sudoers"; do
@@ -174,6 +185,13 @@ done
 if [[ -e "$authorized_keys" ]] && grep -qE "[[:space:]]${marker}$" "$authorized_keys"; then
   echo 'managed authorized_keys entry already exists without a receipt' >&2
   exit 1
+fi
+
+# An existing common config root is part of the no-clobber boundary.  Reject
+# symlinks and unexpected metadata before the first write.  An absent path is
+# created only after the rollback trap is armed below.
+if [[ -e "$config_root" || -L "$config_root" ]]; then
+  validate_config_root
 fi
 
 # Complete the no-clobber preflight before the first write.
@@ -210,6 +228,7 @@ CREATED_PATHS=()
 AUTH_BACKUP="$(mktemp)"
 AUTH_EXISTED=no
 SSH_DIR_EXISTED=no
+CONFIG_ROOT_CREATED=no
 [[ -d "$ssh_dir" ]] && SSH_DIR_EXISTED=yes
 if [[ -e "$authorized_keys" ]]; then
   [[ "$(stat -c '%U:%G:%a:%h' "$authorized_keys")" == 'root:root:600:1' ]] \
@@ -231,10 +250,21 @@ cleanup_failed_install() {
     if [[ "$SSH_DIR_EXISTED" == no ]]; then
       rmdir -- "$ssh_dir" 2>/dev/null || true
     fi
+    if [[ "$CONFIG_ROOT_CREATED" == yes ]]; then
+      rmdir -- "$config_root" 2>/dev/null || true
+    fi
   fi
   rm -f -- "$AUTH_BACKUP"
 }
 trap cleanup_failed_install EXIT
+
+if [[ ! -e "$config_root" && ! -L "$config_root" ]]; then
+  mkdir -m 0755 -- "$config_root"
+  CONFIG_ROOT_CREATED=yes
+  chown root:root -- "$config_root"
+  chmod 0755 -- "$config_root"
+fi
+validate_config_root
 
 install -d -o root -g root -m 0755 "$(dirname "$dispatcher")" "$state_dir"
 install -o root -g root -m 0755 "$source_dispatch" "$dispatcher"
@@ -260,7 +290,6 @@ sudoers_sha="$(sha256sum "$sudoers" | awk '{print $1}')"
 if [[ "$ROLE" == storage ]]; then
   config="$PREFIX/etc/provi/phase7b-storage-helper.json"
   [[ ! -e "$config" && ! -L "$config" ]] || { echo 'storage helper config already exists' >&2; exit 1; }
-  install -d -o root -g root -m 0755 "$(dirname "$config")"
   tmp="$(mktemp)"
   printf '{"root":"%s","idmapDomain":"%s"}\n' "$STORAGE_ROOT" "$IDMAP_DOMAIN" > "$tmp"
   install -o root -g root -m 0644 "$tmp" "$config"

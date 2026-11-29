@@ -184,21 +184,47 @@ def test_installer_uses_root_owned_forced_sudo_boundary_and_receipted_rollback()
     assert "dedicated helper account home must be root:root 0755 with one link" not in install
 
 
-def run_storage_installer_with_disposable_root(tmp_path, home_state):
-    prefix = tmp_path / "install-root"
+ROLE_ACCOUNTS = {
+    "node": "lab-node-helper",
+    "directory": "lab-directory-helper",
+    "storage": "lab-storage-helper",
+}
+
+
+def run_installer_with_disposable_root(
+    tmp_path,
+    role,
+    home_state="valid",
+    *,
+    prefix=None,
+    config_root_state="absent",
+    fail_target=None,
+):
+    account = ROLE_ACCOUNTS[role]
+    prefix = prefix or (tmp_path / "install-root")
     home_parent = prefix / "home"
-    home_parent.mkdir(parents=True)
-    account_home = home_parent / "lab-storage-helper"
-    if home_state == "symlink":
-        outside = tmp_path / "outside-home"
-        outside.mkdir()
-        account_home.symlink_to(outside, target_is_directory=True)
-    else:
-        account_home.mkdir()
-        # A normal directory gains one link for every direct child. This makes
-        # the regression explicit: a valid account home commonly has nlink > 1.
-        (account_home / "existing-child").mkdir()
-        account_home.chmod(0o700 if home_state == "mode" else 0o755)
+    account_home = home_parent / account
+    if not account_home.exists() and not account_home.is_symlink():
+        home_parent.mkdir(parents=True, exist_ok=True)
+        if home_state == "symlink":
+            outside = tmp_path / "outside-home"
+            outside.mkdir(exist_ok=True)
+            account_home.symlink_to(outside, target_is_directory=True)
+        else:
+            account_home.mkdir()
+            # A normal directory gains one link for every direct child. This
+            # makes the regression explicit: a valid home commonly has nlink > 1.
+            (account_home / "existing-child").mkdir()
+            account_home.chmod(0o700 if home_state == "mode" else 0o755)
+
+    etc_root = prefix / "etc"
+    etc_root.mkdir(parents=True, exist_ok=True)
+    etc_root.chmod(0o755)
+    config_root = etc_root / "provi"
+    if config_root_state == "symlink" and not config_root.is_symlink():
+        outside_config = tmp_path / "outside-config-root"
+        outside_config.mkdir(exist_ok=True)
+        config_root.symlink_to(outside_config, target_is_directory=True)
 
     public_key = tmp_path / "helper.pub"
     public_key.write_text(
@@ -209,9 +235,39 @@ def run_storage_installer_with_disposable_root(tmp_path, home_state):
     env = os.environ.copy()
     env["PHASE7B_INSTALL_ROOT"] = str(prefix)
 
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir(exist_ok=True)
+    required_by_role = {
+        "node": (
+            "base64", "flock", "getent", "ip", "iptables", "kinit", "klist",
+            "mount", "nc", "nsenter", "rpc.gssd", "ss", "systemctl",
+            "systemd-run", "timeout", "umount", "unshare",
+        ),
+        "directory": ("base64", "dig", "python3", "samba-tool"),
+        "storage": ("id", "python3", "stat", "sudo"),
+    }
+    true_path = shutil.which("true")
+    assert true_path
+    for command_name in required_by_role[role]:
+        if shutil.which(command_name) is None:
+            (fake_bin / command_name).symlink_to(true_path)
+
+    if fail_target is not None:
+        fake_install = fake_bin / "install"
+        fake_install.write_text(
+            "#!/bin/bash\n"
+            "if [[ -n \"${TEST_FAIL_TARGET:-}\" && \"${!#}\" == \"$TEST_FAIL_TARGET\" ]]; then\n"
+            "  echo 'injected config publication failure' >&2\n"
+            "  exit 97\n"
+            "fi\n"
+            "exec /usr/bin/install \"$@\"\n"
+        )
+        fake_install.chmod(0o755)
+        env["TEST_FAIL_TARGET"] = str(fail_target)
+
+    env["PATH"] = f"{fake_bin}:{env['PATH']}"
+
     if home_state == "owner":
-        fake_bin = tmp_path / "fake-bin"
-        fake_bin.mkdir()
         fake_stat = fake_bin / "stat"
         fake_stat.write_text(
             "#!/bin/bash\n"
@@ -223,16 +279,30 @@ def run_storage_installer_with_disposable_root(tmp_path, home_state):
         )
         fake_stat.chmod(0o755)
         env["TEST_ACCOUNT_HOME"] = str(account_home)
-        env["PATH"] = f"{fake_bin}:{env['PATH']}"
 
     command = [
         str(HELPERS / "install-phase7b-forced-command.sh"),
-        "--role", "storage",
-        "--account", "lab-storage-helper",
+        "--role", role,
+        "--account", account,
         "--public-key-file", str(public_key),
-        "--storage-root", "/294t/dcloud/share/user-share",
-        "--idmap-domain", "lab",
     ]
+    if role == "storage":
+        command += [
+            "--storage-root", "/294t/dcloud/share/user-share",
+            "--idmap-domain", "lab",
+        ]
+    elif role == "directory":
+        command += ["--realm", "LAB.DECS.INTERNAL", "--idmap-domain", "lab"]
+    else:
+        command += [
+            "--realm", "LAB.DECS.INTERNAL",
+            "--idmap-domain", "lab",
+            "--home-root-template", "/home/tako{index}/share/user-share",
+            "--nas-host", "100.100.100.100",
+            "--nas-export", "/294t/dcloud/share/user-share",
+            "--nas-network", "100.100.100.0/24",
+            "--pod-mount-root", "/run/provi/lab-nfs",
+        ]
     if os.geteuid() != 0:
         unshare = shutil.which("unshare")
         if not unshare:
@@ -244,7 +314,15 @@ def run_storage_installer_with_disposable_root(tmp_path, home_state):
             pytest.skip("unprivileged user namespaces are unavailable")
         command = [unshare, "-Ur", *command]
 
-    return subprocess.run(command, env=env, text=True, capture_output=True), account_home
+    result = subprocess.run(command, env=env, text=True, capture_output=True)
+    return result, prefix, account_home
+
+
+def run_storage_installer_with_disposable_root(tmp_path, home_state):
+    result, _, account_home = run_installer_with_disposable_root(
+        tmp_path, "storage", home_state
+    )
+    return result, account_home
 
 
 def test_installer_accepts_valid_account_home_with_normal_directory_link_count(tmp_path):
@@ -270,6 +348,69 @@ def test_installer_rejects_unsafe_account_home_metadata(
 
     assert result.returncode != 0
     assert expected_error in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("role", "expected_configs"),
+    [
+        ("node", ("phase7b-lab-node.env", "phase7b-lab-pod-nfs.json")),
+        ("directory", ("phase7b-lab-directory.env",)),
+        ("storage", ("phase7b-storage-helper.json",)),
+    ],
+)
+def test_installer_creates_common_config_root_for_every_role(
+    tmp_path, role, expected_configs
+):
+    result, prefix, _ = run_installer_with_disposable_root(tmp_path, role)
+
+    assert result.returncode == 0, result.stderr
+    assert "PHASE7B_HELPER_INSTALL=success" in result.stdout
+    config_root = prefix / "etc/provi"
+    assert config_root.is_dir() and not config_root.is_symlink()
+    assert config_root.stat().st_mode & 0o777 == 0o755
+    for name in expected_configs:
+        assert (config_root / name).is_file()
+    assert (prefix / f"var/lib/provi-phase7b-helper/{role}.receipt").is_file()
+
+
+@pytest.mark.parametrize("role", ("node", "directory", "storage"))
+def test_installer_rejects_a_symlink_common_config_root_without_escape(tmp_path, role):
+    result, prefix, account_home = run_installer_with_disposable_root(
+        tmp_path, role, config_root_state="symlink"
+    )
+
+    assert result.returncode != 0
+    assert "config root must be a non-symlink directory" in result.stderr
+    assert not any((tmp_path / "outside-config-root").iterdir())
+    assert not (prefix / f"usr/local/sbin/provi-phase7b-{role}-dispatch").exists()
+    assert not (account_home / ".ssh").exists()
+
+
+def test_node_config_publish_failure_rolls_back_then_exact_retry_succeeds(tmp_path):
+    prefix = tmp_path / "install-root"
+    fail_target = prefix / "etc/provi/phase7b-lab-node.env"
+    failed, prefix, account_home = run_installer_with_disposable_root(
+        tmp_path, "node", prefix=prefix, fail_target=fail_target
+    )
+
+    assert failed.returncode == 97
+    assert "injected config publication failure" in failed.stderr
+    assert not (prefix / "etc/provi").exists()
+    assert not (prefix / "usr/local/sbin/provi-phase7b-node-dispatch").exists()
+    assert not (prefix / "usr/local/sbin/provi-phase7b-lab-node-admin").exists()
+    assert not (prefix / "usr/local/sbin/provi-phase7b-lab-pod-nfs").exists()
+    assert not (prefix / "etc/sudoers.d/provi-phase7b-node-lab-node-helper").exists()
+    assert not (prefix / "var/lib/provi-phase7b-helper/node.receipt").exists()
+    assert not (account_home / ".ssh").exists()
+
+    retried, _, _ = run_installer_with_disposable_root(
+        tmp_path, "node", prefix=prefix
+    )
+    assert retried.returncode == 0, retried.stderr
+    assert "PHASE7B_HELPER_INSTALL=success" in retried.stdout
+    assert (prefix / "etc/provi/phase7b-lab-node.env").is_file()
+    assert (prefix / "etc/provi/phase7b-lab-pod-nfs.json").is_file()
+    assert (prefix / "var/lib/provi-phase7b-helper/node.receipt").is_file()
 
 
 def test_helper_dependencies_are_required_only_by_the_actions_that_use_them():
