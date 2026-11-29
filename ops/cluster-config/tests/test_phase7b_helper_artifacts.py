@@ -3,6 +3,7 @@ import importlib.util
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import textwrap
 from pathlib import Path
@@ -182,6 +183,11 @@ def test_installer_uses_root_owned_forced_sudo_boundary_and_receipted_rollback()
     assert "stat -c '%U:%G:%a' -- \"$account_home\"" in install
     assert "stat -c '%U:%G:%a:%h' \"$account_home\"" not in install
     assert "dedicated helper account home must be root:root 0755 with one link" not in install
+    assert 'install -d -o root -g root -m 0711 "$ssh_dir"' in install
+    assert 'chmod 0644 "$authorized_keys"' in install
+    assert "pre-existing .ssh must be root:root 0711" in install
+    assert "pre-existing authorized_keys must be root:root 0644 with one link" in install
+    assert 'install -o root -g root -m 0644 "$tmp" "$authorized_keys"' in rollback
 
 
 ROLE_ACCOUNTS = {
@@ -189,6 +195,20 @@ ROLE_ACCOUNTS = {
     "directory": "lab-directory-helper",
     "storage": "lab-storage-helper",
 }
+
+
+def run_phase7b_root_command(command, env):
+    if os.geteuid() != 0:
+        unshare = shutil.which("unshare")
+        if not unshare:
+            pytest.skip("behavioral installer test needs root or unshare")
+        probe = subprocess.run(
+            [unshare, "-Ur", "true"], capture_output=True, text=True
+        )
+        if probe.returncode != 0:
+            pytest.skip("unprivileged user namespaces are unavailable")
+        command = [unshare, "-Ur", *command]
+    return subprocess.run(command, env=env, text=True, capture_output=True)
 
 
 def run_installer_with_disposable_root(
@@ -303,19 +323,89 @@ def run_installer_with_disposable_root(
             "--nas-network", "100.100.100.0/24",
             "--pod-mount-root", "/run/provi/lab-nfs",
         ]
-    if os.geteuid() != 0:
-        unshare = shutil.which("unshare")
-        if not unshare:
-            pytest.skip("behavioral installer test needs root or unshare")
-        probe = subprocess.run(
-            [unshare, "-Ur", "true"], capture_output=True, text=True
-        )
-        if probe.returncode != 0:
-            pytest.skip("unprivileged user namespaces are unavailable")
-        command = [unshare, "-Ur", *command]
-
-    result = subprocess.run(command, env=env, text=True, capture_output=True)
+    result = run_phase7b_root_command(command, env)
     return result, prefix, account_home
+
+
+def run_rollback_with_disposable_root(prefix, role):
+    env = os.environ.copy()
+    env["PHASE7B_INSTALL_ROOT"] = str(prefix)
+    command = [str(HELPERS / "rollback-phase7b-forced-command.sh"), role]
+    return run_phase7b_root_command(command, env)
+
+
+def assert_non_owner_read_only_authorization_path(account_home, role):
+    ssh_dir = account_home / ".ssh"
+    authorized_keys = ssh_dir / "authorized_keys"
+    ssh_mode = stat.S_IMODE(ssh_dir.stat().st_mode)
+    key_mode = stat.S_IMODE(authorized_keys.stat().st_mode)
+
+    assert ssh_mode == 0o711
+    assert key_mode == 0o644
+    # A non-owner can traverse the root-owned directory and read the public
+    # authorization line, but cannot list the directory or alter either path.
+    assert ssh_mode & stat.S_IXOTH
+    assert not ssh_mode & (stat.S_IROTH | stat.S_IWOTH | stat.S_IWGRP)
+    assert key_mode & stat.S_IROTH
+    assert not key_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    assert f"provi-phase7b-{role}" in authorized_keys.read_text()
+
+
+@pytest.mark.parametrize("role", ("node", "directory", "storage"))
+def test_installed_authorization_path_is_non_owner_readable_but_not_writable(
+    tmp_path, role
+):
+    result, _, account_home = run_installer_with_disposable_root(tmp_path, role)
+
+    assert result.returncode == 0, result.stderr
+    assert_non_owner_read_only_authorization_path(account_home, role)
+
+
+@pytest.mark.parametrize("role", ("node", "directory", "storage"))
+def test_install_rollback_and_same_input_retry_preserve_authorization_modes(
+    tmp_path, role
+):
+    prefix = tmp_path / "install-root"
+    first, prefix, account_home = run_installer_with_disposable_root(
+        tmp_path, role, prefix=prefix
+    )
+    assert first.returncode == 0, first.stderr
+    assert_non_owner_read_only_authorization_path(account_home, role)
+    authorized_keys = account_home / ".ssh/authorized_keys"
+    installed_content = authorized_keys.read_text()
+
+    duplicate, _, _ = run_installer_with_disposable_root(
+        tmp_path, role, prefix=prefix
+    )
+    assert duplicate.returncode != 0
+    assert "receipt already exists" in duplicate.stderr
+    assert authorized_keys.read_text() == installed_content
+    assert_non_owner_read_only_authorization_path(account_home, role)
+
+    rolled_back = run_rollback_with_disposable_root(prefix, role)
+    assert rolled_back.returncode == 0, rolled_back.stderr
+    assert "PHASE7B_HELPER_ROLLBACK=success" in rolled_back.stdout
+    assert stat.S_IMODE((account_home / ".ssh").stat().st_mode) == 0o711
+    assert stat.S_IMODE(authorized_keys.stat().st_mode) == 0o644
+    assert authorized_keys.read_text() == ""
+    assert authorized_keys.stat().st_mode & stat.S_IROTH
+    assert not authorized_keys.stat().st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+
+    duplicate_rollback = run_rollback_with_disposable_root(prefix, role)
+    assert duplicate_rollback.returncode != 0
+    assert "exact install receipt is absent" in duplicate_rollback.stderr
+    assert stat.S_IMODE(authorized_keys.stat().st_mode) == 0o644
+
+    retried, _, _ = run_installer_with_disposable_root(
+        tmp_path, role, prefix=prefix
+    )
+    assert retried.returncode == 0, retried.stderr
+    managed_lines = [
+        line for line in authorized_keys.read_text().splitlines()
+        if line.endswith(f" provi-phase7b-{role}")
+    ]
+    assert len(managed_lines) == 1
+    assert_non_owner_read_only_authorization_path(account_home, role)
 
 
 def run_storage_installer_with_disposable_root(tmp_path, home_state):
