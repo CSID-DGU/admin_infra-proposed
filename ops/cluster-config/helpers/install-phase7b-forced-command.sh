@@ -263,6 +263,9 @@ cleanup_failed_install() {
   rm -f -- "$AUTH_BACKUP"
 }
 trap cleanup_failed_install EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [[ ! -e "$config_root" && ! -L "$config_root" ]]; then
   mkdir -m 0755 -- "$config_root"

@@ -172,6 +172,9 @@ def test_installer_uses_root_owned_forced_sudo_boundary_and_receipted_rollback()
     assert 'phase7b-lab-${ROLE}.env' in install
     assert "cleanup_failed_install" in install
     assert "trap cleanup_failed_install EXIT" in install
+    assert "trap 'exit 129' HUP" in install
+    assert "trap 'exit 130' INT" in install
+    assert "trap 'exit 143' TERM" in install
     assert "CREATED_PATHS" in install
     assert "cp -p -- \"$AUTH_BACKUP\" \"$authorized_keys\"" in install
     assert '/var/lib/provi-phase7b-helper/accounts/${ROLE}/${ACCOUNT}' in install
@@ -219,6 +222,7 @@ def run_installer_with_disposable_root(
     prefix=None,
     config_root_state="absent",
     fail_target=None,
+    signal_target=None,
 ):
     account = ROLE_ACCOUNTS[role]
     prefix = prefix or (tmp_path / "install-root")
@@ -272,10 +276,15 @@ def run_installer_with_disposable_root(
         if shutil.which(command_name) is None:
             (fake_bin / command_name).symlink_to(true_path)
 
-    if fail_target is not None:
+    if fail_target is not None or signal_target is not None:
         fake_install = fake_bin / "install"
         fake_install.write_text(
             "#!/bin/bash\n"
+            "if [[ -n \"${TEST_SIGNAL_TARGET:-}\" && \"${!#}\" == \"$TEST_SIGNAL_TARGET\" ]]; then\n"
+            "  kill -HUP \"$PPID\"\n"
+            "  sleep 1\n"
+            "  exit 98\n"
+            "fi\n"
             "if [[ -n \"${TEST_FAIL_TARGET:-}\" && \"${!#}\" == \"$TEST_FAIL_TARGET\" ]]; then\n"
             "  echo 'injected config publication failure' >&2\n"
             "  exit 97\n"
@@ -283,7 +292,10 @@ def run_installer_with_disposable_root(
             "exec /usr/bin/install \"$@\"\n"
         )
         fake_install.chmod(0o755)
-        env["TEST_FAIL_TARGET"] = str(fail_target)
+        if fail_target is not None:
+            env["TEST_FAIL_TARGET"] = str(fail_target)
+        if signal_target is not None:
+            env["TEST_SIGNAL_TARGET"] = str(signal_target)
 
     env["PATH"] = f"{fake_bin}:{env['PATH']}"
 
@@ -501,6 +513,23 @@ def test_node_config_publish_failure_rolls_back_then_exact_retry_succeeds(tmp_pa
     assert (prefix / "etc/provi/phase7b-lab-node.env").is_file()
     assert (prefix / "etc/provi/phase7b-lab-pod-nfs.json").is_file()
     assert (prefix / "var/lib/provi-phase7b-helper/node.receipt").is_file()
+
+
+def test_installer_hup_routes_through_exit_rollback(tmp_path):
+    prefix = tmp_path / "install-root"
+    signal_target = prefix / "etc/provi/phase7b-lab-node.env"
+    interrupted, prefix, account_home = run_installer_with_disposable_root(
+        tmp_path, "node", prefix=prefix, signal_target=signal_target
+    )
+
+    assert interrupted.returncode == 129, interrupted.stderr
+    assert not (prefix / "etc/provi").exists()
+    assert not (prefix / "usr/local/sbin/provi-phase7b-node-dispatch").exists()
+    assert not (prefix / "usr/local/sbin/provi-phase7b-lab-node-admin").exists()
+    assert not (prefix / "usr/local/sbin/provi-phase7b-lab-pod-nfs").exists()
+    assert not (prefix / "etc/sudoers.d/provi-phase7b-node-lab-node-helper").exists()
+    assert not (prefix / "var/lib/provi-phase7b-helper/node.receipt").exists()
+    assert not (account_home / ".ssh").exists()
 
 
 def test_helper_dependencies_are_required_only_by_the_actions_that_use_them():
