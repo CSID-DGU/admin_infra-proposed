@@ -27,6 +27,12 @@ sudoers="${rec[sudoers]:-}"
 [[ "$(sha256sum "$dispatcher" | awk '{print $1}')" == "${rec[dispatcher_sha256]:-}" ]] \
   || { echo 'dispatcher changed after installation' >&2; exit 1; }
 [[ -f "$authorized_keys" && ! -L "$authorized_keys" ]] || { echo 'authorized_keys is absent or unsafe' >&2; exit 1; }
+ssh_dir="$(dirname -- "$authorized_keys")"
+[[ -d "$ssh_dir" && ! -L "$ssh_dir" \
+   && "$(stat -c '%U:%G:%a' -- "$ssh_dir")" == 'root:root:711' ]] \
+  || { echo '.ssh metadata is unsafe' >&2; exit 1; }
+[[ "$(stat -c '%U:%G:%a:%h' -- "$authorized_keys")" == 'root:root:644:1' ]] \
+  || { echo 'authorized_keys metadata is unsafe' >&2; exit 1; }
 [[ "$sudoers" == "$PREFIX/etc/sudoers.d/provi-phase7b-${ROLE}-${rec[account]:-}" ]] \
   || { echo 'sudoers path mismatch' >&2; exit 1; }
 [[ -f "$sudoers" && ! -L "$sudoers" && "$(sha256sum "$sudoers" | awk '{print $1}')" == "${rec[sudoers_sha256]:-}" ]] \
@@ -60,7 +66,7 @@ if [[ "$ROLE" == node || "$ROLE" == directory ]]; then
 fi
 tmp="$(mktemp "$(dirname "$authorized_keys")/.authorized_keys.phase7b.XXXXXX")"
 grep -Ev "[[:space:]]${marker}$" "$authorized_keys" > "$tmp" || true
-install -o root -g root -m 0600 "$tmp" "$authorized_keys"
+install -o root -g root -m 0644 "$tmp" "$authorized_keys"
 rm -f "$tmp"
 
 if [[ "$ROLE" == storage ]]; then

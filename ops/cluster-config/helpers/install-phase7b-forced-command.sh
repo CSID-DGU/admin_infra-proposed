@@ -180,6 +180,12 @@ config_root="$PREFIX/etc/provi"
 for path in "$dispatcher" "$authorized_keys" "$sudoers"; do
   [[ ! -L "$path" ]] || { echo "refusing symlink: $path" >&2; exit 1; }
 done
+if [[ -e "$ssh_dir" || -L "$ssh_dir" ]]; then
+  [[ -d "$ssh_dir" && ! -L "$ssh_dir" ]] \
+    || { echo 'pre-existing .ssh must be a non-symlink directory' >&2; exit 1; }
+  [[ "$(stat -c '%U:%G:%a' -- "$ssh_dir")" == 'root:root:711' ]] \
+    || { echo 'pre-existing .ssh must be root:root 0711' >&2; exit 1; }
+fi
 [[ ! -e "$dispatcher" ]] || { echo "dispatcher already exists: $dispatcher" >&2; exit 1; }
 [[ ! -e "$sudoers" ]] || { echo 'dedicated dispatcher sudoers rule already exists' >&2; exit 1; }
 if [[ -e "$authorized_keys" ]] && grep -qE "[[:space:]]${marker}$" "$authorized_keys"; then
@@ -231,8 +237,8 @@ SSH_DIR_EXISTED=no
 CONFIG_ROOT_CREATED=no
 [[ -d "$ssh_dir" ]] && SSH_DIR_EXISTED=yes
 if [[ -e "$authorized_keys" ]]; then
-  [[ "$(stat -c '%U:%G:%a:%h' "$authorized_keys")" == 'root:root:600:1' ]] \
-    || { echo 'pre-existing authorized_keys must be root:root 0600 with one link' >&2; exit 1; }
+  [[ "$(stat -c '%U:%G:%a:%h' "$authorized_keys")" == 'root:root:644:1' ]] \
+    || { echo 'pre-existing authorized_keys must be root:root 0644 with one link' >&2; exit 1; }
   cp -p -- "$authorized_keys" "$AUTH_BACKUP"
   AUTH_EXISTED=yes
 fi
@@ -257,6 +263,9 @@ cleanup_failed_install() {
   rm -f -- "$AUTH_BACKUP"
 }
 trap cleanup_failed_install EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [[ ! -e "$config_root" && ! -L "$config_root" ]]; then
   mkdir -m 0755 -- "$config_root"
@@ -279,10 +288,10 @@ fi
 install -o root -g root -m 0440 "$tmp" "$sudoers"
 CREATED_PATHS+=("$sudoers")
 rm -f "$tmp"
-install -d -o root -g root -m 0700 "$ssh_dir"
+install -d -o root -g root -m 0711 "$ssh_dir"
 touch "$authorized_keys"
 chown root:root "$authorized_keys"
-chmod 0600 "$authorized_keys"
+chmod 0644 "$authorized_keys"
 printf '%s\n' "$managed_line" >> "$authorized_keys"
 
 config_sha='none'

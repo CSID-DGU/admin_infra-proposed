@@ -25,8 +25,10 @@ dispatcher는 `SSH_ORIGINAL_COMMAND`의 프로필과 현재 Config Server가 실
 - home은 `/var/lib/provi-phase7b-helper/accounts/<role>/<account>`이고 root:root 0755,
   symlink가 아닌 단일 link 디렉터리
 
-공개키 파일은 한 줄짜리 ED25519 공개키여야 한다. 전용 계정의 `.ssh`와
-`authorized_keys`는 root 소유가 되며, 키의 forced-command는
+공개키 파일은 한 줄짜리 ED25519 공개키여야 한다. 전용 계정의 `.ssh`는
+`root:root 0711`, `authorized_keys`는 `root:root 0644`다. 따라서 전용 계정은
+키 파일 경로를 통과하고 공개키를 읽을 수 있지만 디렉터리 목록을 보거나 어느 경로도
+쓸 수 없다. 공개키는 비밀 자료가 아니며, 변경 권한은 root에만 있다. 키의 forced-command는
 `sudo -n /usr/local/sbin/provi-phase7b-*-dispatch` 하나뿐이다. 설치기는 이 dispatcher
 하나만 NOPASSWD로 허용하는 root 소유 sudoers 조각을 함께 설치하므로 계정 자신이
 forced-command나 root 권한 경계를 우회할 수 없다.
@@ -53,7 +55,8 @@ sudo ./install-phase7b-forced-command.sh \
 ```
 
 롤백은 설치 영수증, dispatcher 해시, storage 설정 해시, 관리된 키 줄 수가 모두
-일치할 때만 실행된다.
+일치할 때만 실행된다. 관리된 키 줄을 제거한 뒤에도 `.ssh`는 `0711`, 빈 또는 기존
+`authorized_keys`는 `0644`로 유지해 같은 입력의 재설치가 권한 변경 없이 가능하다.
 
 ```bash
 sudo ./rollback-phase7b-forced-command.sh node
