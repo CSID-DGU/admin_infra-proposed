@@ -151,6 +151,7 @@ networkPolicy:
     cidrs:
       - 10.240.0.0/16
       - 192.168.1.198/32
+      - 192.168.1.199/32
   # Optional, explicit read-only dependency destinations (for example a FARM
   # API reached with a read-only credential). Broad CIDRs are rejected.
   backendExtraEgress: []

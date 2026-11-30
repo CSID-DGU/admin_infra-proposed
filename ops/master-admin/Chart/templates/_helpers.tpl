@@ -138,8 +138,8 @@ capabilities:
 {{- if ne .Values.dataMode "ACTIVE" -}}
 {{- fail "Admin Backend NodePort is allowed only in ACTIVE" -}}
 {{- end -}}
-{{- if ne (int .Values.adminBackend.service.nodePort) 30083 -}}
-{{- fail "Admin Backend NodePort is fixed at 30083" -}}
+{{- if ne (int .Values.adminBackend.service.nodePort) 31083 -}}
+{{- fail "Admin Backend internal NodePort is fixed at 31083" -}}
 {{- end -}}
 {{- if ne .Values.adminBackend.service.externalTrafficPolicy "Local" -}}
 {{- fail "Admin Backend NodePort requires externalTrafficPolicy=Local" -}}
@@ -155,7 +155,7 @@ capabilities:
 {{- fail "LAB ingress policy requires the Admin Backend NodePort" -}}
 {{- end -}}
 {{- end -}}
-{{- if ne (toJson .Values.networkPolicy.backendLabIngress.cidrs) (toJson (list "10.240.0.0/16" "192.168.1.198/32")) -}}
+{{- if ne (toJson .Values.networkPolicy.backendLabIngress.cidrs) (toJson (list "10.240.0.0/16" "192.168.1.198/32" "192.168.1.199/32")) -}}
 {{- fail "LAB ingress policy source CIDRs changed" -}}
 {{- end -}}
 {{- range $entry := .Values.networkPolicy.backendExtraEgress -}}

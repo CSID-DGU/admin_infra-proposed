@@ -211,7 +211,7 @@ def test_active_lab_backend_nodeport_is_exact_and_source_restricted():
         "--set", "mysql.readOnly=false",
         "--set", "redis.readOnly=false",
         "--set-string", "adminBackend.service.type=NodePort",
-        "--set", "adminBackend.service.nodePort=30083",
+        "--set", "adminBackend.service.nodePort=31083",
         "--set-string", "adminBackend.service.externalTrafficPolicy=Local",
         "--set", "networkPolicy.backendLabIngress.enabled=true",
     )
@@ -220,14 +220,14 @@ def test_active_lab_backend_nodeport_is_exact_and_source_restricted():
     assert service["spec"]["type"] == "NodePort"
     assert service["spec"]["externalTrafficPolicy"] == "Local"
     assert service["spec"]["ports"] == [
-        {"name": "http", "port": 80, "targetPort": "http", "nodePort": 30083}
+        {"name": "http", "port": 80, "targetPort": "http", "nodePort": 31083}
     ]
 
     policy = indexed[("NetworkPolicy", "master-admin-backend")]
     lab_rules = [
         rule for rule in policy["spec"]["ingress"]
         if {peer.get("ipBlock", {}).get("cidr") for peer in rule.get("from", [])}
-        == {"10.240.0.0/16", "192.168.1.198/32"}
+        == {"10.240.0.0/16", "192.168.1.198/32", "192.168.1.199/32"}
     ]
     assert len(lab_rules) == 1
     assert lab_rules[0]["ports"] == [{"protocol": "TCP", "port": 8080}]
@@ -236,7 +236,7 @@ def test_active_lab_backend_nodeport_is_exact_and_source_restricted():
 def test_lab_backend_nodeport_is_rejected_outside_active():
     result = helm_template(
         "--set-string", "adminBackend.service.type=NodePort",
-        "--set", "adminBackend.service.nodePort=30083",
+        "--set", "adminBackend.service.nodePort=31083",
         "--set-string", "adminBackend.service.externalTrafficPolicy=Local",
         "--set", "networkPolicy.backendLabIngress.enabled=true",
         check=False,
