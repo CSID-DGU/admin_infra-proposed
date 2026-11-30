@@ -101,3 +101,21 @@ def test_lab_pod_nfs_root_must_be_distinct_from_farm(monkeypatch):
     }) == "/run/provi/lab-nfs"
     with pytest.raises(SystemExit, match="dedicated"):
         main._resolve_pod_nfs_mount_root({"POD_NFS_MOUNT_ROOT": "/run/provi/nfs"})
+
+
+def test_lab_pod_nfs_path_matches_the_lab_node_helper_mounts_subdirectory(monkeypatch):
+    monkeypatch.setattr(main, "CLUSTER_ID", "LAB")
+    monkeypatch.setattr(main, "POD_NFS_MOUNT_ROOT", "/run/provi/lab-nfs")
+    monkeypatch.setitem(main.app.config, "NAMESPACE", "ailab-operation")
+
+    assert main.pod_nfs_path("phase7b-canary-123") == \
+        "/run/provi/lab-nfs/mounts/ailab-operation/phase7b-canary-123"
+
+
+def test_farm_pod_nfs_path_remains_wire_compatible(monkeypatch):
+    monkeypatch.setattr(main, "CLUSTER_ID", "FARM")
+    monkeypatch.setattr(main, "POD_NFS_MOUNT_ROOT", "/run/provi/nfs")
+    monkeypatch.setitem(main.app.config, "NAMESPACE", "ailab-operation")
+
+    assert main.pod_nfs_path("ailab-exp-1") == \
+        "/run/provi/nfs/ailab-operation/ailab-exp-1"

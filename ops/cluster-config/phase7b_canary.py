@@ -55,18 +55,20 @@ def exercise_nfs_lifecycle():
     import main
 
     pod_name = f"phase7b-canary-{RID}"
-    attached = False
+    attach_attempted = False
     with main.app.app_context():
         uid = account_uid()
         main._deploy_krb5_to_farm(NAME, uid, CLEANUP_NODE)
         try:
+            # nfs-attach가 노드에서 마운트를 만든 뒤 경로 계약 검증에서 실패할 수도 있다. 호출을 시작했다면
+            # 반환 여부와 관계없이 exact pod 이름으로 detach하여 부분 attach를 남기지 않는다.
+            attach_attempted = True
             path = main._attach_pod_nfs(NAME, uid, CLEANUP_NODE, pod_name)
             expected = main.pod_nfs_path(pod_name)
             if path != expected:
                 raise RuntimeError("canary NFS attach returned an unexpected path")
-            attached = True
         finally:
-            if attached:
+            if attach_attempted:
                 answer = main._detach_pod_nfs(CLEANUP_NODE, pod_name, wait_sec=60)
                 if answer.get("nfs_state") not in {"removed", "absent"}:
                     raise RuntimeError("canary NFS detach did not finish cleanly")

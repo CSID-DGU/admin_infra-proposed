@@ -63,6 +63,8 @@ def test_canary_submits_the_validated_username_and_requires_successful_revoke_cl
     assert "exercise_nfs_lifecycle()" in source
     assert "_attach_pod_nfs" in source
     assert "_detach_pod_nfs" in source
+    assert source.index("attach_attempted = True") < source.index("_attach_pod_nfs")
+    assert "if attach_attempted:" in source
     assert "PHASE7B_CANARY_NFS=ready-detached" in source
 
 
