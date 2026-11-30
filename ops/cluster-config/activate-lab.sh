@@ -528,6 +528,20 @@ run_dependency_probe() {
   grep -qx 'PHASE7B_DEPENDENCY_PROBE=success' "$output" || fail 'dependency probe result marker is absent'
 }
 
+unfinished_operation_count() {
+  local pod output
+  pod=$(api_pod)
+  [[ -n "$pod" ]] || fail 'expected exactly one Ready LAB Config API Pod'
+  output=$(kubectl -n "$NAMESPACE" exec "$pod" -- python -c '
+import main
+with main.app.app_context():
+    print(len(main.find_unfinished_jobs()))
+') || fail 'could not query unfinished Config Server operations'
+  output=$(tail -n 1 <<<"$output")
+  [[ "$output" =~ ^[0-9]+$ ]] || fail 'unfinished Config Server operation query returned a non-numeric result'
+  printf '%s\n' "$output"
+}
+
 printf '%s\n' '[1/6] Applying full dependencies with writer=0...'
 revalidate_phase7a_source_state \
   || fail 'LAB release changed after preflight; no Phase 7-B mutation was started'
@@ -539,9 +553,7 @@ grep -E '^lab(1|2|3|4|6|7|8|9)_runtime_sha256=' "$WORK_DIR/probe-before.txt" | L
 [[ $(wc -l <"$WORK_DIR/runtime-before.txt") -eq 8 ]] || fail 'missing lifecycle-managed LAB runtime audit baseline'
 
 printf '%s\n' '[2/6] Proving no unfinished Config Server operation exists...'
-POD=$(api_pod)
-UNFINISHED=$(kubectl -n "$NAMESPACE" exec "$POD" -- python -c \
-  'import main; print(len(main.find_unfinished_jobs()))')
+UNFINISHED=$(unfinished_operation_count)
 [[ "$UNFINISHED" == 0 ]] || fail 'unfinished Config Server operations exist'
 
 printf '%s\n' '[3/6] Opening only the canary writer and one controller...'
@@ -564,9 +576,7 @@ cmp -s "$WORK_DIR/runtime-before.txt" "$WORK_DIR/runtime-after-canary.txt" \
   || fail 'a LAB node Docker, decs-lab-nfs-client, mount, or systemd state changed'
 
 printf '%s\n' '[5/6] Enabling full API/controller/CronJob writers at the single commit point...'
-POD=$(api_pod)
-UNFINISHED=$(kubectl -n "$NAMESPACE" exec "$POD" -- python -c \
-  'import main; print(len(main.find_unfinished_jobs()))')
+UNFINISHED=$(unfinished_operation_count)
 [[ "$UNFINISHED" == 0 ]] || fail 'unfinished Config Server operations appeared before active commit'
 ACTIVE_ATTEMPTED=yes
 apply_stage active
