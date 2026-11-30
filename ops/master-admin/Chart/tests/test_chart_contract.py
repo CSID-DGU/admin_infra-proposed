@@ -367,7 +367,7 @@ def test_redis_acl_has_exactly_one_mode_specific_default_user_directive():
                 "--set", "adminBackend.replicas=0",
                 "--set", "adminFrontend.replicas=0",
             ),
-            "+@all -@dangerous",
+            "+@all -@dangerous +info",
             "user default off",
         ),
     )
