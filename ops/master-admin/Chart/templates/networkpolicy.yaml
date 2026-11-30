@@ -84,6 +84,16 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+    {{- if .Values.networkPolicy.backendLabIngress.enabled }}
+    - from:
+        {{- range .Values.networkPolicy.backendLabIngress.cidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 8080
+    {{- end }}
   egress:
     - to:
         - podSelector:

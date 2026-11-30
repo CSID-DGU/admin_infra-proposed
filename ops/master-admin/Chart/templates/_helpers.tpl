@@ -131,6 +131,33 @@ capabilities:
 {{- if ne .Values.networkPolicy.enabled true -}}
 {{- fail "networkPolicy.enabled must remain true" -}}
 {{- end -}}
+{{- if not (has .Values.adminBackend.service.type (list "ClusterIP" "NodePort")) -}}
+{{- fail "adminBackend.service.type must be ClusterIP or NodePort" -}}
+{{- end -}}
+{{- if eq .Values.adminBackend.service.type "NodePort" -}}
+{{- if ne .Values.dataMode "ACTIVE" -}}
+{{- fail "Admin Backend NodePort is allowed only in ACTIVE" -}}
+{{- end -}}
+{{- if ne (int .Values.adminBackend.service.nodePort) 31083 -}}
+{{- fail "Admin Backend internal NodePort is fixed at 31083" -}}
+{{- end -}}
+{{- if ne .Values.adminBackend.service.externalTrafficPolicy "Local" -}}
+{{- fail "Admin Backend NodePort requires externalTrafficPolicy=Local" -}}
+{{- end -}}
+{{- if ne .Values.networkPolicy.backendLabIngress.enabled true -}}
+{{- fail "Admin Backend NodePort requires the LAB ingress policy" -}}
+{{- end -}}
+{{- else -}}
+{{- if or (not (empty .Values.adminBackend.service.nodePort)) (ne .Values.adminBackend.service.externalTrafficPolicy "") -}}
+{{- fail "ClusterIP Admin Backend must not define NodePort settings" -}}
+{{- end -}}
+{{- if .Values.networkPolicy.backendLabIngress.enabled -}}
+{{- fail "LAB ingress policy requires the Admin Backend NodePort" -}}
+{{- end -}}
+{{- end -}}
+{{- if ne (toJson .Values.networkPolicy.backendLabIngress.cidrs) (toJson (list "10.240.0.0/16" "192.168.1.198/32" "192.168.1.199/32")) -}}
+{{- fail "LAB ingress policy source CIDRs changed" -}}
+{{- end -}}
 {{- range $entry := .Values.networkPolicy.backendExtraEgress -}}
 {{- if not (regexMatch "^(?:[0-9]{1,3}\\.){3}[0-9]{1,3}/32$" $entry.cidr) -}}
 {{- fail "networkPolicy.backendExtraEgress requires exact IPv4 /32 destinations" -}}
@@ -148,7 +175,7 @@ capabilities:
 {{- if ne .Values.networkPolicy.backendMonitoringEgress.namespace "provi-monitoring" -}}
 {{- fail "networkPolicy.backendMonitoringEgress.namespace is fixed at provi-monitoring" -}}
 {{- end -}}
-{{- if ne .Values.networkPolicy.backendMonitoringEgress.prometheusLabel "master-monitoring-kube-prometheus-prometheus" -}}
+{{- if ne .Values.networkPolicy.backendMonitoringEgress.prometheusLabel "master-monitoring-prometheus" -}}
 {{- fail "networkPolicy.backendMonitoringEgress.prometheusLabel is fixed at the dedicated Master Prometheus" -}}
 {{- end -}}
 {{- if ne (int .Values.networkPolicy.backendMonitoringEgress.port) 9090 -}}

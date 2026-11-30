@@ -19,6 +19,14 @@ provenance:
 
 adminBackend:
   replicas: 1
+  service:
+    # LAB Config Server must call the backend-only lifecycle endpoints without
+    # passing through the public frontend nginx, which deliberately rejects
+    # /api/internal and config mutation paths. Keep this private by default;
+    # ACTIVE explicitly enables the reviewed LAB-facing NodePort.
+    type: ClusterIP
+    nodePort: null
+    externalTrafficPolicy: ""
   # The Master-local monitoring service is fixed so ACTIVE cannot silently
   # inherit FARM's former localhost Prometheus endpoint.
   prometheusBaseUrl: http://master-monitoring-prometheus.provi-monitoring.svc.cluster.local:9090
@@ -134,6 +142,16 @@ networkPolicy:
       kubernetes.io/metadata.name: ingress-nginx
     podSelector:
       app.kubernetes.io/component: controller
+  # Paired with adminBackend.service.type=NodePort in ACTIVE. The two source
+  # ranges cover the LAB management node after egress SNAT and the LAB Pod
+  # CIDR when source addresses are preserved. LAB5/LAB10 host addresses are
+  # not admitted.
+  backendLabIngress:
+    enabled: false
+    cidrs:
+      - 10.240.0.0/16
+      - 192.168.1.198/32
+      - 192.168.1.199/32
   # Optional, explicit read-only dependency destinations (for example a FARM
   # API reached with a read-only credential). Broad CIDRs are rejected.
   backendExtraEgress: []
@@ -145,7 +163,7 @@ networkPolicy:
   backendMonitoringEgress:
     enabled: false
     namespace: provi-monitoring
-    prometheusLabel: master-monitoring-kube-prometheus-prometheus
+    prometheusLabel: master-monitoring-prometheus
     port: 9090
   # ACTIVE needs the same Google/Slack HTTPS and SMTP submission paths as the
   # FARM Admin backend.  This rule excludes all private/link-local ranges and
