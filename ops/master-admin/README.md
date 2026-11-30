@@ -14,6 +14,9 @@ Admin 전용 MySQL·Redis만** 배포한다. FARM/LAB Config Server의 DB, Redis
 - 모든 PV/PVC와 StorageClass: `helm.sh/resource-policy: keep`
 - Admin BE ServiceAccount token: 자동 마운트 금지
 - 이미지: tag가 아닌 `repository@sha256:digest`만 허용
+- Admin FE: Service는 80을 유지하지만 비루트 nginx Pod는 8080을 사용한다. initContainer가
+  이미지의 `default.conf`에서 정확히 한 개의 `listen 80;`만 8080으로 바꾸고, 본체와
+  initContainer 모두 추가 capability 없이 `drop: [ALL]`을 유지한다.
 
 Helm은 비밀번호나 애플리케이션 설정 Secret을 만들지 않는다. 아래 Secret은 배포 전에
 별도 root-only 절차로 만들며, 값은 Git·values·Helm release history에 넣지 않는다.

@@ -190,6 +190,58 @@ def test_shadow_write_and_exposure_guards_are_rendered():
     assert monitoring_rule["ports"] == [{"protocol": "TCP", "port": 9090}]
 
 
+def test_frontend_uses_an_unprivileged_port_without_added_capabilities():
+    indexed = by_kind_name(rendered_objects())
+    service = indexed[("Service", "master-admin-frontend")]
+    frontend = pod_template(indexed[("Deployment", "master-admin-frontend")])
+    spec = frontend["spec"]
+    container = spec["containers"][0]
+
+    assert service["spec"]["ports"] == [
+        {"name": "http", "port": 80, "targetPort": "http"}
+    ]
+    assert container["ports"] == [
+        {"name": "http", "containerPort": 8080}
+    ]
+    assert container["startupProbe"]["httpGet"]["port"] == "http"
+    assert container["readinessProbe"]["httpGet"]["port"] == "http"
+    assert container["livenessProbe"]["httpGet"]["port"] == "http"
+    assert container["securityContext"]["capabilities"] == {"drop": ["ALL"]}
+
+    assert len(spec["initContainers"]) == 1
+    prepare = spec["initContainers"][0]
+    assert prepare["name"] == "prepare-nginx-config"
+    assert prepare["image"] == container["image"]
+    assert prepare["imagePullPolicy"] == container["imagePullPolicy"]
+    assert prepare["command"] == ["/bin/sh", "-ceu"]
+    prepare_script = prepare["args"][0]
+    assert prepare_script.count("listen 80;") == 3
+    assert prepare_script.count("listen 8080;") == 2
+    assert "sed 's/^    listen 80;$/    listen 8080;/'" in prepare_script
+    assert 'chmod 0444 "$output"' in prepare_script
+    assert prepare["securityContext"] == {
+        "allowPrivilegeEscalation": False,
+        "readOnlyRootFilesystem": True,
+        "capabilities": {"drop": ["ALL"]},
+    }
+    assert prepare["volumeMounts"] == [
+        {"name": "nginx-config", "mountPath": "/work"}
+    ]
+
+    mounts = {mount["name"]: mount for mount in container["volumeMounts"]}
+    assert mounts["nginx-config"] == {
+        "name": "nginx-config",
+        "mountPath": "/etc/nginx/conf.d/default.conf",
+        "subPath": "default.conf",
+        "readOnly": True,
+    }
+    volumes = {volume["name"]: volume for volume in spec["volumes"]}
+    assert volumes["nginx-config"] == {
+        "name": "nginx-config",
+        "emptyDir": {"sizeLimit": "1Mi"},
+    }
+
+
 def test_redis_runtime_tmpfs_is_prepared_without_mutating_retained_data():
     indexed = by_kind_name(rendered_objects())
     redis = pod_template(indexed[("StatefulSet", "master-admin-redis")])
