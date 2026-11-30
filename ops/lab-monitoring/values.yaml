@@ -13,6 +13,18 @@ crds:
 defaultRules:
   create: true
 
+# These kubeadm components intentionally expose metrics only on loopback (or
+# not at all). Do not report permanent false-down targets or change their host
+# configuration merely for monitoring.
+kubeControllerManager:
+  enabled: false
+kubeEtcd:
+  enabled: false
+kubeProxy:
+  enabled: false
+kubeScheduler:
+  enabled: false
+
 alertmanager:
   enabled: true
   ingress:
@@ -38,6 +50,10 @@ alertmanager:
     retention: 24h
     nodeSelector:
       provi.dgu.ac.kr/role: lab-management
+    tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
     resources:
       requests: {cpu: 25m, memory: 64Mi}
       limits: {cpu: 250m, memory: 256Mi}
@@ -50,6 +66,15 @@ alertmanager:
 
 grafana:
   enabled: true
+  # The retained local RWO volume must never be mounted by an old and a new
+  # Grafana Pod during a values-only rollout.
+  deploymentStrategy:
+    type: Recreate
+  # The first successful start already established the retained volume's
+  # ownership. Re-running the capability-restricted chown init container over
+  # Grafana-created subdirectories fails even though the data is usable.
+  initChownData:
+    enabled: false
   ingress:
     enabled: false
   route:
@@ -59,6 +84,10 @@ grafana:
     type: ClusterIP
   nodeSelector:
     provi.dgu.ac.kr/role: lab-management
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
   persistence:
     enabled: true
     type: pvc
@@ -86,6 +115,10 @@ kubeStateMetrics:
 kube-state-metrics:
   nodeSelector:
     provi.dgu.ac.kr/role: lab-management
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
   resources:
     requests: {cpu: 25m, memory: 64Mi}
     limits: {cpu: 250m, memory: 256Mi}
@@ -103,6 +136,10 @@ nodeExporter:
 prometheus-node-exporter:
   nodeSelector:
     kubernetes.io/os: linux
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
   affinity:
     nodeAffinity:
       requiredDuringSchedulingIgnoredDuringExecution:
@@ -113,7 +150,6 @@ prometheus-node-exporter:
                 values:
                   - lab-mgmt
                   - lab1
-                  - lab2
                   - lab3
                   - lab4
                   - lab6
@@ -123,10 +159,18 @@ prometheus-node-exporter:
   resources:
     requests: {cpu: 15m, memory: 24Mi}
     limits: {cpu: 150m, memory: 96Mi}
+  prometheus:
+    monitor:
+      interval: 1m
+      scrapeTimeout: 45s
 
 prometheusOperator:
   nodeSelector:
     provi.dgu.ac.kr/role: lab-management
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
   resources:
     requests: {cpu: 75m, memory: 96Mi}
     limits: {cpu: 500m, memory: 384Mi}
@@ -134,9 +178,17 @@ prometheusOperator:
     deployment:
       nodeSelector:
         provi.dgu.ac.kr/role: lab-management
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
     patch:
       nodeSelector:
         provi.dgu.ac.kr/role: lab-management
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
 
 prometheus:
   enabled: true
@@ -152,6 +204,15 @@ prometheus:
   networkPolicy:
     enabled: true
     flavor: kubernetes
+    # Prometheus must discover the Kubernetes API and scrape dynamic Pod,
+    # Service, and host-network endpoints across the LAB cluster. Limit that
+    # collection to the fixed LAB service, Pod, and node networks; there is no
+    # Internet egress rule.
+    egress:
+      - to:
+          - ipBlock: {cidr: 10.112.0.0/12}
+          - ipBlock: {cidr: 10.240.0.0/16}
+          - ipBlock: {cidr: 192.168.1.0/24}
     ingress:
       - from:
           - namespaceSelector:
@@ -170,6 +231,10 @@ prometheus:
     shards: 1
     nodeSelector:
       provi.dgu.ac.kr/role: lab-management
+    tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
     externalLabels:
       cluster: lab
     retention: 14d

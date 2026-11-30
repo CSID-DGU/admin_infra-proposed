@@ -12,13 +12,23 @@ operators and the LAB Config Server.  It is not a temporary probe release.
   `http://lab-monitoring-prometheus.lab-monitoring.svc.cluster.local:9090`
 - Internal federation endpoint: `192.168.1.198:30084`; no public ingress
 - Central components and retained local volumes: `lab-mgmt` only
-- Node exporter allowlist: `lab-mgmt`, `lab1`-`lab4`, `lab6`-`lab9`
+- Node exporter allowlist: `lab-mgmt`, `lab1`, `lab3`, `lab4`, `lab6`-`lab9`.
+  `lab2` is excluded because its pre-existing host process owns TCP/9100; that
+  process is not stopped or replaced.
+- Node exporter is scraped once per minute with a 45-second bound so the
+  slower `lab8` collectors remain observable without increasing host load.
 - DCGM exporter allowlist: `lab2`, `lab3`, `lab4`, `lab6`
 - `lab5` and `lab10` are explicitly absent from both allowlists and are not
   mutated by this release.
 - DCGM image is the digest already cached and previously observed on the four
   LAB GPU nodes:
   `nvcr.io/nvidia/k8s/dcgm-exporter@sha256:0b98c0aceb106d3eac170bbaf21e70da7bc3a5136991fced511ea1f3dd0022e0`
+- Prometheus ingress remains limited to LAB monitoring, `ailab-operation`, and
+  the Master federation address. Its egress is limited to the fixed LAB
+  service, Pod, and node CIDRs; no Internet egress is allowed.
+- kube-controller-manager, etcd, kube-proxy, and kube-scheduler monitors are
+  disabled because this kubeadm cluster intentionally does not expose those
+  metrics off-host. Their host configuration is not changed for monitoring.
 
 Before the first install, create only the two retained storage roots on
 `lab-mgmt`:

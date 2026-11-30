@@ -38,7 +38,7 @@ def test_lab5_and_lab10_are_never_scheduled():
         ["nodeSelectorTerms"][0]["matchExpressions"][0]["values"]
     )
     assert set(node_exporter_values) == {
-        "lab-mgmt", "lab1", "lab2", "lab3", "lab4", "lab6", "lab7", "lab8", "lab9"
+        "lab-mgmt", "lab1", "lab3", "lab4", "lab6", "lab7", "lab8", "lab9"
     }
     assert set(dcgm_values) == {"lab2", "lab3", "lab4", "lab6"}
     assert {"lab5", "lab10"}.isdisjoint(node_exporter_values)
@@ -69,3 +69,54 @@ def test_storage_is_local_retained_and_bound_to_lab_mgmt():
             ["matchExpressions"][0]["values"]
         )
         assert values == ["lab-management"]
+
+
+def test_every_lab_mgmt_component_tolerates_only_the_control_plane_taint():
+    expected = [{
+        "key": "node-role.kubernetes.io/control-plane",
+        "operator": "Exists",
+        "effect": "NoSchedule",
+    }]
+    assert VALUES["alertmanager"]["alertmanagerSpec"]["tolerations"] == expected
+    assert VALUES["grafana"]["tolerations"] == expected
+    assert VALUES["kube-state-metrics"]["tolerations"] == expected
+    assert VALUES["prometheus-node-exporter"]["tolerations"] == expected
+    assert VALUES["prometheusOperator"]["tolerations"] == expected
+    assert VALUES["prometheusOperator"]["admissionWebhooks"]["deployment"]["tolerations"] == expected
+    assert VALUES["prometheusOperator"]["admissionWebhooks"]["patch"]["tolerations"] == expected
+    assert VALUES["prometheus"]["prometheusSpec"]["tolerations"] == expected
+
+
+def test_grafana_retained_rwo_volume_uses_recreate_strategy():
+    assert VALUES["grafana"]["persistence"]["existingClaim"] == "lab-monitoring-grafana"
+    assert VALUES["grafana"]["deploymentStrategy"] == {"type": "Recreate"}
+    assert VALUES["grafana"]["initChownData"]["enabled"] is False
+
+
+def test_prometheus_can_discover_and_scrape_lab_targets():
+    policy = VALUES["prometheus"]["networkPolicy"]
+    assert policy["enabled"] is True
+    egress_cidrs = {
+        target["ipBlock"]["cidr"]
+        for rule in policy["egress"]
+        for target in rule["to"]
+    }
+    assert egress_cidrs == {"10.112.0.0/12", "10.240.0.0/16", "192.168.1.0/24"}
+    ingress_sources = policy["ingress"][0]["from"]
+    allowed_namespaces = {
+        source["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"]
+        for source in ingress_sources
+        if "namespaceSelector" in source
+    }
+    assert allowed_namespaces == {"lab-monitoring", "ailab-operation"}
+
+
+def test_unexposed_control_plane_targets_do_not_create_false_alerts():
+    for component in ("kubeControllerManager", "kubeEtcd", "kubeProxy", "kubeScheduler"):
+        assert VALUES[component]["enabled"] is False
+
+
+def test_slow_lab8_node_exporter_has_bounded_scrape_headroom():
+    monitor = VALUES["prometheus-node-exporter"]["prometheus"]["monitor"]
+    assert monitor["interval"] == "1m"
+    assert monitor["scrapeTimeout"] == "45s"
