@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -260,6 +261,41 @@ def test_activation_selects_api_by_the_canonical_chart_component_label():
         in api_pod
     )
     assert 'app.kubernetes.io/instance=$RELEASE,component=api' not in api_pod
+    assert 'select(.metadata.deletionTimestamp == null)' in api_pod
+
+
+def test_activation_ignores_a_terminating_ready_api_pod_during_rollout():
+    source = ACTIVATE.read_text()
+    api_start = source.index("api_pod() {")
+    api_end = source.index("\n}\n\nrun_dependency_probe()", api_start)
+    api_pod = source[api_start:api_end]
+    query_match = re.search(r"-o json \| jq -r '(.*)\n  '$", api_pod, re.DOTALL)
+    assert query_match
+
+    ready = [{"type": "Ready", "status": "True"}]
+    payload = {
+        "items": [
+            {
+                "metadata": {
+                    "name": "old-api",
+                    "deletionTimestamp": "2026-11-30T20:10:04Z",
+                },
+                "status": {"phase": "Running", "conditions": ready},
+            },
+            {
+                "metadata": {"name": "new-api"},
+                "status": {"phase": "Running", "conditions": ready},
+            },
+        ]
+    }
+    result = subprocess.run(
+        ["jq", "-r", query_match.group(1)],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert result.stdout == "new-api\n"
 
 
 def test_activation_does_not_materialize_private_key_secrets_and_closes_commit_signal_gap():
