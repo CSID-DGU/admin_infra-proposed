@@ -7,12 +7,19 @@ metadata:
     {{- include "provi-master-admin.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: backend
 spec:
+  type: {{ .Values.adminBackend.service.type }}
+  {{- if eq .Values.adminBackend.service.type "NodePort" }}
+  externalTrafficPolicy: {{ .Values.adminBackend.service.externalTrafficPolicy }}
+  {{- end }}
   selector:
     {{- include "provi-master-admin.componentLabels" (dict "root" . "component" "backend") | nindent 4 }}
   ports:
     - name: http
       port: 80
       targetPort: http
+      {{- if eq .Values.adminBackend.service.type "NodePort" }}
+      nodePort: {{ .Values.adminBackend.service.nodePort }}
+      {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment

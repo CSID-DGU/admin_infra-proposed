@@ -101,6 +101,13 @@ def test_shadow_write_and_exposure_guards_are_rendered():
     mysql = pod_template(indexed[("StatefulSet", "master-admin-mysql")])
     redis = pod_template(indexed[("StatefulSet", "master-admin-redis")])
     backend = pod_template(indexed[("Deployment", "master-admin-backend")])
+    backend_service = indexed[("Service", "master-admin-backend")]
+
+    assert backend_service["spec"]["type"] == "ClusterIP"
+    assert "externalTrafficPolicy" not in backend_service["spec"]
+    assert backend_service["spec"]["ports"] == [
+        {"name": "http", "port": 80, "targetPort": "http"}
+    ]
 
     mysql_args = mysql["spec"]["containers"][0]["args"]
     assert "--read-only=ON" in mysql_args
@@ -194,6 +201,48 @@ def test_shadow_write_and_exposure_guards_are_rendered():
         }
     ]
     assert monitoring_rule["ports"] == [{"protocol": "TCP", "port": 9090}]
+
+
+def test_active_lab_backend_nodeport_is_exact_and_source_restricted():
+    objects = rendered_objects(
+        "--set-string", "dataMode=ACTIVE",
+        "--set-string", "runtimeMode=ACTIVE",
+        "--set", "activation.confirmSingleWriter=true",
+        "--set", "mysql.readOnly=false",
+        "--set", "redis.readOnly=false",
+        "--set-string", "adminBackend.service.type=NodePort",
+        "--set", "adminBackend.service.nodePort=30083",
+        "--set-string", "adminBackend.service.externalTrafficPolicy=Local",
+        "--set", "networkPolicy.backendLabIngress.enabled=true",
+    )
+    indexed = by_kind_name(objects)
+    service = indexed[("Service", "master-admin-backend")]
+    assert service["spec"]["type"] == "NodePort"
+    assert service["spec"]["externalTrafficPolicy"] == "Local"
+    assert service["spec"]["ports"] == [
+        {"name": "http", "port": 80, "targetPort": "http", "nodePort": 30083}
+    ]
+
+    policy = indexed[("NetworkPolicy", "master-admin-backend")]
+    lab_rules = [
+        rule for rule in policy["spec"]["ingress"]
+        if {peer.get("ipBlock", {}).get("cidr") for peer in rule.get("from", [])}
+        == {"10.240.0.0/16", "192.168.1.198/32"}
+    ]
+    assert len(lab_rules) == 1
+    assert lab_rules[0]["ports"] == [{"protocol": "TCP", "port": 8080}]
+
+
+def test_lab_backend_nodeport_is_rejected_outside_active():
+    result = helm_template(
+        "--set-string", "adminBackend.service.type=NodePort",
+        "--set", "adminBackend.service.nodePort=30083",
+        "--set-string", "adminBackend.service.externalTrafficPolicy=Local",
+        "--set", "networkPolicy.backendLabIngress.enabled=true",
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "Admin Backend NodePort is allowed only in ACTIVE" in result.stderr
 
 
 def test_frontend_uses_an_unprivileged_port_without_added_capabilities():
