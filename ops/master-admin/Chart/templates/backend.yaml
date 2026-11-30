@@ -61,8 +61,11 @@ spec:
             - --spring.datasource.hikari.read-only={{ ternary "true" "false" (eq .Values.runtimeMode "SHADOW") }}
             - --spring.jpa.hibernate.ddl-auto=validate
             - --spring.flyway.enabled=false
+            - --prometheus.base-url={{ .Values.adminBackend.prometheusBaseUrl }}
+            {{- if eq .Values.runtimeMode "SHADOW" }}
             - --issuance-sheet.enabled=false
             - --slack.membership-check.enabled=false
+            {{- end }}
             - --spring.data.redis.host=master-admin-redis
             - --spring.data.redis.port=6379
           envFrom:
