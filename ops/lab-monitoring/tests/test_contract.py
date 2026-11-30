@@ -47,7 +47,8 @@ def test_lab5_and_lab10_are_never_scheduled():
 
 def test_dcgm_image_and_required_metrics_are_pinned():
     daemonset = _manifest("DaemonSet", "lab-dcgm-exporter")
-    image = daemonset["spec"]["template"]["spec"]["containers"][0]["image"]
+    container = daemonset["spec"]["template"]["spec"]["containers"][0]
+    image = container["image"]
     assert image == (
         "nvcr.io/nvidia/k8s/dcgm-exporter@sha256:"
         "0b98c0aceb106d3eac170bbaf21e70da7bc3a5136991fced511ea1f3dd0022e0"
@@ -55,6 +56,25 @@ def test_dcgm_image_and_required_metrics_are_pinned():
     metrics = _manifest("ConfigMap", "lab-dcgm-exporter-metrics")["data"]["metrics"]
     for name in ("DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_FB_USED", "DCGM_FI_DEV_GPU_TEMP"):
         assert name in metrics
+
+    assert container["startupProbe"] == {
+        "httpGet": {"path": "/health", "port": 9400},
+        "periodSeconds": 5,
+        "timeoutSeconds": 5,
+        "failureThreshold": 36,
+    }
+    assert container["livenessProbe"] == {
+        "httpGet": {"path": "/health", "port": 9400},
+        "periodSeconds": 15,
+        "timeoutSeconds": 5,
+        "failureThreshold": 4,
+    }
+    assert container["readinessProbe"] == {
+        "httpGet": {"path": "/health", "port": 9400},
+        "periodSeconds": 10,
+        "timeoutSeconds": 5,
+        "failureThreshold": 3,
+    }
 
 
 def test_storage_is_local_retained_and_bound_to_lab_mgmt():

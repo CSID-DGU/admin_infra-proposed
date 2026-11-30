@@ -441,12 +441,19 @@ extraManifests:
                 limits: {cpu: 200m, memory: 512Mi}
               livenessProbe:
                 httpGet: {path: /health, port: 9400}
-                initialDelaySeconds: 45
-                periodSeconds: 5
+                periodSeconds: 15
+                timeoutSeconds: 5
+                failureThreshold: 4
               readinessProbe:
                 httpGet: {path: /health, port: 9400}
-                initialDelaySeconds: 45
                 periodSeconds: 10
+                timeoutSeconds: 5
+                failureThreshold: 3
+              startupProbe:
+                httpGet: {path: /health, port: 9400}
+                periodSeconds: 5
+                timeoutSeconds: 5
+                failureThreshold: 36
               volumeMounts:
                 - name: pod-gpu-resources
                   mountPath: /var/lib/kubelet/pod-resources
