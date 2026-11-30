@@ -24,6 +24,12 @@ later, separately reviewed change. This release deliberately contains no
 remote kubeconfig, bearer token, `remote_write`, `remote_read`, or external
 scrape endpoint.
 
+After ACTIVE cutover, `values-federated.yaml` may be layered over this base.
+It references the fixed `federation-scrape-config-secret.yaml` and copies only
+`DCGM_FI_DEV_GPU_UTIL` and `cluster_monitor_container_running` from the
+private FARM/LAB NodePorts. The source Prometheus instances remain authoritative
+and no remote Kubernetes credential is introduced.
+
 ## Data-safety prerequisites
 
 The local-volume plugin will not create its source directories. Before the

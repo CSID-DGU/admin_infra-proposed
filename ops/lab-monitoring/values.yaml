@@ -222,7 +222,7 @@ prometheus:
               matchLabels:
                 kubernetes.io/metadata.name: ailab-operation
           - ipBlock:
-              cidr: 192.168.2.199/32
+              cidr: 192.168.1.199/32
         ports:
           - protocol: TCP
             port: 9090

@@ -175,7 +175,7 @@ capabilities:
 {{- if ne .Values.networkPolicy.backendMonitoringEgress.namespace "provi-monitoring" -}}
 {{- fail "networkPolicy.backendMonitoringEgress.namespace is fixed at provi-monitoring" -}}
 {{- end -}}
-{{- if ne .Values.networkPolicy.backendMonitoringEgress.prometheusLabel "master-monitoring-kube-prometheus-prometheus" -}}
+{{- if ne .Values.networkPolicy.backendMonitoringEgress.prometheusLabel "master-monitoring-prometheus" -}}
 {{- fail "networkPolicy.backendMonitoringEgress.prometheusLabel is fixed at the dedicated Master Prometheus" -}}
 {{- end -}}
 {{- if ne (int .Values.networkPolicy.backendMonitoringEgress.port) 9090 -}}

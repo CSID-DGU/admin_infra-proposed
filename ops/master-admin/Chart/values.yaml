@@ -163,7 +163,7 @@ networkPolicy:
   backendMonitoringEgress:
     enabled: false
     namespace: provi-monitoring
-    prometheusLabel: master-monitoring-kube-prometheus-prometheus
+    prometheusLabel: master-monitoring-prometheus
     port: 9090
   # ACTIVE needs the same Google/Slack HTTPS and SMTP submission paths as the
   # FARM Admin backend.  This rule excludes all private/link-local ranges and

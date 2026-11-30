@@ -129,6 +129,11 @@ def test_prometheus_can_discover_and_scrape_lab_targets():
         if "namespaceSelector" in source
     }
     assert allowed_namespaces == {"lab-monitoring", "ailab-operation"}
+    assert [
+        source["ipBlock"]["cidr"]
+        for source in ingress_sources
+        if "ipBlock" in source
+    ] == ["192.168.1.199/32"]
 
 
 def test_unexposed_control_plane_targets_do_not_create_false_alerts():
