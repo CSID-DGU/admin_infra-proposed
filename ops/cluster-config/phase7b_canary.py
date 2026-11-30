@@ -8,6 +8,7 @@ token/password를 출력하지 않고, 예약된 계정 하나를 생성 실패(
 
 import base64
 import os
+import secrets
 import sys
 import time
 
@@ -89,6 +90,12 @@ def operation_finished(kind, request_id):
     return body if body.get("phase") in {"SUCCESS", "FAIL", "UNKNOWN"} else None
 
 
+def canary_password_base64():
+    """Return a random password in the UTF-8 form required by ProvisionAccount."""
+    plaintext = secrets.token_urlsafe(18)
+    return base64.b64encode(plaintext.encode("utf-8")).decode("ascii")
+
+
 def revoke(request_id):
     response = api.post(f"{BASE}/operations/revoke", timeout=30, json={
         "request_id": str(request_id),
@@ -122,7 +129,7 @@ try:
         "request_id": str(RID),
         "username": NAME,
         "account": {
-            "passwd_base64": base64.b64encode(os.urandom(18)).decode("ascii"),
+            "passwd_base64": canary_password_base64(),
         },
     })
     if response.status_code != 202:
