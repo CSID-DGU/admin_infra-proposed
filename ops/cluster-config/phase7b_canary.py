@@ -8,6 +8,7 @@ token/password를 출력하지 않고, 예약된 계정 하나를 생성 실패(
 
 import base64
 import os
+import secrets
 import sys
 import time
 
@@ -54,18 +55,20 @@ def exercise_nfs_lifecycle():
     import main
 
     pod_name = f"phase7b-canary-{RID}"
-    attached = False
+    attach_attempted = False
     with main.app.app_context():
         uid = account_uid()
         main._deploy_krb5_to_farm(NAME, uid, CLEANUP_NODE)
         try:
+            # nfs-attach가 노드에서 마운트를 만든 뒤 경로 계약 검증에서 실패할 수도 있다. 호출을 시작했다면
+            # 반환 여부와 관계없이 exact pod 이름으로 detach하여 부분 attach를 남기지 않는다.
+            attach_attempted = True
             path = main._attach_pod_nfs(NAME, uid, CLEANUP_NODE, pod_name)
             expected = main.pod_nfs_path(pod_name)
             if path != expected:
                 raise RuntimeError("canary NFS attach returned an unexpected path")
-            attached = True
         finally:
-            if attached:
+            if attach_attempted:
                 answer = main._detach_pod_nfs(CLEANUP_NODE, pod_name, wait_sec=60)
                 if answer.get("nfs_state") not in {"removed", "absent"}:
                     raise RuntimeError("canary NFS detach did not finish cleanly")
@@ -87,6 +90,12 @@ def operation_finished(kind, request_id):
     response.raise_for_status()
     body = response.json()
     return body if body.get("phase") in {"SUCCESS", "FAIL", "UNKNOWN"} else None
+
+
+def canary_password_base64():
+    """Return a random password in the UTF-8 form required by ProvisionAccount."""
+    plaintext = secrets.token_urlsafe(18)
+    return base64.b64encode(plaintext.encode("utf-8")).decode("ascii")
 
 
 def revoke(request_id):
@@ -122,7 +131,7 @@ try:
         "request_id": str(RID),
         "username": NAME,
         "account": {
-            "passwd_base64": base64.b64encode(os.urandom(18)).decode("ascii"),
+            "passwd_base64": canary_password_base64(),
         },
     })
     if response.status_code != 202:

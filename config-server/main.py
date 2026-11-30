@@ -1218,9 +1218,10 @@ def _remove_krb5_from_all_farms(username: str) -> None:
 # 마운트한다(admin_infra_server kerberos-nfs/script/farm/provi-pod-nfs). 여기서는 그 스크립트를
 # ailab-krb5-admin 의 nfs-attach·nfs-detach·nfs-list 로 부르기만 한다.
 #
-# 노드가 마운트하는 경로. 노드 스크립트의 MOUNT_ROOT 와 같아야 하며, 노드가 답한 경로가 이 값과 다르면 Pod 를
-# 만들지 않는다. /run 아래라 노드가 재부팅하면 경로가 사라지고, hostPath(type: Directory)로 받는 Pod 는 그때
-# 시작되지 않는다 — 마운트 없는 빈 디렉터리를 /home 으로 받는 일이 없다.
+# 노드 NFS helper 의 런타임 루트. FARM의 기존 helper는 이 루트 바로 아래에 마운트하지만, LAB 전용 helper는
+# 같은 루트 아래에서 mounts·pipefs를 분리하므로 실제 Pod 마운트는 mounts/<namespace>/<pod>에 둔다. 노드가
+# 답한 경로가 이 계약과 다르면 Pod를 만들지 않는다. /run 아래라 노드가 재부팅하면 경로가 사라지고,
+# hostPath(type: Directory)로 받는 Pod는 그때 시작되지 않는다 — 마운트 없는 빈 디렉터리를 /home으로 받는 일이 없다.
 def _resolve_pod_nfs_mount_root(env=None) -> str:
     env = os.environ if env is None else env
     raw = (env.get("POD_NFS_MOUNT_ROOT") or "/run/provi/nfs").strip()
@@ -1255,7 +1256,8 @@ def pod_nfs_enabled() -> bool:
 
 
 def pod_nfs_path(pod_name: str) -> str:
-    return f"{POD_NFS_MOUNT_ROOT}/{app.config['NAMESPACE']}/{pod_name}"
+    mount_root = f"{POD_NFS_MOUNT_ROOT}/mounts" if CLUSTER_ID == "LAB" else POD_NFS_MOUNT_ROOT
+    return f"{mount_root}/{app.config['NAMESPACE']}/{pod_name}"
 
 
 def pod_uses_nfs_client(pod) -> bool:

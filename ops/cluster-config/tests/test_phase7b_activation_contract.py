@@ -63,7 +63,16 @@ def test_canary_submits_the_validated_username_and_requires_successful_revoke_cl
     assert "exercise_nfs_lifecycle()" in source
     assert "_attach_pod_nfs" in source
     assert "_detach_pod_nfs" in source
+    assert source.index("attach_attempted = True") < source.index("_attach_pod_nfs")
+    assert "if attach_attempted:" in source
     assert "PHASE7B_CANARY_NFS=ready-detached" in source
+
+
+def test_canary_password_is_random_but_always_utf8_decodable():
+    source = CANARY.read_text()
+    assert "secrets.token_urlsafe(18)" in source
+    assert 'plaintext.encode("utf-8")' in source
+    assert "os.urandom" not in source
 
 
 def test_activation_requires_external_secret_and_known_hosts_contract_without_creating_it():
