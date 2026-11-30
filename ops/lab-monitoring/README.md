@@ -1,0 +1,38 @@
+# LAB monitoring
+
+This directory defines the durable LAB monitoring release used by both
+operators and the LAB Config Server.  It is not a temporary probe release.
+
+## Fixed contract
+
+- Namespace and Helm release: `lab-monitoring`
+- Chart: `kube-prometheus-stack` `80.2.2`, verified by
+  `chart-source.lock.yaml`
+- Prometheus service inside LAB:
+  `http://lab-monitoring-prometheus.lab-monitoring.svc.cluster.local:9090`
+- Internal federation endpoint: `192.168.1.198:30084`; no public ingress
+- Central components and retained local volumes: `lab-mgmt` only
+- Node exporter allowlist: `lab-mgmt`, `lab1`-`lab4`, `lab6`-`lab9`
+- DCGM exporter allowlist: `lab2`, `lab3`, `lab4`, `lab6`
+- `lab5` and `lab10` are explicitly absent from both allowlists and are not
+  mutated by this release.
+- DCGM image is the digest already cached and previously observed on the four
+  LAB GPU nodes:
+  `nvcr.io/nvidia/k8s/dcgm-exporter@sha256:0b98c0aceb106d3eac170bbaf21e70da7bc3a5136991fced511ea1f3dd0022e0`
+
+Before the first install, create only the two retained storage roots on
+`lab-mgmt`:
+
+```bash
+sudo install -d -o 1000 -g 2000 -m 0770 \
+  /var/lib/provi/lab-monitoring/prometheus
+sudo install -d -o 472 -g 472 -m 0770 \
+  /var/lib/provi/lab-monitoring/grafana
+```
+
+The PVs use `Retain` and the PVCs carry Helm keep annotations.  Uninstalling
+or rolling back the release must never delete or empty those directories.
+
+The LAB Config Server is switched to the in-cluster Prometheus service only
+after Prometheus reports the four expected DCGM targets healthy and returns
+the `Hostname`, `UUID`, and `modelName` labels required by the provisioner.
