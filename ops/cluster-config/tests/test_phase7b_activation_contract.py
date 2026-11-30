@@ -298,6 +298,21 @@ def test_activation_ignores_a_terminating_ready_api_pod_during_rollout():
     assert result.stdout == "new-api\n"
 
 
+def test_activation_queries_unfinished_jobs_inside_flask_context_and_parses_one_count():
+    source = ACTIVATE.read_text()
+    start = source.index("unfinished_operation_count() {")
+    end = source.index("\n}\n\nprintf '%s\\n' '[1/6]", start)
+    query = source[start:end]
+
+    assert "with main.app.app_context():" in query
+    assert "print(len(main.find_unfinished_jobs()))" in query
+    assert 'output=$(tail -n 1 <<<"$output")' in query
+    assert '[[ "$output" =~ ^[0-9]+$ ]]' in query
+    assert "could not query unfinished Config Server operations" in query
+    assert source.count("UNFINISHED=$(unfinished_operation_count)") == 2
+    assert "import main; print(len(main.find_unfinished_jobs()))" not in source
+
+
 def test_activation_does_not_materialize_private_key_secrets_and_closes_commit_signal_gap():
     source = ACTIVATE.read_text()
     assert '"$WORK_DIR/secret.json"' not in source
