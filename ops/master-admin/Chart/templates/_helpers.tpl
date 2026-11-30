@@ -101,7 +101,7 @@ capabilities:
 {{- if or (not (kindIs "string" .Values.adminBackend.applicationSecretName)) (eq (trim .Values.adminBackend.applicationSecretName) "") -}}
 {{- fail "adminBackend.applicationSecretName is required" -}}
 {{- end -}}
-{{- if ne .Values.adminBackend.prometheusBaseUrl "http://master-monitoring-kube-prometheus-prometheus.provi-monitoring.svc.cluster.local:9090" -}}
+{{- if ne .Values.adminBackend.prometheusBaseUrl "http://master-monitoring-prometheus.provi-monitoring.svc.cluster.local:9090" -}}
 {{- fail "adminBackend.prometheusBaseUrl is fixed at the dedicated Master Prometheus service" -}}
 {{- end -}}
 {{- if .Values.adminBackend.farmReadOnlyCredential.enabled -}}

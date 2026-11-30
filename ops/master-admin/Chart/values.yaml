@@ -21,7 +21,7 @@ adminBackend:
   replicas: 1
   # The Master-local monitoring service is fixed so ACTIVE cannot silently
   # inherit FARM's former localhost Prometheus endpoint.
-  prometheusBaseUrl: http://master-monitoring-kube-prometheus-prometheus.provi-monitoring.svc.cluster.local:9090
+  prometheusBaseUrl: http://master-monitoring-prometheus.provi-monitoring.svc.cluster.local:9090
   image:
     repository: ""
     digest: ""
