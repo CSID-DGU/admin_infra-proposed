@@ -146,7 +146,7 @@ def test_shadow_write_and_exposure_guards_are_rendered():
     assert "--spring.flyway.enabled=false" in backend_container["args"]
     assert "--spring.jpa.hibernate.ddl-auto=validate" in backend_container["args"]
     assert (
-        "--prometheus.base-url=http://master-monitoring-kube-prometheus-prometheus."
+        "--prometheus.base-url=http://master-monitoring-prometheus."
         "provi-monitoring.svc.cluster.local:9090"
     ) in backend_container["args"]
     assert "--issuance-sheet.enabled=false" in backend_container["args"]
