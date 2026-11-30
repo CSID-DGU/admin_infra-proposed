@@ -101,6 +101,9 @@ capabilities:
 {{- if or (not (kindIs "string" .Values.adminBackend.applicationSecretName)) (eq (trim .Values.adminBackend.applicationSecretName) "") -}}
 {{- fail "adminBackend.applicationSecretName is required" -}}
 {{- end -}}
+{{- if ne .Values.adminBackend.prometheusBaseUrl "http://master-monitoring-kube-prometheus-prometheus.provi-monitoring.svc.cluster.local:9090" -}}
+{{- fail "adminBackend.prometheusBaseUrl is fixed at the dedicated Master Prometheus service" -}}
+{{- end -}}
 {{- if .Values.adminBackend.farmReadOnlyCredential.enabled -}}
 {{- if or (eq (trim .Values.adminBackend.farmReadOnlyCredential.secretName) "") (eq (trim .Values.adminBackend.farmReadOnlyCredential.key) "") -}}
 {{- fail "enabled farmReadOnlyCredential requires secretName and key" -}}
@@ -152,6 +155,23 @@ capabilities:
 {{- fail "networkPolicy.backendMonitoringEgress.port is fixed at 9090" -}}
 {{- end -}}
 {{- end -}}
+{{- if .Values.networkPolicy.backendExternalEgress.enabled -}}
+{{- if ne .Values.dataMode "ACTIVE" -}}
+{{- fail "networkPolicy.backendExternalEgress is allowed only in ACTIVE" -}}
+{{- end -}}
+{{- if ne .Values.networkPolicy.backendExternalEgress.cidr "0.0.0.0/0" -}}
+{{- fail "networkPolicy.backendExternalEgress.cidr is fixed at 0.0.0.0/0" -}}
+{{- end -}}
+{{- if ne (toJson .Values.networkPolicy.backendExternalEgress.except) (toJson (list "10.0.0.0/8" "100.64.0.0/10" "169.254.0.0/16" "172.16.0.0/12" "192.168.0.0/16")) -}}
+{{- fail "networkPolicy.backendExternalEgress.except must exclude the exact private and link-local ranges" -}}
+{{- end -}}
+{{- if ne (toJson .Values.networkPolicy.backendExternalEgress.ports) (toJson (list 443 587)) -}}
+{{- fail "networkPolicy.backendExternalEgress.ports is fixed at TCP 443 and 587" -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.ingress.allowHostless (ne .Values.dataMode "ACTIVE") -}}
+{{- fail "ingress.allowHostless is allowed only in ACTIVE" -}}
+{{- end -}}
 {{- if eq .Values.dataMode "RESTORE" -}}
 {{- if ne .Values.runtimeMode "SHADOW" -}}
 {{- fail "RESTORE requires runtimeMode=SHADOW" -}}
@@ -197,8 +217,11 @@ capabilities:
 {{- if ne .Values.redis.readOnly false -}}
 {{- fail "ACTIVE requires redis.readOnly=false" -}}
 {{- end -}}
-{{- if and .Values.ingress.enabled (eq (trim .Values.ingress.host) "") -}}
-{{- fail "enabled ingress requires ingress.host" -}}
+{{- if and .Values.ingress.enabled (eq (trim .Values.ingress.host) "") (not .Values.ingress.allowHostless) -}}
+{{- fail "enabled hostless ingress requires ingress.allowHostless=true" -}}
+{{- end -}}
+{{- if and .Values.ingress.allowHostless (not .Values.ingress.enabled) -}}
+{{- fail "ingress.allowHostless requires ingress.enabled=true" -}}
 {{- end -}}
 {{- end -}}
 {{- if ne .Values.dataMode "RESTORE" -}}

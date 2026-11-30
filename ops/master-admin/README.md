@@ -68,6 +68,13 @@ SHADOW Admin BE의 외부 egress는 FARM API/Config Server의 명시적 `/32` �
 namespace selector와 정확한 Prometheus label을 함께 사용하므로 다른 namespace나 Pod로
 확장되지 않는다.
 
+ACTIVE Admin BE는 Master-local Prometheus 주소를 명령행에서 고정하며, SHADOW에서만
+발급시트와 Slack membership 검사를 강제로 끈다. ACTIVE에서 FARM과 동일한 Google/Slack
+HTTPS 및 SMTP submission 기능을 사용하려면 `backendExternalEgress.enabled=true`를 명시해야
+한다. 이 egress는 private/link-local CIDR을 제외한 TCP 443·587만 허용한다. 공인 IP
+`https://<ip>:30081`처럼 Host header가 고정되지 않는 기존 진입점을 넘길 때는 ACTIVE에서만
+`ingress.allowHostless=true`를 명시할 수 있다.
+
 `helm uninstall`은 데이터 삭제 절차가 아니다. keep annotation과 Retain policy로 PV/PVC를
 남기지만, 운영에서는 uninstall 대신 검증된 이전 revision으로 rollback한다. PV 디렉터리를
 지우거나 초기화하는 명령은 이 경로에 두지 않는다.

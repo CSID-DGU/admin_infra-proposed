@@ -19,6 +19,9 @@ provenance:
 
 adminBackend:
   replicas: 1
+  # The Master-local monitoring service is fixed so ACTIVE cannot silently
+  # inherit FARM's former localhost Prometheus endpoint.
+  prometheusBaseUrl: http://master-monitoring-kube-prometheus-prometheus.provi-monitoring.svc.cluster.local:9090
   image:
     repository: ""
     digest: ""
@@ -115,6 +118,10 @@ ingress:
   enabled: false
   className: nginx
   host: ""
+  # The production entry point is also used as https://<public-ip>:30081,
+  # which has no stable Host header.  Keep hostless routing an explicit
+  # ACTIVE-only choice instead of making it the default.
+  allowHostless: false
   annotations: {}
   tls:
     enabled: false
@@ -140,3 +147,17 @@ networkPolicy:
     namespace: provi-monitoring
     prometheusLabel: master-monitoring-kube-prometheus-prometheus
     port: 9090
+  # ACTIVE needs the same Google/Slack HTTPS and SMTP submission paths as the
+  # FARM Admin backend.  This rule excludes all private/link-local ranges and
+  # opens only TCP 443 and 587; FARM and in-cluster paths stay separately
+  # allowlisted above.
+  backendExternalEgress:
+    enabled: false
+    cidr: 0.0.0.0/0
+    except:
+      - 10.0.0.0/8
+      - 100.64.0.0/10
+      - 169.254.0.0/16
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+    ports: [443, 587]

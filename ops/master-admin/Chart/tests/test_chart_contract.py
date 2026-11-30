@@ -145,6 +145,12 @@ def test_shadow_write_and_exposure_guards_are_rendered():
     assert "--spring.datasource.hikari.read-only=true" in backend_container["args"]
     assert "--spring.flyway.enabled=false" in backend_container["args"]
     assert "--spring.jpa.hibernate.ddl-auto=validate" in backend_container["args"]
+    assert (
+        "--prometheus.base-url=http://master-monitoring-kube-prometheus-prometheus."
+        "provi-monitoring.svc.cluster.local:9090"
+    ) in backend_container["args"]
+    assert "--issuance-sheet.enabled=false" in backend_container["args"]
+    assert "--slack.membership-check.enabled=false" in backend_container["args"]
     assert backend["spec"]["automountServiceAccountToken"] is False
 
     mounts = {mount["name"]: mount for mount in backend_container["volumeMounts"]}
@@ -369,6 +375,12 @@ def test_active_stage_one_preserves_zero_replicas_and_no_ingress():
     assert "+@all" in redis_script
     assert "-@dangerous" in redis_script
 
+    backend_args = pod_template(
+        indexed[("Deployment", "master-admin-backend")]
+    )["spec"]["containers"][0]["args"]
+    assert "--issuance-sheet.enabled=false" not in backend_args
+    assert "--slack.membership-check.enabled=false" not in backend_args
+
 
 def test_active_ingress_requires_explicit_host_and_renders_frontend_only():
     objects = rendered_objects(
@@ -386,9 +398,54 @@ def test_active_ingress_requires_explicit_host_and_renders_frontend_only():
     assert rule["http"]["paths"][0]["backend"]["service"]["name"] == "master-admin-frontend"
 
 
+def test_active_hostless_ingress_and_external_egress_are_explicit_and_bounded():
+    objects = rendered_objects(
+        "--set-string", "dataMode=ACTIVE",
+        "--set-string", "runtimeMode=ACTIVE",
+        "--set", "activation.confirmSingleWriter=true",
+        "--set", "mysql.readOnly=false",
+        "--set", "redis.readOnly=false",
+        "--set", "ingress.enabled=true",
+        "--set", "ingress.allowHostless=true",
+        "--set", "networkPolicy.backendExternalEgress.enabled=true",
+    )
+    indexed = by_kind_name(objects)
+    rule = indexed[("Ingress", "master-admin")]["spec"]["rules"][0]
+    assert "host" not in rule
+    assert rule["http"]["paths"][0]["backend"]["service"]["name"] == (
+        "master-admin-frontend"
+    )
+
+    backend_policy = indexed[("NetworkPolicy", "master-admin-backend")]
+    external = [
+        entry
+        for entry in backend_policy["spec"]["egress"]
+        if entry.get("to") == [
+            {
+                "ipBlock": {
+                    "cidr": "0.0.0.0/0",
+                    "except": [
+                        "10.0.0.0/8",
+                        "100.64.0.0/10",
+                        "169.254.0.0/16",
+                        "172.16.0.0/12",
+                        "192.168.0.0/16",
+                    ],
+                }
+            }
+        ]
+    ]
+    assert len(external) == 1
+    assert external[0]["ports"] == [
+        {"protocol": "TCP", "port": 443},
+        {"protocol": "TCP", "port": 587},
+    ]
+
+
 def test_unsafe_value_combinations_fail_before_render():
     cases = (
         ("--set", "ingress.enabled=true"),
+        ("--set", "ingress.allowHostless=true"),
         ("--set-string", "runtimeMode=ACTIVE"),
         ("--set-string", "mysql.expectedReceiptSha256="),
         ("--set-string", "redis.expectedReceiptSha256=bad"),
@@ -402,6 +459,8 @@ def test_unsafe_value_combinations_fail_before_render():
             "networkPolicy.backendMonitoringEgress.prometheusLabel=prometheus",
         ),
         ("--set", "networkPolicy.backendMonitoringEgress.port=9091"),
+        ("--set", "networkPolicy.backendExternalEgress.enabled=true"),
+        ("--set-string", "adminBackend.prometheusBaseUrl=http://localhost:9090"),
         ("--set-string", "adminBackend.image.digest=latest"),
         ("--set-string", "provenance.backendSha=short"),
     )

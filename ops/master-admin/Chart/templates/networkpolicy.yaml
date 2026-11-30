@@ -131,6 +131,18 @@ spec:
         - protocol: TCP
           port: {{ .Values.networkPolicy.backendMonitoringEgress.port }}
     {{- end }}
+    {{- if .Values.networkPolicy.backendExternalEgress.enabled }}
+    - to:
+        - ipBlock:
+            cidr: {{ .Values.networkPolicy.backendExternalEgress.cidr }}
+            except:
+              {{- toYaml .Values.networkPolicy.backendExternalEgress.except | nindent 14 }}
+      ports:
+        {{- range .Values.networkPolicy.backendExternalEgress.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
