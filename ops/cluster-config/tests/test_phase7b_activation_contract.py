@@ -250,6 +250,18 @@ def test_activation_recovery_captures_outcome_and_apply_stage_propagates_failure
     assert ".spec.suspend == true" in verifier
 
 
+def test_activation_selects_api_by_the_canonical_chart_component_label():
+    source = ACTIVATE.read_text()
+    api_start = source.index("api_pod() {")
+    api_end = source.index("\n}\n\nrun_dependency_probe()", api_start)
+    api_pod = source[api_start:api_end]
+    assert (
+        'app.kubernetes.io/instance=$RELEASE,app.kubernetes.io/component=api'
+        in api_pod
+    )
+    assert 'app.kubernetes.io/instance=$RELEASE,component=api' not in api_pod
+
+
 def test_activation_does_not_materialize_private_key_secrets_and_closes_commit_signal_gap():
     source = ACTIVATE.read_text()
     assert '"$WORK_DIR/secret.json"' not in source

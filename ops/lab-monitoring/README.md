@@ -23,6 +23,10 @@ operators and the LAB Config Server.  It is not a temporary probe release.
 - DCGM image is the digest already cached and previously observed on the four
   LAB GPU nodes:
   `nvcr.io/nvidia/k8s/dcgm-exporter@sha256:0b98c0aceb106d3eac170bbaf21e70da7bc3a5136991fced511ea1f3dd0022e0`
+- DCGM resources are requested at 512 MiB and limited at 1 GiB.  The exporter
+  normally uses about 500 MiB on these nodes, so the earlier 512 MiB limit
+  caused repeated cgroup OOM terminations while the nodes themselves remained
+  free of memory pressure.
 - Prometheus ingress remains limited to LAB monitoring, `ailab-operation`, and
   the Master federation address. Its egress is limited to the fixed LAB
   service, Pod, and node CIDRs; no Internet egress is allowed.

@@ -509,7 +509,9 @@ verify_writer_zero_live_contract() {
 }
 
 api_pod() {
-  kubectl -n "$NAMESPACE" get pod -l "app.kubernetes.io/instance=$RELEASE,component=api" -o json | jq -r '
+  kubectl -n "$NAMESPACE" get pod \
+    -l "app.kubernetes.io/instance=$RELEASE,app.kubernetes.io/component=api" \
+    -o json | jq -r '
     [.items[] | select(.status.phase == "Running")
       | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))
       | .metadata.name] as $pods

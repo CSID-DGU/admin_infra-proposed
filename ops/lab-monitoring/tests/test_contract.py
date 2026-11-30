@@ -53,6 +53,10 @@ def test_dcgm_image_and_required_metrics_are_pinned():
         "nvcr.io/nvidia/k8s/dcgm-exporter@sha256:"
         "0b98c0aceb106d3eac170bbaf21e70da7bc3a5136991fced511ea1f3dd0022e0"
     )
+    assert container["resources"] == {
+        "requests": {"cpu": "100m", "memory": "512Mi"},
+        "limits": {"cpu": "200m", "memory": "1Gi"},
+    }
     metrics = _manifest("ConfigMap", "lab-dcgm-exporter-metrics")["data"]["metrics"]
     for name in ("DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_FB_USED", "DCGM_FI_DEV_GPU_TEMP"):
         assert name in metrics
