@@ -57,6 +57,8 @@ def step_migrate_select_target(ctx):
         resolved = _main.resolve_k8s_node_name(name)
         if not resolved:
             _fail(ctx, 400, "UNKNOWN_NODE", f"unknown kubernetes node: {name!r}")
+        if not _main.is_placement_node_allowed(resolved):
+            _fail(ctx, 422, "PLACEMENT_NODE_EXCLUDED", f"excluded kubernetes node: {resolved!r}")
         nodes.append(resolved)
 
     old_pod = ctx.get("old_pod_name") or _main.get_existing_pod(ns, ctx["username"])
@@ -73,11 +75,14 @@ def step_migrate_select_target(ctx):
     current = pod.spec.node_name
     ctx["old_pod_name"], ctx["from_node"] = old_pod, current
     if ctx.get("recreate"):
+        if not _main.is_placement_node_allowed(current):
+            _fail(ctx, 422, "PLACEMENT_NODE_EXCLUDED", f"cannot recreate on excluded node: {current!r}")
         ctx["node"] = current
         _log_select(ctx, Phase.SUCCESS, node=current, detail={"node": current, "recreate": True})
         _main.app.logger.info(f"[MIGRATE] request_id={ctx['request_id']} recreate on {current}")
         return
-    if current not in nodes:
+    # 기존 Pod가 금지 노드에 있으면 그 노드를 후보에 다시 넣지 않고도 안전 노드로 대피할 수 있다.
+    if current not in nodes and _main.is_placement_node_allowed(current):
         _fail(ctx, 400, "CURRENT_NODE_NOT_IN_CANDIDATES", f"current node {current!r} is not in given nodes")
 
     candidates = [n for n in nodes if n != current]

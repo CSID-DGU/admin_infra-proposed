@@ -46,6 +46,53 @@ def _env_with_farm_fallback(name: str, legacy_name: str, default: str = "") -> s
 
 CLUSTER_ID = _resolve_cluster_id()
 
+_PLACEMENT_NODE_PATTERN = re.compile(
+    r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$"
+)
+def _resolve_excluded_placement_nodes(env=None, cluster_id=None):
+    """새 Pod를 놓을 수 없는 노드를 기동 시점에 고정한다.
+
+    노드 이름은 비밀값이 아니므로 Helm의 ``phase7b.excludedNodes``가 유일한 정본이다.
+    저장공간·Docker 정리가 끝난 노드를 다시 편입할 때 코드를 되돌리지 않고 관련 Helm values만 바꿀 수 있다.
+    중복과 잘못된 이름은 설정 오타로 보고 기동 전에 거절한다.
+    """
+    env = os.environ if env is None else env
+    # cluster_id 인자는 설정 parser 단위 테스트와 호출 계약을 명시하는 데 쓴다. 실제 제외 목록은
+    # cluster별 Helm release가 주입하므로 여기서 특정 LAB 노드를 코드에 하드코딩하지 않는다.
+    cluster_id = CLUSTER_ID if cluster_id is None else str(cluster_id).strip().upper()
+    if cluster_id not in {"FARM", "LAB"}:
+        raise SystemExit(f"unsupported cluster_id for placement exclusions: {cluster_id!r}")
+    raw = env.get("EXCLUDED_PLACEMENT_NODES", "")
+    values = [value.strip().lower() for value in raw.split(",") if value.strip()]
+    if len(values) != len(set(values)):
+        raise SystemExit("EXCLUDED_PLACEMENT_NODES contains duplicate node names")
+    invalid = [value for value in values if not _PLACEMENT_NODE_PATTERN.fullmatch(value)]
+    if invalid:
+        raise SystemExit(f"EXCLUDED_PLACEMENT_NODES contains invalid node names: {invalid!r}")
+    return frozenset(values)
+
+
+EXCLUDED_PLACEMENT_NODES = _resolve_excluded_placement_nodes()
+
+
+def normalize_placement_node(node_name):
+    node_name = str(node_name or "").strip().lower()
+    return node_name if node_name and _PLACEMENT_NODE_PATTERN.fullmatch(node_name) else None
+
+
+def is_placement_node_allowed(node_name):
+    node_name = normalize_placement_node(node_name)
+    return node_name is not None and node_name not in EXCLUDED_PLACEMENT_NODES
+
+
+def require_placement_node(node_name):
+    node_name = normalize_placement_node(node_name)
+    if node_name is None:
+        raise ValueError(f"invalid kubernetes placement node: {node_name!r}")
+    if node_name in EXCLUDED_PLACEMENT_NODES:
+        raise ValueError(f"kubernetes placement node is excluded: {node_name}")
+    return node_name
+
 import base64
 import hmac
 import json
@@ -353,6 +400,7 @@ def _enforce_account_prefix():
     return None
 app.config.from_mapping({
     "CLUSTER_ID": CLUSTER_ID,
+    "EXCLUDED_PLACEMENT_NODES": EXCLUDED_PLACEMENT_NODES,
     # Namespace
     # 사용자 Pod·Service·keytab 시크릿을 만들고 지우는 네임스페이스. 차트가 config.namespace를 넣어 준다.
     "NAMESPACE": os.getenv("NAMESPACE", "ailab-infra"),
