@@ -92,6 +92,8 @@ capabilities:
 {{- fail "dataMode must be RESTORE, SHADOW, or ACTIVE" -}}
 {{- end -}}
 {{- $infraSha := include "provi-master-admin.requireSha" (list "provenance.infraSha" .Values.provenance.infraSha) -}}
+{{- $datastoreInfraSha := default .Values.provenance.infraSha .Values.provenance.datastoreInfraSha -}}
+{{- $validatedDatastoreInfraSha := include "provi-master-admin.requireSha" (list "provenance.datastoreInfraSha" $datastoreInfraSha) -}}
 {{- $backendSha := include "provi-master-admin.requireSha" (list "provenance.backendSha" .Values.provenance.backendSha) -}}
 {{- $frontendSha := include "provi-master-admin.requireSha" (list "provenance.frontendSha" .Values.provenance.frontendSha) -}}
 {{- $backendImage := include "provi-master-admin.backendImage" . -}}
@@ -111,6 +113,17 @@ capabilities:
 {{- if ne .Values.adminBackend.farmReadOnlyCredential.mountPath "/etc/provi/kubeconfigs/farm-readonly.yaml" -}}
 {{- fail "farmReadOnlyCredential.mountPath is fixed at /etc/provi/kubeconfigs/farm-readonly.yaml" -}}
 {{- end -}}
+{{- end -}}
+{{- if .Values.adminBackend.labReadOnlyCredential.enabled -}}
+{{- if or (eq (trim .Values.adminBackend.labReadOnlyCredential.secretName) "") (eq (trim .Values.adminBackend.labReadOnlyCredential.key) "") -}}
+{{- fail "enabled labReadOnlyCredential requires secretName and key" -}}
+{{- end -}}
+{{- if ne .Values.adminBackend.labReadOnlyCredential.mountPath "/etc/provi/kubeconfigs/lab-readonly.yaml" -}}
+{{- fail "labReadOnlyCredential.mountPath is fixed at /etc/provi/kubeconfigs/lab-readonly.yaml" -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.adminBackend.farmReadOnlyCredential.enabled .Values.adminBackend.labReadOnlyCredential.enabled (eq .Values.adminBackend.farmReadOnlyCredential.secretName .Values.adminBackend.labReadOnlyCredential.secretName) -}}
+{{- fail "farmReadOnlyCredential and labReadOnlyCredential must use distinct Secrets" -}}
 {{- end -}}
 {{- if or (not (kindIs "string" .Values.database.secretName)) (eq (trim .Values.database.secretName) "") -}}
 {{- fail "database.secretName is required" -}}

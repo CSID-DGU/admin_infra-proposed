@@ -29,7 +29,7 @@ spec:
               provi.dgu.ac.kr/probe: master-admin
       ports:
         - protocol: TCP
-          port: 80
+          port: 8080
     {{- if .Values.ingress.enabled }}
     - from:
         - namespaceSelector:
@@ -40,7 +40,7 @@ spec:
               {{- toYaml .Values.networkPolicy.ingressController.podSelector | nindent 14 }}
       ports:
         - protocol: TCP
-          port: 80
+          port: 8080
     {{- end }}
   egress:
     - to:

@@ -14,6 +14,10 @@ activation:
 
 provenance:
   infraSha: ""
+  # MySQL/Redis는 애플리케이션 차트 변경만으로 재기동하지 않는다. 비워 두면
+  # infraSha를 따르지만, ACTIVE 정본은 현재 데이터스토어 Pod template의 SHA를
+  # 명시적으로 고정한다.
+  datastoreInfraSha: ""
   backendSha: ""
   frontendSha: ""
 
@@ -39,11 +43,19 @@ adminBackend:
   applicationSecretName: master-admin-be-config
   farmReadOnlyCredential:
     # A namespace-scoped, read-only FARM kubeconfig can be mounted for SHADOW
-    # validation. LAB credentials are intentionally unsupported by this chart.
+    # validation and ACTIVE lifecycle reads.
     enabled: false
     secretName: master-admin-farm-readonly
     key: kubeconfig
     mountPath: /etc/provi/kubeconfigs/farm-readonly.yaml
+  labReadOnlyCredential:
+    # ACTIVE Backend가 LAB Config Server와 API를 조회할 때 사용하는 LAB
+    # namespace 한정 읽기 전용 kubeconfig다. Secret 값은 Helm이 만들거나
+    # release history에 저장하지 않는다.
+    enabled: false
+    secretName: master-admin-lab-readonly
+    key: kubeconfig
+    mountPath: /etc/provi/kubeconfigs/lab-readonly.yaml
   resources:
     requests:
       cpu: 250m

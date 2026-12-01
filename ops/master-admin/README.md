@@ -30,8 +30,20 @@ Helm은 비밀번호나 애플리케이션 설정 Secret을 만들지 않는다.
 | `master-admin-database` | `mysql-root-password`, `mysql-username`, `mysql-password`, `redis-password` |
 | `master-admin-be-config` | 비밀값을 제거·치환한 Admin BE 설정 및 필요한 환경변수 |
 | `master-admin-farm-readonly` | 선택 사항. `kubeconfig` 키 하나인 FARM namespace 한정 읽기 전용 kubeconfig |
+| `master-admin-lab-readonly` | 선택 사항. `kubeconfig` 키 하나인 LAB namespace 한정 읽기 전용 kubeconfig |
 
-LAB kubeconfig mount는 차트에 존재하지 않는다.
+ACTIVE에서 LAB lifecycle 조회를 사용할 때는 `adminBackend.labReadOnlyCredential.enabled=true`를
+명시한다. 이 경우 Secret은 `/etc/provi/kubeconfigs/lab-readonly.yaml`에 read-only로 마운트된다.
+차트는 Secret 값을 만들거나 출력하지 않고 이름·key·고정 경로만 선언한다.
+
+Frontend Service port는 80이지만 비루트 nginx container port는 8080이다. 따라서 Ingress
+controller와 내부 probe를 허용하는 NetworkPolicy도 Pod의 실제 수신 포트인 TCP/8080을
+연다. 별도의 수동 8080 허용 정책을 추가하지 않는다.
+
+애플리케이션 chart 변경은 `provenance.infraSha`에 기록한다. MySQL/Redis Pod template은
+`provenance.datastoreInfraSha`를 별도로 사용하므로, 애플리케이션 정본을 맞추는 작업만으로
+데이터스토어가 롤링되지 않는다. ACTIVE 갱신에서는 현재 데이터스토어 annotation 값을
+명시적으로 전달하고, 이미지·restore receipt·스토리지와 함께 변경되지 않았음을 검증한다.
 
 ## 데이터 보존 원칙
 
