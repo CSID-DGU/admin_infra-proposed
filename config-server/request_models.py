@@ -135,6 +135,7 @@ class ProvisionAccount(RequestBody):
 
 
 class ProvisionRequest(RequestBody):
+    home_must_exist: bool = Field(default=False, description="기존 NAS 홈 연결. 홈이 없으면 생성을 중단한다.")
     request_id: str = Field(description="admin_be 신청 번호(양의 정수)", examples=["4821"])
     username: UnixName = Field(examples=["exp-np-001"])
     account: Optional[ProvisionAccount] = None

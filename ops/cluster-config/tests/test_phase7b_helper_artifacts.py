@@ -818,3 +818,23 @@ def test_shell_artifact_parses(script):
 )
 def test_python_artifact_compiles(script):
     subprocess.run(["python3", "-m", "py_compile", str(HELPERS / script)], check=True)
+
+
+def test_home_preparation_dispatch_limits_profile_root_and_arguments(monkeypatch, tmp_path):
+    module = load_storage_dispatch()
+    monkeypatch.setattr(module, "load_config", lambda: (tmp_path, "lab"))
+    monkeypatch.setattr(module.os, "geteuid", lambda: 0)
+    calls = []
+    monkeypatch.setattr(module, "run", lambda argv: calls.append(argv) or 0)
+    helper = "/usr/local/sbin/decs-prepare-home"
+    args = [helper, "provi", "verify", str(tmp_path / "alice"), "11001", "11002"]
+    def dispatch(argv):
+        monkeypatch.setenv("SSH_ORIGINAL_COMMAND", "lab-storage-v1 sudo -n " + shlex.join(argv))
+        return module.main()
+    assert dispatch(args) == 0
+    for field, value in [(1, "uidctl"), (2, "delete"), (3, "/outside/alice"), (4, "-1")]:
+        invalid = args.copy()
+        invalid[field] = value
+        with pytest.raises(SystemExit):
+            dispatch(invalid)
+    assert calls == [args]

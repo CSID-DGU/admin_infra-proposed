@@ -367,11 +367,8 @@ POD_FAILURE_LOG_LINES = 30
 POD_FAILURE_LOG_CHARS = 2000
 
 
-# 단계가 실패하면서 앞 단계의 자원까지 정리했을 때 재시도를 다시 시작할 단계.
-# Pod 쪽 정리는 포트 배정을 반환하므로 배정하는 단계부터, 계정 쪽 정리는 원장 계정을 지우므로
-# 계정 생성부터 다시 한다.
+# Pod 정리가 포트 배정을 반환하므로 재시도는 포트를 배정하는 단계부터 한다.
 POD_RESTART_STEP = "step_build_pod_spec"
-ACCOUNT_RESTART_STEP = "step_create_account"
 
 # 노드가 꺼지거나 끊기면 쿠버네티스는 5분 뒤 그 노드의 Pod를 지운다(기본 유예). 사용자 Pod는 한 노드에 묶여
 # 있고 스스로 다시 뜨지 않으므로 지워져도 얻는 것이 없고, 멈춘 컨테이너에 남은 변경분만 함께 사라져 같은
@@ -1303,6 +1300,9 @@ def build_pod_spec(
 
         _main.app.logger.debug(f"[POD SPEC] volume_mounts={len(volume_mounts)} volumes={len(volumes)}")
     
+        expected_home_source = os.environ.get("DECS_EXPECTED_HOME_SOURCE") or (
+            f"{os.environ.get('NFS_SERVER', '')}:{os.environ.get('NFS_USER_SHARE_PATH', '')}"
+        )
         spec = {
                     "config": {
                         "backend": "kubernetes",
@@ -1357,6 +1357,8 @@ def build_pod_spec(
                                                     {"name": "USER", "value": username},
                                                     {"name": "USER_ID", "value": username},
                                                     {"name": "USER_GROUP", "value": primary_group_name},
+                                                    {"name": "DECS_HOME_BACKEND", "value": "nfs"},
+                                                    {"name": "DECS_EXPECTED_HOME_SOURCE", "value": expected_home_source},
                                                     {"name": "TARGET_UID", "value": str(uid)},
                                                     {"name": "TARGET_GID", "value": str(primary_gid)},
                                                     {"name": "UID", "value": str(uid)},
@@ -1583,6 +1585,9 @@ def _returning_owner_uid(ctx):
     홈이 없으면 지킬 데이터가 없으므로 새 번호를 준다."""
     candidates = [int(c) for c in (ctx.get("uid"), ctx.get("expected_uid")) if c is not None]
     if not candidates:
+        if ctx.get("home_must_exist"):
+            raise _main.StepFailed(_main.infra_error("CREATE_ACCOUNT", "EXPECTED_UID_REQUIRED",
+                                   "provide account.expected_uid when registering an existing home"), 400, retry=False)
         return None, []
     request_id, name = ctx["request_id"], ctx["name"]
     # 원장에 이미 있으면 계정 단계가 USER_ALREADY_EXISTS 로 바로 멈춘다 — NAS 장애가 그 원인을 가리지 않게 한다.
@@ -1599,6 +1604,9 @@ def _returning_owner_uid(ctx):
                       error_code="NAS_SSH_FAILED", error_detail=str(e))
         raise _main.StepFailed(_main.infra_error(
             "CREATE_ACCOUNT", "NAS_SSH_FAILED", f"failed to look up home owner for {name}"), 500, cause=e)
+    if ctx.get("home_must_exist") and uid is None:
+        raise _main.StepFailed(_main.infra_error("CREATE_ACCOUNT", "HOME_OWNER_MISMATCH",
+                               f"existing home missing or UID mismatch for {name}"), 409, retry=False)
     return uid, sharers
 
 
@@ -1633,18 +1641,6 @@ def _reclaim_uid(ctx, uid, sharers, passwd_lines) -> int:
     return uid
 
 
-def _delete_home_if_created(ctx, name):
-    """이 작업이 새로 만든 빈 홈만 지운다. 이미 있던 홈(돌아온 사용자·재사용 계정)은 사용자 데이터라
-    절대 지우지 않는다. 홈을 지우는 되돌림은 모두 이 함수를 거친다."""
-    if not ctx.get("home_created"):
-        return
-    try:
-        _main.delete_user_home_directory(name)
-        ctx["home_created"] = False
-    except Exception:
-        _main.app.logger.warning(f"[ACCOUNTS] 롤백 중 새 홈 삭제 실패(무시): {name}")
-
-
 def step_create_account(ctx):
     """passwd/group/shadow/sudoers까지가 계정 단계다. 비밀번호는 동기 호출이면 평문(plaintext_pw)을
     받아 여기서 해시하고, 제어기가 실행하는 작업이면 등록 때 만든 해시(passwd_hash)를 그대로 쓴다."""
@@ -1673,6 +1669,7 @@ def step_create_account(ctx):
 
             if returning_uid is not None:
                 uid = _reclaim_uid(ctx, returning_uid, uid_sharers, lines)
+                ctx["home_must_exist"] = True
             else:
                 uid = _main._allocate_next_uid(lines, min_uid=_main.UID_MIN,
                                                issued_max=_main.read_issued_id_max("uid"))
@@ -1838,11 +1835,13 @@ def step_create_home(ctx):
     _main.log_operation(request_id=request_id, username=name, resource_type="storage",
                   action=Action.CREATE_HOME, phase=Phase.START)
     try:
-        # 앞선 시도가 만든 홈이면 이번 시도엔 "이미 있음"으로 보이므로 한 번 만든 사실은 유지한다.
-        created = _main.create_user_home_directory(name, ctx["uid"], ctx["gid"])
-        ctx["home_created"] = created or bool(ctx.get("home_created"))
+        if ctx.get("home_must_exist"):
+            _main.create_user_home_directory(name, ctx["uid"], ctx["gid"], must_exist=True)
+            ctx["home_reused"] = True
+        else:
+            created = _main.create_user_home_directory(name, ctx["uid"], ctx["gid"])
+            ctx["home_reused"] = not created
     except Exception as e:
-        ctx["home_created"] = getattr(e, "home_created", False) or bool(ctx.get("home_created"))
         # 소유자 불일치는 NAS 장애가 아니라 사람이 uid 를 맞춰 줘야 하는 상황이다. 재시도해도
         # 같은 결과이므로 오류 코드를 갈라서, 감수자가 저널만 보고 원인을 알 수 있게 한다.
         mismatch = isinstance(e, _main.HomeOwnerMismatch)
@@ -1854,12 +1853,11 @@ def step_create_home(ctx):
         _main.log_operation(request_id=request_id, username=name, resource_type="storage",
                       action=Action.CREATE_HOME, phase=_main._fail_phase(e),
                       error_code=code, error_detail=str(e))
-        _main._rollback_user(name)
-        detail = str(e) if mismatch else f"failed to create home directory for {name}"
-        # 소유자 불일치는 사람이 uid를 맞춰야 풀린다 — 재시도는 같은 결과만 반복하고 DEGRADED로
-        # 넘어가면서 이 error_code를 가린다. retry=False로 한 번 만에 그대로 표면화한다.
+        if mismatch:
+            _main._rollback_user(name)  # Only the account registered by the preceding create step.
+        detail = str(e) if mismatch else f"failed to prepare home directory for {name}"
         raise _main.StepFailed(_main.infra_error("CREATE_HOME_DIRECTORY", code, detail), 500,
-                                cause=e, retry=not mismatch, restart_from=ACCOUNT_RESTART_STEP)
+                               cause=e, retry=not mismatch)
     _main.log_operation(request_id=request_id, username=name, resource_type="storage",
                   action=Action.CREATE_HOME, phase=Phase.SUCCESS)
 
@@ -1872,23 +1870,17 @@ def step_create_krb5_principal(ctx):
     _main.log_operation(request_id=request_id, username=name, resource_type="kerberos",
                   action=Action.CREATE_KRB5_PRINCIPAL, phase=Phase.START)
     try:
-        _main._create_krb5_principal_and_secret(name, ctx["uid"], ctx["gid"])
+        ctx["ad_principal_created"] = _main._create_krb5_principal_and_secret(
+            name, ctx["uid"], ctx["gid"], request_id=request_id)
     except Exception as e:
-        _main.app.logger.exception("[ACCOUNTS] KRB5 principal creation failed for user=%s, rolling back", name)
+        _main.app.logger.exception("[ACCOUNTS] KRB5 principal preparation failed for user=%s", name)
         _main.log_operation(request_id=request_id, username=name, resource_type="kerberos",
                       action=Action.CREATE_KRB5_PRINCIPAL, phase=_main._fail_phase(e),
                       error_code="KDC_FAILED", error_detail=str(e))
-        _delete_home_if_created(ctx, name)
-        # _create_krb5_principal_and_secret는 AD principal 생성(①) 다음 k8s Secret
-        # 저장(②) 순으로 진행된다. ①만 성공하고 ②에서 실패해도 이 except는 그냥
-        # "실패"로 뭉뚱그려서 여기까지 오는데, 그러면 AD엔 이미 만들어진 principal이
-        # 그대로 남는다. 존재 여부와 무관하게 항상 삭제를 시도해 정리한다.
-        try:
-            _main._farm_ad_ssh(f"delete {name}")
-        except Exception:
-            _main.app.logger.warning(f"[ACCOUNTS] 롤백 중 AD principal 삭제 실패(무시): {name}")
-        _main._rollback_user(name)
-        raise _main.StepFailed(_main.infra_error("CREATE_KRB5_PRINCIPAL", "KDC_FAILED", f"failed to create Kerberos principal for {name}"), 500, cause=e, restart_from=ACCOUNT_RESTART_STEP)
+        # A lost AD or Secret reply does not prove that we own these resources.
+        # Keep the account and home and retry only the idempotent Kerberos step.
+        raise _main.StepFailed(_main.infra_error("CREATE_KRB5_PRINCIPAL", "KDC_FAILED",
+                               f"failed to prepare Kerberos principal for {name}"), 500, cause=e)
 
     # 여기서는 아직 어느 farm 노드에도 keytab을 배포하지 않았다(그건 pod 생성 시
     # build_pod_spec → _deploy_krb5_to_farm에서 함) — 그래서 지울 대상 node_name을

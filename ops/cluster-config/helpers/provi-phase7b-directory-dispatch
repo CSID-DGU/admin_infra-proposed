@@ -19,8 +19,8 @@ if [[ "$action" == probe ]]; then
 fi
 
 case "$action" in
-  create\ *)
-    [[ "$action" =~ ^create\ ${NAME_RE}\ ${ID_RE}\ ${ID_RE}$ ]] || die 'invalid create action'
+  create\ *|prepare\ *)
+    [[ "$action" =~ ^(create|prepare)\ ${NAME_RE}\ ${ID_RE}\ ${ID_RE}$ ]] || die 'invalid create action'
     ;;
   await-replicated\ *)
     [[ "$action" =~ ^await-replicated\ ${NAME_RE}\ ${ID_RE}$ ]] || die 'invalid await-replicated action'

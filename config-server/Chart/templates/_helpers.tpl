@@ -364,6 +364,10 @@ gpu-check-state
   value: {{ .Values.cluster.homeMountRootTemplate | quote }}
 - name: NFS_SERVER
   value: {{ .Values.nfs.server | quote }}
+{{- with .Values.nfs.homeMountSource }}
+- name: DECS_EXPECTED_HOME_SOURCE
+  value: {{ . | quote }}
+{{- end }}
 - name: NFS_USER_SHARE_PATH
   value: {{ .Values.nfs.userSharePath | quote }}
 - name: POD_NFS_MOUNT_ROOT
