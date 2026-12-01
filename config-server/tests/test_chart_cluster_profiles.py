@@ -166,6 +166,61 @@ def test_phase7b_active_profile_enables_controller_and_both_cronjobs_without_can
     assert "CONFIG_API_CANARY_TOKEN" not in rendered
 
 
+def test_phase7b_all_workers_can_be_reenabled_with_values_only():
+    rendered = _render(
+        "lab-config-server", "fixtures/values-lab-phase7b.yaml",
+        "-f", str(CHART / "fixtures" / "values-lab-phase7b-all-workers.yaml"),
+    )
+    assert 'name: EXCLUDED_PLACEMENT_NODES\n              value: ""' in rendered
+    assert '\\"host\\":\\"198.51.100.15\\",\\"name\\":\\"lab5\\"' in rendered
+    assert '\\"host\\":\\"198.51.100.20\\",\\"name\\":\\"lab10\\"' in rendered
+
+
+def test_phase7b_worker_partition_cannot_leave_a_node_unmanaged():
+    stderr = _render_failure(
+        "lab-config-server", "fixtures/values-lab-phase7b.yaml",
+        "--set-json", 'phase7b.excludedNodes=["lab5"]',
+    )
+    assert "정확히 한 곳" in stderr
+
+
+def test_lab_gpu_check_cronjob_uses_the_common_environment_contract():
+    rendered = _render(
+        "lab-config-server", "fixtures/values-lab-phase7b.yaml",
+        "--set", "api.readOnly=false",
+        "--set", "controller.enabled=true",
+        "--set", "cronjobs.gpuCheck.enabled=true",
+        "--set", "cronjobs.gpuCheck.suspend=false",
+        "--set", "cronjobs.krb5Reconcile.enabled=true",
+        "--set", "cronjobs.krb5Reconcile.suspend=false",
+    )
+    documents = rendered.split("\n---\n")
+    api_documents = [
+        document for document in documents
+        if "kind: Deployment\n" in document
+        and "\n  name: lab-config-server\n" in document
+    ]
+    gpu_check_documents = [
+        document for document in documents
+        if "kind: CronJob\n" in document
+        and "\n  name: lab-config-server-gpu-check\n" in document
+    ]
+    assert len(api_documents) == 1
+    assert len(gpu_check_documents) == 1
+
+    env_name_pattern = re.compile(r"(?m)^\s+- name: ([A-Z][A-Z0-9_]*)$")
+    api_env_names = set(env_name_pattern.findall(api_documents[0]))
+    gpu_check_env_names = set(env_name_pattern.findall(gpu_check_documents[0]))
+    assert api_env_names <= gpu_check_env_names
+    assert re.search(
+        r'(?m)^\s+- name: POD_NFS_MOUNT_ROOT\n\s+value: "/run/provi/lab-nfs"$',
+        gpu_check_documents[0],
+    )
+
+    template = (CHART / "templates" / "cronjob-gpu-check.yaml").read_text()
+    assert '{{- include "containerssh-config-server.env" . | nindent 16 }}' in template
+
+
 @pytest.mark.parametrize(
     "overrides",
     [

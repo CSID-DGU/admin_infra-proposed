@@ -149,16 +149,29 @@ Phase 7-B latch를 연 뒤에도 임의의 혼합 상태를 허용하지 않는�
 {{- range .Values.cluster.ssh.nodes -}}
 {{- $labNodeNames = append $labNodeNames .name -}}
 {{- end -}}
-{{- if ne (len $labNodeNames) 8 -}}
-{{- fail "LAB Phase 7-B node helper inventory는 LAB5/LAB10을 제외한 정확히 여덟 대여야 합니다" -}}
+{{- $allLabNodeNames := list "lab1" "lab2" "lab3" "lab4" "lab5" "lab6" "lab7" "lab8" "lab9" "lab10" -}}
+{{- if ne (len $labNodeNames) (len (uniq $labNodeNames)) -}}
+{{- fail "LAB Phase 7-B node helper inventory에 중복 노드가 있습니다" -}}
 {{- end -}}
-{{- range $expectedName := (list "lab1" "lab2" "lab3" "lab4" "lab6" "lab7" "lab8" "lab9") -}}
-{{- if not (has $expectedName $labNodeNames) -}}
-{{- fail (printf "LAB Phase 7-B node helper inventory에 %s가 없습니다" $expectedName) -}}
+{{- if ne (len .Values.phase7b.excludedNodes) (len (uniq .Values.phase7b.excludedNodes)) -}}
+{{- fail "LAB Phase 7-B excludedNodes에 중복 노드가 있습니다" -}}
+{{- end -}}
+{{- range $nodeName := $labNodeNames -}}
+{{- if not (has $nodeName $allLabNodeNames) -}}
+{{- fail (printf "LAB Phase 7-B node helper inventory의 %s는 canonical LAB worker가 아닙니다" $nodeName) -}}
 {{- end -}}
 {{- end -}}
-{{- if or (ne (len .Values.phase7b.excludedNodes) 2) (not (has "lab5" .Values.phase7b.excludedNodes)) (not (has "lab10" .Values.phase7b.excludedNodes)) -}}
-{{- fail "LAB Phase 7-B excludedNodes는 정확히 lab5/lab10이어야 합니다" -}}
+{{- range $nodeName := .Values.phase7b.excludedNodes -}}
+{{- if not (has $nodeName $allLabNodeNames) -}}
+{{- fail (printf "LAB Phase 7-B excludedNodes의 %s는 canonical LAB worker가 아닙니다" $nodeName) -}}
+{{- end -}}
+{{- end -}}
+{{- range $expectedName := $allLabNodeNames -}}
+{{- $helperEnabled := has $expectedName $labNodeNames -}}
+{{- $placementExcluded := has $expectedName $.Values.phase7b.excludedNodes -}}
+{{- if eq $helperEnabled $placementExcluded -}}
+{{- fail (printf "LAB Phase 7-B worker %s는 node helper inventory와 excludedNodes 중 정확히 한 곳에 있어야 합니다" $expectedName) -}}
+{{- end -}}
 {{- end -}}
 {{- if or (eq (trim .Values.nas.ssh.host) "") (eq (toString .Values.nas.ssh.port) "") (eq (trim .Values.nas.ssh.user) "") (eq .Values.nas.ssh.user "disabled-until-phase7b") -}}
 {{- fail "LAB Phase 7-B는 LAB Storage SSH endpoint와 사용자가 필요합니다" -}}
@@ -188,7 +201,7 @@ Phase 7-B latch를 연 뒤에도 임의의 혼합 상태를 허용하지 않는�
 {{- fail "LAB Phase 7-B canary username은 lab-canary-* 전용 이름이어야 합니다" -}}
 {{- end -}}
 {{- if or (eq .Values.phase7b.canary.cleanupNode "") (has .Values.phase7b.canary.cleanupNode .Values.phase7b.excludedNodes) (not (has .Values.phase7b.canary.cleanupNode $labNodeNames)) -}}
-{{- fail "LAB Phase 7-B canary cleanupNode는 inventory에 존재하며 lab5/lab10이 아닌 전용 검증 노드여야 합니다" -}}
+{{- fail "LAB Phase 7-B canary cleanupNode는 helper inventory에 존재하며 excludedNodes에 없는 전용 검증 노드여야 합니다" -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -337,6 +350,8 @@ gpu-check-state
 {{- define "containerssh-config-server.env" -}}
 - name: CLUSTER_ID
   value: {{ include "containerssh-config-server.clusterId" . | quote }}
+- name: EXCLUDED_PLACEMENT_NODES
+  value: {{ join "," .Values.phase7b.excludedNodes | quote }}
 - name: CONFIG_API_READ_ONLY
   value: {{ include "containerssh-config-server.apiReadOnly" . | quote }}
 - name: CONFIG_API_MAINTENANCE

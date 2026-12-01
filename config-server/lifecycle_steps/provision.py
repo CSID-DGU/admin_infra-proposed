@@ -607,15 +607,30 @@ def step_prepare_pod(ctx):
             pod_name=pod_name,
         ), 500, cause=e)
 
-    # Prometheus 기반 노드 선택
-    gpu_nodes = user_info.get("gpu_nodes", [])
-    node_list = [
-        str(n["node_name"]).strip().lower()
-        for n in gpu_nodes
-        if n.get("node_name")
-    ]
+    # Prometheus 기반 노드 선택. gpu_nodes 키가 있는데 비었거나 전부 금지 노드라면
+    # 리소스 그룹이 빈 것이다. 그때 전체 클러스터로 폴백하면 그룹 경계를 우회하므로 실패한다.
+    gpu_nodes_present = "gpu_nodes" in user_info
+    gpu_nodes = user_info.get("gpu_nodes") if gpu_nodes_present else None
+    if gpu_nodes_present and not isinstance(gpu_nodes, list):
+        raise _main.StepFailed(_main.infra_error(
+            "SELECT_NODE", "GPU_NODES_INVALID", "gpu_nodes must be an array"
+        ), 422, retry=False)
+    node_list = []
+    for node in gpu_nodes or []:
+        name = _main.normalize_placement_node(node.get("node_name")) if isinstance(node, dict) else None
+        if name and _main.is_placement_node_allowed(name) and name not in node_list:
+            node_list.append(name)
 
-    # WAS가 gpu_nodes를 반환하지 않으면 k8s Ready 워커 노드 전체로 폴백
+    # LAB에서는 명시된 리소스 그룹이 비었거나 전부 제외 노드면 즉시 거절한다.
+    # FARM은 기존 계약대로 빈 gpu_nodes도 Ready worker 폴백을 유지한다.
+    if _main.CLUSTER_ID == "LAB" and gpu_nodes_present and not node_list:
+        raise _main.StepFailed(_main.infra_error(
+            "SELECT_NODE", "PLACEMENT_CANDIDATES_EMPTY",
+            "gpu_nodes contains no allowed placement node"
+        ), 422, retry=False)
+
+    # LAB의 구형 WAS 응답처럼 키 자체가 없을 때, 그리고 FARM의 기존 빈-list 계약에서
+    # Ready 워커 전체를 폴백으로 쓴다. 모든 폴백 결과에도 배치 제외 정책을 적용한다.
     if not node_list:
         _main.app.logger.warning("[CREATE POD] gpu_nodes missing from WAS — falling back to all ready worker nodes")
         try:
@@ -637,14 +652,21 @@ def step_prepare_pod(ctx):
                 str(e),
             ), 500, cause=e)
         node_list = [
-            n.metadata.name
+            _main.normalize_placement_node(n.metadata.name)
             for n in _all_nodes
             if all(c.status == "True" for c in n.status.conditions if c.type == "Ready")
             and not any(
                 "control-plane" in (t.key or "") and t.effect == "NoSchedule"
                 for t in (n.spec.taints or [])
             )
+            and _main.is_placement_node_allowed(n.metadata.name)
         ]
+
+    if not node_list:
+        raise _main.StepFailed(_main.infra_error(
+            "SELECT_NODE", "PLACEMENT_CANDIDATES_EMPTY",
+            "no allowed Ready worker node is available"
+        ), 422, retry=False)
 
     _main.app.logger.info(f"[CREATE POD] candidate nodes: {node_list}")
     ctx["node_list"] = node_list
@@ -673,6 +695,25 @@ def step_select_node(ctx):
             str(e),
             pod_name=pod_name,
         ), 500, cause=e)
+    try:
+        best_node = _main.require_placement_node(best_node)
+    except ValueError as e:
+        _main.set_pod_creation_status(request_id, "failed", "노드 선택 실패")
+        _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
+                      action=Action.SELECT_NODE, phase=Phase.FAIL,
+                      error_code="PLACEMENT_NODE_EXCLUDED", error_detail=str(e))
+        raise _main.StepFailed(_main.infra_error(
+            "SELECT_NODE", "PLACEMENT_NODE_EXCLUDED", str(e), pod_name=pod_name,
+        ), 422, retry=False)
+    if best_node not in ctx["node_list"]:
+        detail = f"selected node is not an approved candidate: {best_node!r}"
+        _main.set_pod_creation_status(request_id, "failed", "노드 선택 실패")
+        _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
+                      action=Action.SELECT_NODE, phase=Phase.FAIL,
+                      error_code="SELECTED_NODE_NOT_CANDIDATE", error_detail=detail)
+        raise _main.StepFailed(_main.infra_error(
+            "SELECT_NODE", "SELECTED_NODE_NOT_CANDIDATE", detail, pod_name=pod_name,
+        ), 422, retry=False)
     _main.app.logger.info(f"[CREATE POD] selected best node: {best_node}")
     _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                   node_name=best_node, action=Action.SELECT_NODE, phase=Phase.SUCCESS)
@@ -743,6 +784,23 @@ def step_create_pod_k8s(ctx):
     request_id, username, pod_name = ctx["request_id"], ctx["username"], ctx["pod_name"]
     best_node = ctx["node"]
     ns = _main.app.config["NAMESPACE"]
+
+    # ctx나 직렬화된 Pod spec이 중간에서 바뀌어도 마지막 Kubernetes write 직전에 다시 막는다.
+    spec_node = ((ctx.get("pod_spec") or {}).get("spec") or {}).get("nodeName")
+    try:
+        selected_node = _main.require_placement_node(best_node)
+        spec_node = _main.require_placement_node(spec_node)
+        if selected_node != spec_node:
+            raise ValueError(
+                f"selected node {selected_node!r} differs from pod spec nodeName {spec_node!r}"
+            )
+    except ValueError as e:
+        _main.set_pod_creation_status(request_id, "failed", "배치 노드 검증 실패")
+        rollback = _main._cleanup_create_failure(pod_name, node=best_node)
+        raise _main.StepFailed(_main.infra_error(
+            "CREATE_POD", "PLACEMENT_NODE_EXCLUDED", str(e),
+            rollback=rollback, pod_name=pod_name,
+        ), 422, retry=False, restart_from=POD_RESTART_STEP)
 
     try:
         _main.load_k8s()
@@ -1063,7 +1121,7 @@ def build_pod_spec(
         _main.app.logger.info(
             f"[POD SPEC] nodeName will use canonical {canonical!r} (was {target_node!r})"
         )
-    target_node = canonical
+    target_node = _main.require_placement_node(canonical)
 
     # image가 오면 그 노드에 구워 둔 이미지다(같은 노드 재생성). 노드에만 있으므로 내려받지 않게 한다.
     pull_policy = _main.node_image.PULL_POLICY if image else "IfNotPresent"
