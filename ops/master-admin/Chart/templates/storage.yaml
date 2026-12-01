@@ -27,6 +27,11 @@ spec:
   accessModes: ["ReadWriteOnce"]
   persistentVolumeReclaimPolicy: Retain
   storageClassName: provi-master-admin-local
+  claimRef:
+    apiVersion: v1
+    kind: PersistentVolumeClaim
+    name: master-admin-{{ $name }}
+    namespace: {{ include "provi-master-admin.namespace" $ }}
   local:
     path: /var/lib/provi/master-admin/{{ $name }}
   nodeAffinity:

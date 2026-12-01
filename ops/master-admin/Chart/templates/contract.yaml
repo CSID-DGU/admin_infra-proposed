@@ -10,10 +10,13 @@ data:
   data-mode: {{ .Values.dataMode | quote }}
   runtime-mode: {{ .Values.runtimeMode | quote }}
   infra-sha: {{ .Values.provenance.infraSha | quote }}
+  datastore-infra-sha: {{ default .Values.provenance.infraSha .Values.provenance.datastoreInfraSha | quote }}
   backend-sha: {{ .Values.provenance.backendSha | quote }}
   frontend-sha: {{ .Values.provenance.frontendSha | quote }}
   ingress-enabled: {{ .Values.ingress.enabled | quote }}
   mysql-read-only: {{ .Values.mysql.readOnly | quote }}
   redis-read-only: {{ .Values.redis.readOnly | quote }}
+  farm-readonly-credential-enabled: {{ .Values.adminBackend.farmReadOnlyCredential.enabled | quote }}
+  lab-readonly-credential-enabled: {{ .Values.adminBackend.labReadOnlyCredential.enabled | quote }}
   mysql-receipt-sha256: {{ .Values.mysql.expectedReceiptSha256 | quote }}
   redis-receipt-sha256: {{ .Values.redis.expectedReceiptSha256 | quote }}

@@ -34,7 +34,7 @@ spec:
       labels:
         {{- include "provi-master-admin.componentLabels" (dict "root" . "component" "mysql") | nindent 8 }}
       annotations:
-        provi.dgu.ac.kr/infra-sha: {{ .Values.provenance.infraSha | quote }}
+        provi.dgu.ac.kr/infra-sha: {{ default .Values.provenance.infraSha .Values.provenance.datastoreInfraSha | quote }}
         provi.dgu.ac.kr/runtime-mode: {{ .Values.runtimeMode | quote }}
         provi.dgu.ac.kr/data-mode: {{ .Values.dataMode | quote }}
         provi.dgu.ac.kr/restore-receipt-sha256: {{ .Values.mysql.expectedReceiptSha256 | quote }}
@@ -220,7 +220,7 @@ spec:
       labels:
         {{- include "provi-master-admin.componentLabels" (dict "root" . "component" "redis") | nindent 8 }}
       annotations:
-        provi.dgu.ac.kr/infra-sha: {{ .Values.provenance.infraSha | quote }}
+        provi.dgu.ac.kr/infra-sha: {{ default .Values.provenance.infraSha .Values.provenance.datastoreInfraSha | quote }}
         provi.dgu.ac.kr/runtime-mode: {{ .Values.runtimeMode | quote }}
         provi.dgu.ac.kr/data-mode: {{ .Values.dataMode | quote }}
         provi.dgu.ac.kr/restore-receipt-sha256: {{ .Values.redis.expectedReceiptSha256 | quote }}

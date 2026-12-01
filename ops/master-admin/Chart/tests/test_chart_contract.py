@@ -94,6 +94,12 @@ def test_shadow_render_is_isolated_and_data_retaining():
         assert pv["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
         assert pvc["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
         assert pvc["spec"]["volumeName"] == f"provi-master-admin-{suffix}"
+        assert pv["spec"]["claimRef"] == {
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "name": f"master-admin-{suffix}",
+            "namespace": "provi-admin",
+        }
 
 
 def test_shadow_write_and_exposure_guards_are_rendered():
@@ -168,6 +174,7 @@ def test_shadow_write_and_exposure_guards_are_rendered():
     assert volumes["farm-readonly-kubeconfig"]["secret"]["secretName"] == (
         "master-admin-farm-readonly"
     )
+    assert backend["metadata"]["annotations"]["provi.dgu.ac.kr/lab-cluster-enabled"] == "false"
     assert not any("lab" in volume["name"].lower() for volume in volumes.values())
     assert not any(
         "lab" in volume.get("secret", {}).get("secretName", "").lower()
@@ -201,6 +208,89 @@ def test_shadow_write_and_exposure_guards_are_rendered():
         }
     ]
     assert monitoring_rule["ports"] == [{"protocol": "TCP", "port": 9090}]
+
+
+def test_active_lab_readonly_credential_is_exact_and_secret_values_are_external():
+    objects = rendered_objects(
+        "--set-string", "dataMode=ACTIVE",
+        "--set-string", "runtimeMode=ACTIVE",
+        "--set", "activation.confirmSingleWriter=true",
+        "--set", "mysql.readOnly=false",
+        "--set", "redis.readOnly=false",
+        "--set", "adminBackend.labReadOnlyCredential.enabled=true",
+        "--set-string", "adminBackend.applicationSecretName=master-admin-be-config-active-lab-slack-v3",
+    )
+    indexed = by_kind_name(objects)
+    backend = pod_template(indexed[("Deployment", "master-admin-backend")])
+    container = backend["spec"]["containers"][0]
+    mounts = {mount["name"]: mount for mount in container["volumeMounts"]}
+    volumes = {volume["name"]: volume for volume in backend["spec"]["volumes"]}
+
+    assert mounts["lab-readonly-kubeconfig"] == {
+        "name": "lab-readonly-kubeconfig",
+        "mountPath": "/etc/provi/kubeconfigs/lab-readonly.yaml",
+        "subPath": "kubeconfig",
+        "readOnly": True,
+    }
+    assert volumes["lab-readonly-kubeconfig"] == {
+        "name": "lab-readonly-kubeconfig",
+        "secret": {
+            "secretName": "master-admin-lab-readonly",
+            "defaultMode": 0o400,
+            "items": [{"key": "kubeconfig", "path": "kubeconfig"}],
+        },
+    }
+    assert backend["metadata"]["annotations"] == {
+        "provi.dgu.ac.kr/infra-sha": "63015e92eb2930e4662863a744ba1ea97d324bd1",
+        "provi.dgu.ac.kr/backend-sha": "a4af5f32075cf825374cc92de1870fcf8c3efada",
+        "provi.dgu.ac.kr/runtime-mode": "ACTIVE",
+        "provi.dgu.ac.kr/application-secret": "master-admin-be-config-active-lab-slack-v3",
+        "provi.dgu.ac.kr/lab-cluster-enabled": "true",
+    }
+    assert not any(obj["kind"] == "Secret" for obj in objects)
+
+
+def test_frontend_network_policy_targets_the_actual_unprivileged_container_port():
+    indexed = by_kind_name(rendered_objects())
+    frontend = pod_template(indexed[("Deployment", "master-admin-frontend")])
+    policy = indexed[("NetworkPolicy", "master-admin-frontend")]
+    assert frontend["spec"]["containers"][0]["ports"] == [
+        {"name": "http", "containerPort": 8080}
+    ]
+    ingress_ports = [
+        port for rule in policy["spec"]["ingress"] for port in rule["ports"]
+    ]
+    assert ingress_ports == [{"protocol": "TCP", "port": 8080}]
+    assert {port["port"] for port in ingress_ports} == {8080}
+
+
+def test_lab_readonly_credential_rejects_any_other_mount_path():
+    result = helm_template(
+        "--set", "adminBackend.labReadOnlyCredential.enabled=true",
+        "--set-string", "adminBackend.labReadOnlyCredential.mountPath=/tmp/lab.yaml",
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "labReadOnlyCredential.mountPath is fixed" in result.stderr
+
+
+def test_farm_and_lab_readonly_credentials_cannot_reuse_one_secret():
+    result = helm_template(
+        "--set", "adminBackend.labReadOnlyCredential.enabled=true",
+        "--set-string", "adminBackend.labReadOnlyCredential.secretName=master-admin-farm-readonly",
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "must use distinct Secrets" in result.stderr
+
+
+def test_release_contract_records_both_readonly_credential_switches():
+    indexed = by_kind_name(
+        rendered_objects("--set", "adminBackend.labReadOnlyCredential.enabled=true")
+    )
+    contract = indexed[("ConfigMap", "master-admin-release-contract")]
+    assert contract["data"]["farm-readonly-credential-enabled"] == "true"
+    assert contract["data"]["lab-readonly-credential-enabled"] == "true"
 
 
 def test_active_lab_backend_nodeport_is_exact_and_source_restricted():
@@ -400,6 +490,30 @@ def test_provenance_and_immutable_images_are_live_workload_identity():
         image = template["spec"]["containers"][0]["image"]
         assert "@sha256:" in image
         assert ":latest" not in image
+
+
+def test_application_chart_provenance_does_not_roll_datastores_when_separately_pinned():
+    current_datastore_sha = "ff1e93176f136da74b9c26ad493e2ae50ad3e584"
+    new_chart_sha = "967ed951b667d8922c9a2387d5b0ee712913fb5c"
+    indexed = by_kind_name(
+        rendered_objects(
+            "--set-string", f"provenance.infraSha={new_chart_sha}",
+            "--set-string", f"provenance.datastoreInfraSha={current_datastore_sha}",
+        )
+    )
+
+    backend = pod_template(indexed[("Deployment", "master-admin-backend")])
+    frontend = pod_template(indexed[("Deployment", "master-admin-frontend")])
+    mysql = pod_template(indexed[("StatefulSet", "master-admin-mysql")])
+    redis = pod_template(indexed[("StatefulSet", "master-admin-redis")])
+    contract = indexed[("ConfigMap", "master-admin-release-contract")]
+
+    assert backend["metadata"]["annotations"]["provi.dgu.ac.kr/infra-sha"] == new_chart_sha
+    assert frontend["metadata"]["annotations"]["provi.dgu.ac.kr/infra-sha"] == new_chart_sha
+    for datastore in (mysql, redis):
+        assert datastore["metadata"]["annotations"]["provi.dgu.ac.kr/infra-sha"] == current_datastore_sha
+    assert contract["data"]["infra-sha"] == new_chart_sha
+    assert contract["data"]["datastore-infra-sha"] == current_datastore_sha
 
 
 def test_active_stage_one_preserves_zero_replicas_and_no_ingress():

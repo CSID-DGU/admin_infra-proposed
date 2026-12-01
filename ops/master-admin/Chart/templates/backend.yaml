@@ -44,6 +44,8 @@ spec:
         provi.dgu.ac.kr/infra-sha: {{ .Values.provenance.infraSha | quote }}
         provi.dgu.ac.kr/backend-sha: {{ .Values.provenance.backendSha | quote }}
         provi.dgu.ac.kr/runtime-mode: {{ .Values.runtimeMode | quote }}
+        provi.dgu.ac.kr/application-secret: {{ .Values.adminBackend.applicationSecretName | quote }}
+        provi.dgu.ac.kr/lab-cluster-enabled: {{ ternary "true" "false" .Values.adminBackend.labReadOnlyCredential.enabled | quote }}
     spec:
       serviceAccountName: master-admin-backend
       automountServiceAccountToken: false
@@ -139,6 +141,12 @@ spec:
               subPath: {{ .Values.adminBackend.farmReadOnlyCredential.key }}
               readOnly: true
             {{- end }}
+            {{- if .Values.adminBackend.labReadOnlyCredential.enabled }}
+            - name: lab-readonly-kubeconfig
+              mountPath: {{ .Values.adminBackend.labReadOnlyCredential.mountPath }}
+              subPath: {{ .Values.adminBackend.labReadOnlyCredential.key }}
+              readOnly: true
+            {{- end }}
       volumes:
         - name: application-config
           secret:
@@ -154,4 +162,13 @@ spec:
             items:
               - key: {{ .Values.adminBackend.farmReadOnlyCredential.key }}
                 path: {{ .Values.adminBackend.farmReadOnlyCredential.key }}
+        {{- end }}
+        {{- if .Values.adminBackend.labReadOnlyCredential.enabled }}
+        - name: lab-readonly-kubeconfig
+          secret:
+            secretName: {{ .Values.adminBackend.labReadOnlyCredential.secretName }}
+            defaultMode: 0400
+            items:
+              - key: {{ .Values.adminBackend.labReadOnlyCredential.key }}
+                path: {{ .Values.adminBackend.labReadOnlyCredential.key }}
         {{- end }}
