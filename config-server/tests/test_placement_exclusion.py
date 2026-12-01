@@ -94,6 +94,26 @@ def test_explicit_excluded_gpu_node_does_not_fallback(monkeypatch):
     assert api.list_calls == 0
 
 
+def test_non_array_gpu_nodes_is_rejected_without_cluster_fallback(monkeypatch):
+    _lab_exclusions(monkeypatch)
+    api = _NodeApi([_node("lab2")])
+    monkeypatch.setattr(main, "load_k8s", lambda: None)
+    monkeypatch.setattr(provision.client, "CoreV1Api", lambda: api)
+    monkeypatch.setattr(main, "generate_pod_name", lambda username: f"ailab-{username}")
+    ctx = {"username": "tester", "user_info": {
+        "image": "example:latest",
+        "gpu_nodes": {"node_name": "lab2"},
+    }}
+
+    with pytest.raises(main.StepFailed) as raised:
+        provision.step_prepare_pod(ctx)
+
+    assert raised.value.body["error"] == "GPU_NODES_INVALID"
+    assert raised.value.status == 422
+    assert raised.value.retry is False
+    assert api.list_calls == 0
+
+
 def test_farm_explicit_empty_gpu_nodes_preserves_ready_worker_fallback(monkeypatch):
     _farm_exclusions(monkeypatch)
     api = _NodeApi([_node("farm1"), _node("farm2", ready=False)])
