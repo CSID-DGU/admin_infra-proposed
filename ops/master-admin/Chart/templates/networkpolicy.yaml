@@ -94,6 +94,13 @@ spec:
         - protocol: TCP
           port: 8080
     {{- end }}
+    {{- if .Values.networkPolicy.allowFarmConfigCallback }}
+    - from:
+        - ipBlock:
+            cidr: 192.168.2.198/32
+      ports:
+        - {protocol: TCP, port: 8080}
+    {{- end }}
   egress:
     - to:
         - podSelector:

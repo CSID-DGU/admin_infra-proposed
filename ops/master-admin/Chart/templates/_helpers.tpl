@@ -168,6 +168,12 @@ capabilities:
 {{- fail "LAB ingress policy requires the Admin Backend NodePort" -}}
 {{- end -}}
 {{- end -}}
+{{- if not (kindIs "bool" .Values.networkPolicy.allowFarmConfigCallback) -}}
+{{- fail "allowFarmConfigCallback must be a boolean" -}}
+{{- end -}}
+{{- if and .Values.networkPolicy.allowFarmConfigCallback (ne .Values.adminBackend.service.type "NodePort") -}}
+{{- fail "FARM callback ingress requires the ACTIVE Admin Backend NodePort" -}}
+{{- end -}}
 {{- if ne (toJson .Values.networkPolicy.backendLabIngress.cidrs) (toJson (list "10.240.0.0/16" "192.168.1.198/32" "192.168.1.199/32")) -}}
 {{- fail "LAB ingress policy source CIDRs changed" -}}
 {{- end -}}

@@ -127,3 +127,4 @@ pytest -q ops/master-admin/Chart/tests
 
 fixture의 digest는 렌더 계약 검사용이며 실제 배포 image 선택을 대신하지 않는다. 특히
 Admin BE는 `PROVI_RUNTIME_MODE` 안전장치를 포함한 새 commit으로 다시 build한 digest를 쓴다.
+  FARM Config Server가 Master에서 신청 설정을 읽으려면 ACTIVE에서 `networkPolicy.allowFarmConfigCallback=true`를 설정한다. FARM 관리 노드의 SNAT 주소 `192.168.2.198/32`만 BE의 TCP/8080으로 허용하며 호출자는 FARM 클러스터 ID와 내부 토큰으로 인증한다.
