@@ -933,10 +933,20 @@ def _farm_ad_ssh(remote_command: str, stdin_data: str = "", timeout: float = 30)
     raise last_error or RuntimeError("모든 AD DC 접속 실패")
 
 
-def _create_krb5_principal_and_secret(username: str, uid: int, gid: int, *, request_id: str) -> bool:
-    reply = _farm_ad_ssh(f"prepare {username} {uid} {gid}").strip()
+def _legacy_lab_id(number):
+    return 10000 <= number < 20000
+
+
+def _create_krb5_principal_and_secret(username: str, uid: int, gid: int, *, request_id: str, legacy_group=None) -> bool:
+    if CLUSTER_ID == "LAB" and any(_legacy_lab_id(i) for i in (uid, gid)):
+        if not legacy_group or not all(_legacy_lab_id(i) for i in (uid, gid)):
+            raise ValueError("legacy LAB keytabs require a verified existing private group")
+        command = f"export-existing {username} {uid} {gid} {legacy_group}"
+    else:
+        command = f"prepare {username} {uid} {gid}"
+    reply = _farm_ad_ssh(command).strip()
     origin, _, keytab_b64 = reply.partition(" ")
-    if origin not in {"created", "existing"} or not keytab_b64:
+    if origin not in ({"existing"} if legacy_group else {"created", "existing"}) or not keytab_b64:
         raise RuntimeError(f"invalid AD prepare response for {username}")
     load_k8s()  # 계정 CRUD 경로는 load_k8s()를 안 거쳐 k8s 기본값 localhost:80으로 붙음 → in-cluster config 보장
     v1 = client.CoreV1Api()
@@ -1206,7 +1216,7 @@ def _deploy_krb5_to_farm(username: str, uid: int, node_name: str, gid: int | Non
     keytab_b64 = secret.data["krb5.keytab"]
 
     identity = f"{username} {int(uid)}"
-    if gid is not None and gid != uid:
+    if gid is not None and (gid != uid or _legacy_lab_id(uid)):
         if CLUSTER_ID != "LAB":
             raise RuntimeError("node helper does not support a separate primary GID")
         _wait_node_identity(node, username, uid, gid)
@@ -1627,7 +1637,7 @@ from lifecycle_steps.provision import (  # noqa: E402
     step_create_services, POD_CREATE_STEPS, build_pod_spec, _normalize_gid_list,
     _resolve_primary_group, _build_user_groups_env, _get_sudo_allowed_commands,
     _build_sudoers_policy, _rollback_user, _allocate_next_uid, _allocate_next_gid,
-    step_create_account, step_create_home, step_create_krb5_principal, ACCOUNT_CREATE_STEPS,
+    step_verify_legacy_identity, step_create_account, step_create_home, step_create_krb5_principal, ACCOUNT_CREATE_STEPS,
     step_add_user_groups, step_sync_ad_groups, SUPP_GROUPS_ONLY_STEPS,
     account_secret_name, ensure_account_secret, own_account_secret, delete_account_secret,
     LoginPasswordMissing, decode_login_password, login_password_for_recreate, login_password_hash)
@@ -1763,7 +1773,8 @@ def register_provision(body: ProvisionRequest):
     if body.home_must_exist:
         job["home_must_exist"] = True
     account = body.account
-    if request.path.endswith("/existing-home") or body.account_must_exist:
+    strict_route = request.path.endswith("/existing-home")
+    if strict_route or body.account_must_exist:
         if not (body.home_must_exist and account and account.expected_uid is not None and account.expected_gid is not None):
             return jsonify(infra_error("PROVISION", "EXISTING_IDENTITY_REQUIRED",
                                        "existing-home requires home_must_exist and the exact account UID/GID")), 400
@@ -1771,11 +1782,23 @@ def register_provision(body: ProvisionRequest):
         if username in RESERVED_ACCOUNT_NAMES or account.primary_group_name in RESERVED_ACCOUNT_NAMES:
             return jsonify(infra_error("PROVISION", "RESERVED_IDENTITY", "reserved username or primary group")), 400
         upper = min(UID_MAX or SHARED_GID_MIN - 1, SHARED_GID_MIN - 1)
-        if any(number == 65534 or not UID_MIN <= number <= upper
-               for number in (account.expected_uid, account.expected_gid)):
+        ids = (account.expected_uid, account.expected_gid)
+        if CLUSTER_ID == "LAB" and any(_legacy_lab_id(i) for i in ids):
+            if not (strict_route and all(_legacy_lab_id(i) for i in ids)
+                    and account.primary_group_name and _ad_enabled()):
+                return jsonify(infra_error("PROVISION", "LEGACY_IDENTITY_REQUIRED",
+                                           "legacy LAB IDs require strict existing-home, AD and a named primary group")), 400
+            if account.supplementary_groups or body.supplementary_groups:
+                return jsonify(infra_error("PROVISION", "LEGACY_GROUP_CHANGE",
+                                           "request group membership separately from a legacy import")), 400
+            job["legacy_identity"] = {"uid": ids[0], "gid": ids[1], "group": account.primary_group_name}
+        elif any(number == 65534 or not UID_MIN <= number <= upper for number in ids):
             return jsonify(infra_error("PROVISION", "IDENTITY_OUT_OF_RANGE", "UID/GID outside private account range")), 400
         if account.expected_gid != account.expected_uid and CLUSTER_ID != "LAB":
             return jsonify(infra_error("PROVISION", "SEPARATE_GID_UNSUPPORTED", "LAB node helper is required")), 400
+    if (CLUSTER_ID == "LAB" and account and account.expected_gid is None and account.expected_uid is not None
+            and _legacy_lab_id(account.expected_uid)):
+        return jsonify(infra_error("PROVISION", "LEGACY_IDENTITY_REQUIRED", "explicit legacy UID/GID approval required")), 400
     try:
         adopted_uid = _adoptable_account_uid(username, account.expected_uid, account.expected_gid) if account else None
     except ValueError as error:
@@ -1807,6 +1830,9 @@ def register_provision(body: ProvisionRequest):
             # 409 는 admin_be 가 "같은 신청의 작업이 진행 중"으로 읽으므로 400 으로 돌려준다.
             return jsonify(infra_error("PROVISION", "USERNAME_CONFLICTS_GROUP", conflict)), 400
         account = body.account
+        if account.expected_uid is None:
+            # Stored on new jobs; old interrupted requests keep their recovery semantics.
+            job["new_home_only"] = True
         job["account"] = {
             "pg_name": account.primary_group_name or username,
             "supp_groups": [group.model_dump() for group in account.supplementary_groups],

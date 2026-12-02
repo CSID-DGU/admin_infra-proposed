@@ -114,7 +114,7 @@ def step_restore_missing_home(ctx):
         return
     uid, gid = ids
     try:
-        if ctx.get("home_must_exist"):
+        if ctx.get("home_must_exist") or (_main.CLUSTER_ID == "LAB" and _main._legacy_lab_id(uid)):
             _main.create_user_home_directory(username, uid, gid, must_exist=True)
             return
         owner = _main.user_home_owner_uid(username)

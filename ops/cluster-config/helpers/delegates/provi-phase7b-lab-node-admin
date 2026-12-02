@@ -84,9 +84,13 @@ fi
 if [[ "$ACTION" == deploy || "$ACTION" == check-identity ]]; then
   [[ -z "$EXTRA" ]] || { echo "unexpected identity arguments" >&2; exit 1; }
   if [[ -n "$GID_ARG" ]]; then
+    [[ ( "$UID_ARG" == 1* && "$GID_ARG" == 1* ) || ( "$UID_ARG" != 1* && "$GID_ARG" != 1* ) ]] || exit 64
     for value in "$UID_ARG" "$GID_ARG"; do
-      [[ "$value" =~ ^[2-6][0-9]{4}$ && "$value" != 65534 ]] || { echo "invalid private UID/GID" >&2; exit 1; }
+      [[ "$value" =~ ^[1-6][0-9]{4}$ && "$value" != 65534 ]] || { echo "invalid private UID/GID" >&2; exit 1; }
     done
+  elif [[ "$UID_ARG" =~ ^0*1[0-9]{4}$ ]]; then
+    echo "legacy IDs require the primary GID" >&2
+    exit 64
   fi
 fi
 
@@ -270,7 +274,27 @@ check_identity() {
     echo "identity_state=name_pending got=${got:-none}"
     return 0
   fi
+  if [[ -n "$GID_ARG" ]]; then
+    local by_name by_uid group
+    by_name="$(timeout 10 getent passwd "$USERNAME")" || by_name=""
+    by_uid="$(timeout 10 getent passwd "$UID_ARG")" || by_uid=""
+    group="$(timeout 10 getent group "$GID_ARG" | cut -d: -f3)" || group=""
+    if [[ -z "$by_name" || "$by_name" != "$by_uid" || "$(cut -d: -f3,4 <<< "$by_name")" != "$expected" || "$group" != "$GID_ARG" ]]; then
+      echo "identity_state=name_pending"
+      return 0
+    fi
+  fi
   home="$(node_home_root)/${USERNAME}"
+  if [[ ! -d "$home" || -L "$home" ]]; then
+    echo "identity_state=home_pending"
+    return 0
+  fi
+  if [[ "$UID_ARG" =~ ^1[0-9]{4}$ ]]; then
+    case "$(timeout 10 findmnt -rn -T "$home" -o FSTYPE || true)" in
+      nfs|nfs4) ;;
+      *) echo "identity_state=home_pending"; return 0 ;;
+    esac
+  fi
   got="$(timeout 10 stat -c '%u' "$home" 2>/dev/null || true)"
   if [[ "$got" == "$UID_ARG" ]]; then
     echo "identity_state=ready"
@@ -296,13 +320,29 @@ case "$ACTION" in
   deploy)
     [[ "$UID_ARG" =~ ^[0-9]+$ ]] || { echo "invalid uid" >&2; exit 1; }
 
+    if [[ -n "$GID_ARG" && "$(check_identity)" != "identity_state=ready" ]]; then
+      echo "existing node identity and home must match before deploy" >&2
+      exit 1
+    fi
+
     install -d -o root -g root -m 0755 /etc/provi/lab-krb
     install -d -o root -g root -m 0700 /etc/provi/lab-krb/keytabs
     install -d -o root -g root -m 0700 /etc/provi/lab-krb/refresh.d
 
     # keytab 바이트는 stdin으로 전달됨
-    base64 -d > "$KEYTAB"
-    chmod 400 "$KEYTAB"
+    keytab_tmp="$(mktemp "/etc/provi/lab-krb/keytabs/.incoming.XXXXXXXX")"
+    trap 'rm -f -- "$keytab_tmp"' EXIT
+    base64 -d > "$keytab_tmp"
+    [[ -s "$keytab_tmp" ]] || exit 1
+    if [[ -n "$GID_ARG" ]]; then
+      LC_ALL=C klist -k "$keytab_tmp" | awk -v wanted="${USERNAME}@${REALM}" '
+        $1 ~ /^[0-9]+$/ { if ($NF == wanted) seen=1; else wrong=1 }
+        END { exit !(seen && !wrong) }
+      ' || { echo "keytab principal mismatch" >&2; exit 1; }
+    fi
+    chmod 0400 "$keytab_tmp"
+    if cmp -s -- "$keytab_tmp" "$KEYTAB"; then rm -f -- "$keytab_tmp"; else mv -fT -- "$keytab_tmp" "$KEYTAB"; fi
+    trap - EXIT
 
     cat > "$ENVFILE" <<EOF
 DECS_KRB_PRINCIPAL=${USERNAME}@${REALM}

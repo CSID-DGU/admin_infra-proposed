@@ -19,6 +19,9 @@ if [[ "$action" == probe ]]; then
 fi
 
 case "$action" in
+  verify-existing\ *|export-existing\ *)
+    [[ "$action" =~ ^(verify-existing|export-existing)\ ${NAME_RE}\ 1[0-9]{4}\ 1[0-9]{4}\ ${NAME_RE}$ ]] || die 'invalid legacy identity'
+    ;;
   create\ *|prepare\ *)
     [[ "$action" =~ ^(create|prepare)\ ${NAME_RE}\ ${ID_RE}\ ${ID_RE}$ ]] || die 'invalid create action'
     ;;

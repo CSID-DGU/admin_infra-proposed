@@ -215,6 +215,8 @@ LAB/FARM AD의 `prepare` 명령은 기존 계정의 UID/GID가 일치하면 그�
 
 기존 Docker 사용자 이전을 등록할 때는 `POST /operations/provision/existing-home`에 `home_must_exist: true`, `account.expected_uid`, `account.expected_gid` 및 기존 기본 그룹 이름(`account.primary_group_name`)을 보낸다. 이 전용 URL이 없는 구버전은 요청을 거부한다. `account_must_exist: true`를 함께 보내면 원장에 계정이 없는 경우도 거부한다. UID/GID는 관리 개인 계정 범위 안이어야 하고, 두 번호가 다르면 해당 명령을 지원하는 LAB 노드 helper가 먼저 설치되어야 한다. 기존 원장 계정은 일치 여부를 확인하고 비밀번호를 다시 쓰지 않는다. 새 원장 항목은 소유권이 불명확한 기존 그룹에 가입하지 않도록 충돌 시 중단한다. 홈의 소유 GID는 기본 그룹과 독립적으로 보존한다.
 
+LAB의 레거시 UID·GID 10000–19999는 두 번호와 실제 Unix 기본 그룹 이름을 기존 홈 전용 URL로 함께 보낸다. API는 NAS 홈이 해당 UID 소유인지, AD의 이름·UID·기본 GID와 그룹의 gidNumber가 정확히 일치하는지 확인한다. 홈 자체의 소유 그룹은 그대로 둔다. 두 번호를 다른 계정이 UID나 기본 GID로 사용하는 경우와 이전 요청에 팀 그룹 변경이 포함된 경우에는 중단한다. uidctl이 남긴 사용자의 전용 `<사용자>_gid` 그룹은 그대로 둘 수 있다. 신규 LAB 계정은 계속 20000 이상에서 발급한다. 이 경로에는 `verify-existing`과 `export-existing`을 지원하는 LAB 디렉터리 helper, 숫자 두 개와 실제 홈 소유자를 확인하는 노드 helper가 필요하다.
+
 기존 홈을 반드시 연결할 때는 `POST /operations/provision`에 `"home_must_exist": true`를 보낸다. 계정을 함께 등록하는 경우 기존 `account.expected_uid`를 포함한다. 기존 홈의 UID를 확인하고 그룹, mode, ACL을 보존한다. 새 홈은 Provi에서 0711, uidctl에서 0750으로 한 번만 초기화한다. 스토리지에 게시된 홈은 이후 단계 실패 시에도 보존한다. Pod의 실제 NFS 주소 표기가 `nfs.server:nfs.userSharePath`와 다르면 `nfs.homeMountSource`에 노드가 사용하는 export 이름을 지정한다.
 
 홈 삭제 작업은 지우기 직전 NAS의 전용 스크립트 `decs-home-size`(`config-server/nas/decs-home-size`)로 홈 크기를 재서 결과(`size_bytes`)에 싣는다. 스크립트는 사용자 이름 하나만 받아 그 홈의 `du -sb`만 하며, NAS에 설치하고 NOPASSWD로 열어 두어야 한다. 정확한 설치 절차와 sudoers 규칙은 비공개 운영 문서를 따른다.

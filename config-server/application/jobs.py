@@ -44,6 +44,9 @@ def _observe_account_created(ctx):
 
 def _observe_krb5_principal(ctx):
     """principal 단계의 마지막 효과인 keytab Secret 존재 여부로 판정한다."""
+    if ctx.get("legacy_identity"):
+        # A Secret from a previous import does not prove this export verified the current AD identity.
+        return False
     _main.load_k8s()
     try:
         client.CoreV1Api().read_namespaced_secret(
@@ -90,7 +93,7 @@ PRE_STEP = {
 }
 
 # step_resolve_new_groups: 새 공유 그룹에 정한 gid 는 이어하기 컨텍스트에 남지 않는다 — 매번 원장에서 다시 읽는다.
-ALWAYS_RERUN = {"step_fetch_user_config", "step_migrate_inherit_password", "step_resolve_new_groups"}
+ALWAYS_RERUN = {"step_verify_legacy_identity", "step_fetch_user_config", "step_migrate_inherit_password", "step_resolve_new_groups"}
 
 DEFER_DONE = {"step_build_pod_spec": "step_create_pod_k8s"}
 
@@ -169,6 +172,8 @@ def _judge_interrupted_account(ctx):
             if ctx.get("expected_gid") is not None and entry["gid"] != ctx["expected_gid"]:
                 raise _StepDegraded("step_create_account", "EXISTING_IDENTITY_MISMATCH", "primary GID changed", unknowable=True)
             missing = _account_missing_parts(ctx, entry)
+            if missing and ctx.get("legacy_identity"):
+                raise _StepDegraded("step_create_account", "INCOMPLETE_LEGACY_LEDGER", "manual verification required", unknowable=True)
             if missing:
                 # 이 작업이 쓰다 만 계정이다. 치우고 처음부터 다시 쓴다. 앞선 시도의 uid를 후보로 두어, 그 번호의
                 # 홈이 이미 있으면 계정 단계가 같은 번호를 되돌려 준다(_returning_owner_uid).
@@ -329,6 +334,8 @@ def _job_steps(kind, job):
         if job.get("adopted_gid") is not None:
             # Verify the reused ledger identity and its home before any group changes.
             steps = [_main.step_restore_missing_home] + [step for step in steps if step is not _main.step_restore_missing_home]
+        if job.get("legacy_identity"):
+            steps = [_main.step_verify_legacy_identity] + steps
         if _main.VERIFY_MODE == "full":
             # 다섯 시험을 모두 통과해야 작업 SUCCESS 행이 남는다 — 통과 전엔 완료로 기록되지 않는다.
             steps = steps + verify.VERIFY_ACCESS_STEPS
@@ -363,6 +370,8 @@ def _job_ctx(kind, request_id, job):
         ctx.update(group_name=job.get("name"), group_requested_gid=job.get("gid"),
                    group_members=job.get("members") or [], group_names=job.get("groups") or [])
     if kind == "provision":
+        if job.get("legacy_identity"):
+            ctx["legacy_identity"] = job["legacy_identity"]
         if job.get("adopted_gid") is not None:
             ctx["expected_identity"] = (job["adopted_uid"], job["adopted_gid"])
         if job.get("home_must_exist"):
@@ -370,6 +379,8 @@ def _job_ctx(kind, request_id, job):
         ctx["config_by_request"] = True
         if job.get("account"):
             ctx.update(name=job["username"], **job["account"])
+            if job.get("new_home_only"):
+                ctx["new_home_only"] = True
         elif job.get("supp_groups_only"):
             # 기존 계정 재사용 시 그룹만 추가하는 경우
             ctx["supp_groups"] = job["supp_groups_only"]
@@ -522,6 +533,8 @@ def _compensate_provision(kind, job, ctx, done):
     홈은 지우지 않는다(이전 회수에서 보존된 같은 이름의 홈일 수 있다). 결과는 작업 결과 행에 함께 남긴다."""
     if kind != "provision" or "step_create_krb5_principal" not in done:
         return None
+    if job.get("legacy_identity"):
+        return "preserved_existing_account"
     comp = {"request_id": ctx["request_id"], "username": job["username"],
             "node_name": ctx.get("node"), "pod_name": ctx.get("pod_name")}
     try:
