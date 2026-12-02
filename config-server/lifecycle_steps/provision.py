@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import time
+import uuid
 
 import requests
 import urllib3
@@ -473,8 +474,9 @@ def cleanup_pod_step(ctx, v1=None, delete_services=False):
             pod_resume.validate(ctx, pod, deleting=bool(ctx.get("pod_cleanup_error")))
             if not ctx.get("created_pod_uid"):
                 pod_resume.hold("POD_CLEANUP_OWNERSHIP_UNCONFIRMED", name)
-        if not ctx.get("pod_cleanup_error") or pod_resume.allocation_rows(ctx):
-            pod_resume.check_allocations(ctx)
+        rows = pod_resume.allocation_rows(ctx)
+        if rows or not ctx.get("pod_cleanup_error"):
+            pod_resume.check_allocations(ctx, rows)
         try:
             secret = v1.read_namespaced_secret(account_secret_name(name), ns)
         except client.exceptions.ApiException as exc:
@@ -504,8 +506,11 @@ def cleanup_pod_step(ctx, v1=None, delete_services=False):
             except client.exceptions.ApiException as exc:
                 if exc.status != 404:
                     raise
-        rollback = _main._cleanup_create_failure(name, delete_services=delete_services, node=node)
-        rollback["podDeleted"] = True
+        # Services created by this path are Pod-owned. Kubernetes collects them by owner UID.
+        pod_resume.allocation_rows(ctx, release=True)
+        rollback = {"nodeportsReleased": True, "podDeleted": True, "servicesDeleted": False}
+        if _main.pod_nfs_enabled():
+            rollback["podNfs"] = _main.release_pod_nfs(node, name)
         if log_tail:
             rollback["podLogTail"] = log_tail.strip()[-POD_FAILURE_LOG_CHARS:]
         return rollback
@@ -876,6 +881,7 @@ def step_build_pod_spec(ctx):
     ctx["pod_spec"] = spec_wrapper["config"]["kubernetes"]["pod"]
     ctx["allocated_ports"] = allocated_ports
     if ctx.get("_pod_job_id") is not None:
+        ctx["pod_admission_id"] = uuid.uuid4().hex
         ctx["pod_spec"]["metadata"].setdefault("annotations", {}).update(pod_resume.annotations(ctx))
         ctx["_checkpoint"]()  # Never send a Secret or Pod until this manifest is durable.
     _main.app.logger.info("[CREATE POD] pod spec built")
@@ -960,6 +966,7 @@ def step_create_pod_k8s(ctx):
                                            job_annotations=pod_resume.annotations(ctx) if managed else None)
         if managed:
             ctx["created_secret_uid"] = secret.metadata.uid
+            ctx["pod_spec"]["metadata"]["annotations"][pod_resume.SECRET_UID] = secret.metadata.uid
             ctx["_checkpoint"]()
         created = v1.create_namespaced_pod(
             namespace=ns,

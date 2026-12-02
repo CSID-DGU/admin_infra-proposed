@@ -118,7 +118,7 @@ class Sql:
                 pass
 
             def execute(self, sql, params=()):
-                self.c.execute(sql.replace("%s", "?"), params)
+                self.c.execute(sql.removesuffix(" FOR UPDATE").replace("%s", "?"), params)
 
             def fetchall(self):
                 return self.c.fetchall()

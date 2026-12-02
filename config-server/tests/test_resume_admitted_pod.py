@@ -54,6 +54,12 @@ def kill_worker(e, lease, mp, cut):
     return lease[jid]
 
 
+def reason(e):
+    detail = e.db.execute("SELECT error_detail FROM operation_log WHERE request_id='930' AND action='PROVISION' "
+                          "AND phase IN ('FAIL', 'UNKNOWN') ORDER BY id DESC").fetchone()[0]
+    return json.loads(detail)["reason"]
+
+
 def crash():
     raise WorkerDied
 
@@ -82,8 +88,14 @@ def test_reclaims_the_original_resources(env, lease_env, monkeypatch, mode, cut)
     assert not {k for k, args in e.calls[len(before):]} & {"release", "allocate", "krb5_deploy", "create_home"}
 
 
-@pytest.mark.parametrize("conflict", ["other-job", "old-pod", "ledger", "uid", "node", "username", "secret-owner", "secret-uid"])
-def test_unproved_identity_holds_all_resources(env, lease_env, monkeypatch, conflict):
+@pytest.mark.parametrize(("conflict", "expected"), [
+    ("other-job", "POD_OWNERSHIP_CONFLICT"), ("old-pod", "POD_OWNERSHIP_CONFLICT"),
+    ("ledger", "POD_PORT_ALLOCATION_MISMATCH"), ("uid", "POD_OWNERSHIP_CONFLICT"),
+    ("node", "POD_OWNERSHIP_CONFLICT"), ("username", "POD_OWNERSHIP_CONFLICT"),
+    ("image", "POD_SPEC_MISMATCH"), ("secret-owner", "POD_SECRET_OWNERSHIP_CONFLICT"),
+    ("secret-uid", "POD_SECRET_OWNERSHIP_CONFLICT"), ("new-attempt", "POD_OWNERSHIP_CONFLICT"),
+])
+def test_unproved_identity_holds_all_resources(env, lease_env, monkeypatch, conflict, expected):
     e = env
     lease = kill_worker(e, lease_env, monkeypatch, "step-done")
     ctx = lease["ctx"]
@@ -92,6 +104,10 @@ def test_unproved_identity_holds_all_resources(env, lease_env, monkeypatch, conf
     secret = e.v1.secrets[name+"-account"]
     if conflict == "other-job":
         p.metadata.annotations[pod_resume.JOB] = "999999"
+    elif conflict == "new-attempt":
+        p.metadata.annotations[pod_resume.ADMISSION] = "other-attempt"
+    elif conflict == "image":
+        p.spec.containers[0].image = "wrong:tag"
     elif conflict == "old-pod":
         lease["ctx"].pop("pod_spec")
         p.metadata.annotations = {}
@@ -111,6 +127,7 @@ def test_unproved_identity_holds_all_resources(env, lease_env, monkeypatch, conf
     start = len(e.calls)
     tick(e)
     assert result(e, "provision", "930")["error_code"] == "DEGRADED"
+    assert reason(e) == expected
     assert e.v1.pods[name] is p and e.v1.secrets[name+"-account"] is secret and secret["owners"] == owners
     assert not {k for k, args in e.calls[start:]} & {"allocate", "release", "svc_delete", "krb5_deploy", "krb5_remove"}
 
@@ -203,3 +220,31 @@ def test_partial_service_create_reuses_only_matching_pod_owned_service(monkeypat
         with pytest.raises(_StepDegraded, match="POD_SERVICE_OWNERSHIP_CONFLICT"):
             utils.create_nodeport_services(user, ns, name, ports, owner_uid=uid)
         assert len(created) == 2
+
+
+@pytest.mark.parametrize(("scenario", "error"), [
+    ("pod-disappeared", "OWNED_POD_MISSING"), ("secret-disappeared", "OWNED_SECRET_MISSING"),
+    ("receive-409-after-object-vanished", "POD_CREATE_CONFLICT"), ("unavailable", "POD_RECOVERY_READ_FAILED"),
+])
+def test_unknown_state_never_rewinds_the_job(env, lease_env, monkeypatch, scenario, error):
+    e = env
+    if scenario == "receive-409-after-object-vanished":
+        queue(e)
+        def conflict(**kwargs):
+            raise ApiException(status=409)
+        monkeypatch.setattr(e.v1, "create_namespaced_pod", conflict)
+    else:
+        cut = "admission" if scenario == "secret-disappeared" else "step-done"
+        lease = kill_worker(e, lease_env, monkeypatch, cut)
+        if scenario == "unavailable":
+            def unavailable(*args):
+                raise ApiException(status=503)
+            monkeypatch.setattr(e.v1, "read_namespaced_pod", unavailable)
+        else:
+            e.v1.pods.clear()
+            if scenario == "secret-disappeared":
+                e.v1.secrets.clear()
+    before = len(e.calls)
+    tick(e)
+    assert reason(e) == error
+    assert not {k for k, _ in e.calls[before:]} & {"release", "svc_delete", "krb5_remove"}

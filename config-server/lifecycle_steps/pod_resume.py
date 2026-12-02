@@ -11,6 +11,8 @@ from kubernetes import client
 JOB = "ailab.dgu/create-job-id"
 REQUEST = "ailab.dgu/request-id"
 PORTS = "ailab.dgu/nodeport-sha256"
+ADMISSION = "ailab.dgu/admission-id"
+SECRET_UID = "ailab.dgu/account-secret-uid"
 
 
 def hold(reason, detail):
@@ -21,7 +23,7 @@ def hold(reason, detail):
 
 def annotations(ctx):
     ports = json.dumps(ctx["allocated_ports"], sort_keys=True, separators=(",", ":")).encode()
-    return {JOB: str(ctx["_pod_job_id"]), REQUEST: str(ctx["request_id"]),
+    return {JOB: str(ctx["_pod_job_id"]), REQUEST: str(ctx["request_id"]), ADMISSION: ctx["pod_admission_id"],
             PORTS: hashlib.sha256(ports).hexdigest()}
 
 
@@ -33,21 +35,29 @@ def client_for(ctx):
     return ctx["v1"]
 
 
-def allocation_rows(ctx):
-    """Check the *whole* allocation set, including rows belonging to a different user/node."""
+def allocation_rows(ctx, *, release=False):
+    """When releasing, compare and delete in one transaction; never release rows by name alone."""
     import main
     conn = main.get_db_connection()
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT username, node_name, internal_port, node_port, purpose "
-                        "FROM nodeport_allocations WHERE pod_name=%s", (ctx["pod_name"],))
-            return sorted(cur.fetchall())
+                        "FROM nodeport_allocations WHERE pod_name=%s" + (" FOR UPDATE" if release else ""),
+                        (ctx["pod_name"],))
+            actual = sorted(cur.fetchall())
+            if release and actual:
+                check_allocations(ctx, actual)
+                cur.execute("DELETE FROM nodeport_allocations WHERE pod_name=%s", (ctx["pod_name"],))
+        if release:
+            conn.commit()
+        return actual
     finally:
         conn.close()
 
 
-def check_allocations(ctx):
-    actual = allocation_rows(ctx)
+def check_allocations(ctx, actual=None):
+    if actual is None:
+        actual = allocation_rows(ctx)
     expected = sorted((ctx["username"], ctx["node"], p["internal_port"], p["external_port"],
                        p["usage_purpose"]) for p in ctx["allocated_ports"])
     if not expected or actual != expected:
@@ -69,7 +79,7 @@ def validate_manifest(ctx):
     saved = ctx.get("pod_spec") or {}
     meta = saved.get("metadata") or {}
     labels = meta.get("labels") or {}
-    expected = annotations(ctx) if ctx.get("allocated_ports") else {}
+    expected = annotations(ctx) if ctx.get("allocated_ports") and ctx.get("pod_admission_id") else {}
     if (not expected or meta.get("name") != ctx["pod_name"] or meta.get("namespace") != main.app.config["NAMESPACE"]
             or labels.get("username") != ctx["username"] or labels.get("pod_name") != ctx["pod_name"]
             or (saved.get("spec") or {}).get("nodeName") != main.require_placement_node(ctx["node"])
@@ -82,12 +92,13 @@ def validate(ctx, pod, *, deleting=False):
     meta = pod.metadata
     labels = meta.labels or {}
     saved = ctx.get("pod_spec") or {}
-    expected = annotations(ctx) if ctx.get("allocated_ports") else {}
+    expected = annotations(ctx) if ctx.get("allocated_ports") and ctx.get("pod_admission_id") else {}
     validate_manifest(ctx)
     containers = {c.name: c for c in pod.spec.containers}
     if (any((meta.annotations or {}).get(k) != v for k, v in expected.items())
             or (meta.name, meta.namespace, pod.spec.node_name) !=
                (ctx["pod_name"], main.app.config["NAMESPACE"], main.require_placement_node(ctx["node"]))
+            or not ctx.get("created_secret_uid") or (meta.annotations or {}).get(SECRET_UID) != ctx["created_secret_uid"]
             or not meta.uid or (ctx.get("created_pod_uid") and ctx["created_pod_uid"] != meta.uid)
             or (meta.deletion_timestamp and not deleting) or labels.get("username") != ctx["username"]
             or labels.get("app") != "ailab-guest" or labels.get("managed-by") != "ailab-infra"
