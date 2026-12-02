@@ -183,3 +183,19 @@ def test_invalid_retry_groups_and_unavailable_journal_have_identified_errors(tri
     monkeypatch.setattr(main, "locked_provision_start", unavailable)
     response = submit(env, body)
     assert response.status_code == 503 and response.json["error"] == "APPROVAL_STORE_UNAVAILABLE"
+
+
+
+def test_worker_certifies_only_a_read_only_legacy_preflight_failure(trial, monkeypatch):
+    env, body = trial
+    monkeypatch.setattr(main, "_ad_enabled", lambda: True)
+    monkeypatch.setattr(main, "is_open_approval", lambda job_id, token: True)
+    monkeypatch.setattr(main, "_farm_ad_ssh", lambda *args: "existing")
+    body["account"].update(expected_uid=11004, expected_gid=11003)
+    env.homes[body["username"]] = 14000
+    job_id = submit(env, body).json["job_id"]
+    with main.app.app_context():
+        main.run_job("provision", body["request_id"], body["username"], job_id)
+    state = env.api.get("/operations/provision/702").json
+    assert (state["phase"], state["error_code"], state["approval_retry_safe"]) == ("FAIL", "HOME_OWNER_MISMATCH", True)
+    assert env.homes[body["username"]] == 14000 and not env.v1.pods

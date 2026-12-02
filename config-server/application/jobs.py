@@ -734,7 +734,7 @@ def _run_job(kind, request_id, username, job_id=None):
         _main.app.logger.warning(f"[JOB] lease lost {kind} request_id={request_id} — 새 소유자가 이어간다")
         return
     except _StepDegraded as e:
-        ctx["approval_retry_safe"] = (bool(job.get("approval_identity")) and not done and
+        ctx["approval_retry_safe"] = (bool(job.get("approval_identity")) and not e.unknowable and not done and
                                       not ctx.get("account_write_started") and e.step_name == "step_verify_legacy_identity")
         cause = e.cause
         body = cause.body if isinstance(cause, _main.StepFailed) else {"error": str(cause)}
@@ -747,7 +747,7 @@ def _run_job(kind, request_id, username, job_id=None):
         return
     except _main.StepFailed as e:
         code = e.body.get("error") if isinstance(e.body, dict) else None
-        ctx["approval_retry_safe"] = (bool(job.get("approval_identity")) and not done and
+        ctx["approval_retry_safe"] = (bool(job.get("approval_identity")) and not e.unknown and not done and
                                       not ctx.get("account_write_started") and name == "step_verify_legacy_identity")
         detail = {"error": e.body, "compensation": _compensate_provision(kind, job, ctx, done)}
         if e.unknown:

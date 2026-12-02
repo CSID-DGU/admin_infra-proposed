@@ -30,7 +30,9 @@ def provision_journal(monkeypatch):
     def guard(cluster, request_id):
         yield None, starts.get((cluster, str(request_id)))
     monkeypatch.setattr(main, "locked_provision_start", guard)
-    monkeypatch.setattr(main, "load_job_input", lambda *args: None)
+    original_load = main.load_job_input
+    monkeypatch.setattr(main, "load_job_input", lambda action, key:
+                        None if action == main.Action.PROVISION.value else original_load(action, key))
     return starts
 
 

@@ -215,6 +215,11 @@ LAB/FARM AD의 `prepare` 명령은 기존 계정의 UID/GID가 일치하면 그�
 
 기존 Docker 사용자 이전을 등록할 때는 `POST /operations/provision/existing-home`에 `home_must_exist: true`, `account.expected_uid`, `account.expected_gid` 및 기존 기본 그룹 이름(`account.primary_group_name`)을 보낸다. 이 전용 URL이 없는 구버전은 요청을 거부한다. `account_must_exist: true`를 함께 보내면 원장에 계정이 없는 경우도 거부한다. UID/GID는 관리 개인 계정 범위 안이어야 하고, 두 번호가 다르면 해당 명령을 지원하는 LAB 노드 helper가 먼저 설치되어야 한다. 기존 원장 계정은 일치 여부를 확인하고 비밀번호를 다시 쓰지 않는다. 새 원장 항목은 소유권이 불명확한 기존 그룹에 가입하지 않도록 충돌 시 중단한다. 홈의 소유 GID는 기본 그룹과 독립적으로 보존한다.
 
+같은 신청 번호와 승인 내용으로 기존 홈 승인을 재전송하면 최초 작업 번호를 반환한다. 결과는 `GET /operations/provision/<신청 번호>`에서 `job_id`, `approval_identity`, `phase`를 함께 확인한다. 성공 자원 정보는 해당 작업의 MySQL 완료 행에 보관한다. 기존 홈 승인에 쓰인 신청 번호로 다른 승인 내용을 보내면 `409 APPROVAL_IDENTITY_CONFLICT`를 반환한다. 비밀번호 변경은 별도 계정 API에서 처리한다.
+
+관리자가 1만 번대 기존 계정 검증을 다시 승인할 때는 직전 결과가 `FAIL`, `approval_retry_safe: true`인 경우에만 그 작업 번호를 `retry_after_job_id`로 보낸다. 같은 사용자의 숫자 ID와 그룹을 교정할 수 있다. 새 승인을 재전송할 때도 같은 `retry_after_job_id`를 유지한다. 사용자 원장 쓰기나 Pod 작업이 진행된 실패와 결과 불명 작업은 별도 확인이 필요하다. 사용 중인 Pod를 의도적으로 다시 만들 때는 기존 `/operations/migrate`의 `recreate: true` 경로를 사용한다.
+
+
 LAB의 레거시 UID·GID 10000–19999는 두 번호와 실제 Unix 기본 그룹 이름을 기존 홈 전용 URL로 함께 보낸다. API는 NAS 홈이 해당 UID 소유인지, AD의 이름·UID·기본 GID와 그룹의 gidNumber가 정확히 일치하는지 확인한다. 홈 자체의 소유 그룹은 그대로 둔다. 두 번호를 다른 계정이 UID나 기본 GID로 사용하는 경우와 이전 요청에 팀 그룹 변경이 포함된 경우에는 중단한다. uidctl이 남긴 사용자의 전용 `<사용자>_gid` 그룹은 그대로 둘 수 있다. 신규 LAB 계정은 계속 20000 이상에서 발급한다. 이 경로에는 `verify-existing`과 `export-existing`을 지원하는 LAB 디렉터리 helper, 숫자 두 개와 실제 홈 소유자를 확인하는 노드 helper가 필요하다.
 
 기존 홈을 반드시 연결할 때는 `POST /operations/provision`에 `"home_must_exist": true`를 보낸다. 계정을 함께 등록하는 경우 기존 `account.expected_uid`를 포함한다. 기존 홈의 UID를 확인하고 그룹, mode, ACL을 보존한다. 새 홈은 Provi에서 0711, uidctl에서 0750으로 한 번만 초기화한다. 스토리지에 게시된 홈은 이후 단계 실패 시에도 보존한다. Pod의 실제 NFS 주소 표기가 `nfs.server:nfs.userSharePath`와 다르면 `nfs.homeMountSource`에 노드가 사용하는 export 이름을 지정한다.
