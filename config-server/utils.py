@@ -580,7 +580,7 @@ def nodeport_service_body(username: str, namespace: str, pod_name: str, port_inf
 
 
 def create_nodeport_services(username: str, namespace: str, pod_name: str, extra_ports: List[dict],
-                             blocked: bool = False, decided_at: int = 0):
+                             blocked: bool = False, decided_at: int = 0, *, owner_uid=None):
     """
     사용자 Pod용 NodePort Service 생성 (여러 포트 지원)
 
@@ -600,8 +600,28 @@ def create_nodeport_services(username: str, namespace: str, pod_name: str, extra
     load_k8s()
     v1 = client.CoreV1Api()
 
+    retained = set()
+    if owner_uid:
+        from lifecycle_steps.pod_resume import hold
+        wanted = {(p["internal_port"], p["external_port"]) for p in extra_ports}
+        for svc in v1.list_namespaced_service(namespace, label_selector=f"pod_name={pod_name}").items:
+            labels = svc.metadata.labels or {}
+            refs = svc.metadata.owner_references or []
+            ports = svc.spec.ports or []
+            if (labels.get("app") != "ailab-nodeport" or labels.get("username") != username
+                    or len(refs) != 1 or refs[0].kind != "Pod" or refs[0].name != pod_name or refs[0].uid != owner_uid
+                    or len(ports) != 1 or ports[0].target_port != ports[0].port
+                    or (ports[0].port, ports[0].node_port) not in wanted):
+                hold("POD_SERVICE_OWNERSHIP_CONFLICT", pod_name)
+            retained.add((ports[0].port, ports[0].node_port))
+
     for port_info in extra_ports:
         service_body = nodeport_service_body(username, namespace, pod_name, port_info, blocked, decided_at)
+        if owner_uid:
+            if (port_info["internal_port"], port_info["external_port"]) in retained:
+                continue
+            service_body.metadata.owner_references = [
+                client.V1OwnerReference(api_version="v1", kind="Pod", name=pod_name, uid=owner_uid)]
         service_name = service_body.metadata.name
         try:
             v1.create_namespaced_service(namespace, service_body)

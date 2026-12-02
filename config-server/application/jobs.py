@@ -13,7 +13,7 @@ from requests.exceptions import ReadTimeout
 from adapters import fault_injection, job_control
 from adapters.job_control import LeaseLost
 from adapters.operation_log import Action, Phase, current_job_id, current_attempt, current_step
-from lifecycle_steps import verify
+from lifecycle_steps import pod_resume, verify
 
 class _MainProxy:
     """main 속성의 늦은 바인딩. jobs를 먼저 import해도 순환이 성립하지 않도록
@@ -58,6 +58,8 @@ def _observe_krb5_principal(ctx):
         raise
 
 def _observe_pod_created(ctx):
+    if ctx.get("_pod_job_id") is not None:
+        return pod_resume.recover(ctx)
     _main.load_k8s()
     try:
         client.CoreV1Api().read_namespaced_pod(ctx["pod_name"], _main.app.config["NAMESPACE"])
@@ -88,8 +90,8 @@ RERUN_SAFE = {
 }
 
 PRE_STEP = {
-    "step_build_pod_spec": lambda ctx: ctx.get("pod_name") and _main.release_nodeports(ctx["pod_name"]),
-    "step_create_services": lambda ctx: _main.delete_nodeport_services(ctx["pod_name"], _main.app.config["NAMESPACE"]),
+    "step_build_pod_spec": lambda ctx: ctx.get("_pod_job_id") is None and ctx.get("pod_name") and _main.release_nodeports(ctx["pod_name"]),
+    "step_create_services": lambda ctx: ctx.get("_pod_job_id") is None and _main.delete_nodeport_services(ctx["pod_name"], _main.app.config["NAMESPACE"]),
 }
 
 # step_resolve_new_groups: 새 공유 그룹에 정한 gid 는 이어하기 컨텍스트에 남지 않는다 — 매번 원장에서 다시 읽는다.
@@ -100,7 +102,7 @@ DEFER_DONE = {"step_build_pod_spec": "step_create_pod_k8s"}
 SAVED_CTX_KEYS = ("uid", "gid", "pod_name", "node", "allocated_ports", "pod_node_name",
                   "verify_ports", "verify_node", "home_created", "account_write_started",
                   "old_pod_name", "from_node", "skipped", "skip_reason", "old_pod_cleanup", "committed_image",
-                  "committed_image_node", "pod_nfs_node")
+                  "committed_image_node", "pod_nfs_node", "pod_spec", "created_pod_uid", "pod_cleanup_error")
 
 def _saved_ctx(ctx):
     return {k: ctx[k] for k in SAVED_CTX_KEYS if k in ctx}
@@ -238,7 +240,7 @@ def _execute_step(step, ctx, kind, request_id, username):
             if (x4 := fault_injection.armed(username, name, "X4", "response_loss")) and fault_injection.mark_fired(x4["id"]):
                 raise RuntimeError("fault X4 response_loss") from ReadTimeout("fault X4 response_loss")  # 효과는 적용, 응답만 유실
             return
-        except LeaseLost:
+        except (_StepDegraded, LeaseLost):
             raise  # 단계 안의 체크포인트가 소유권을 잃었다 — 재시도하지 않고 새 소유자에게 넘긴다
         except Exception as e:
             err = e
@@ -263,6 +265,8 @@ def _execute_step(step, ctx, kind, request_id, username):
                     if observer(ctx):
                         _main.app.logger.info(f"[JOB] {name} 결과 불명이었지만 효과 확인됨 — 성공으로 진행")
                         return
+                except _StepDegraded:
+                    raise
                 except Exception as oe:
                     raise _StepDegraded(name, "OBSERVE_FAILED", oe, unknowable=True) from err
             elif name not in _main.RERUN_SAFE and name not in verify.RERUN_SAFE_STEPS:
@@ -642,6 +646,7 @@ def _run_job(kind, request_id, username, job_id=None):
         def _checkpoint():
             job_control.record_step(job_id, done, _saved_ctx(ctx), timeouts=job_control.CHECKPOINT_DB_TIMEOUTS)
         ctx["_checkpoint"] = _checkpoint
+        ctx["_pod_job_id"] = job_id
     if done:
         _main.app.logger.info(f"[JOB] resume {kind} request_id={request_id} after {done[-1]}")
     else:
@@ -651,6 +656,9 @@ def _run_job(kind, request_id, username, job_id=None):
     rewinds = 0
     i = 0
     try:
+        if ctx.get("pod_cleanup_error"):
+            from lifecycle_steps.provision import finish_failed_pod
+            finish_failed_pod(ctx)
         while i < len(steps):
             step = steps[i]
             i += 1
@@ -664,6 +672,12 @@ def _run_job(kind, request_id, username, job_id=None):
                     _execute_step(step, ctx, kind, request_id, username)
                     continue
                 partner = _main.DEFER_DONE.get(name)
+                if partner == "step_create_pod_k8s" and ctx.get("_pod_job_id") is not None:
+                    # The manifest and its ports are durably recorded before admission. Restoring them
+                    # also restores the API client omitted from saved_ctx when create is already done.
+                    if partner in done or ctx.get("pod_spec"):
+                        pod_resume.recover(ctx, required=partner in done)
+                        continue
                 if (partner in done) if partner else (name in done):
                     continue
                 # 완료 기록이 없는 단계라도 중단된 시도가 효과를 이미 남겼을 수 있다(#210). 판정할 수 있는
@@ -679,6 +693,9 @@ def _run_job(kind, request_id, username, job_id=None):
                 if rewinds >= _main.STEP_MAX_ATTEMPTS - 1:
                     raise _StepDegraded(rw.step_name, "RETRIES_EXHAUSTED", rw.err, unknowable=False) from rw.err
                 rewinds += 1
+                if rw.restart_from == "step_build_pod_spec":
+                    for key in ("pod_spec", "created_pod_uid", "allocated_ports"):
+                        ctx.pop(key, None)
                 i = names.index(rw.restart_from)
                 dropped = set(names[i:])
                 done = [d for d in done if d not in dropped]

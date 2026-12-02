@@ -2,6 +2,7 @@
 DB는 sqlite로 operation_log를 만들어 find_unfinished_jobs / get_job_result SQL을 그대로 실행한다."""
 import base64
 import crypt
+import copy
 import sqlite3
 import subprocess
 import types
@@ -25,23 +26,32 @@ class FakeV1:
         name = body.metadata.name
         if name in self.secrets:
             raise ApiException(status=409, reason="Conflict")
-        self.secrets[name] = {"data": dict(body.string_data or {}), "owners": []}
+        body.metadata.uid = "secret-" + name
+        body.metadata.resource_version = "1"
+        self.secrets[name] = {"data": dict(body.string_data or {}), "owners": [], "metadata": body.metadata}
 
     def read_namespaced_secret(self, name, namespace):
         if name not in self.secrets:
             raise ApiException(status=404, reason="Not Found")
         data = {k: base64.b64encode(str(v).encode()).decode() for k, v in self.secrets[name]["data"].items()}
-        return types.SimpleNamespace(data=data)
+        meta = self.secrets[name].get("metadata")
+        if meta:
+            meta.owner_references = [types.SimpleNamespace(**x) for x in self.secrets[name]["owners"]]
+        return types.SimpleNamespace(data=data, metadata=meta)
 
     def replace_namespaced_secret(self, name, namespace, body):
-        self.secrets[name] = {"data": dict(body.string_data or {}), "owners": []}
+        body.metadata.uid = "secret-" + name
+        body.metadata.resource_version = "1"
+        self.secrets[name] = {"data": dict(body.string_data or {}), "owners": [], "metadata": body.metadata}
 
     def patch_namespaced_secret(self, name, namespace, body):
         self.secrets[name]["owners"] = body["metadata"]["ownerReferences"]
 
-    def delete_namespaced_secret(self, name, namespace):
+    def delete_namespaced_secret(self, name, namespace, body=None):
         if name not in self.secrets:
             raise ApiException(status=404, reason="Not Found")
+        if body and body.preconditions.uid != self.secrets[name]["metadata"].uid:
+            raise ApiException(status=409)
         del self.secrets[name]
 
     def read_namespaced_pod(self, name, ns):
@@ -51,11 +61,18 @@ class FakeV1:
 
     def create_namespaced_pod(self, namespace, body):
         name = body["metadata"]["name"]
+        if name in self.pods:
+            raise ApiException(status=409)
         self.pods[name] = types.SimpleNamespace(
-            metadata=types.SimpleNamespace(name=name, labels=body["metadata"]["labels"], uid=f"uid-{name}"),
+            metadata=types.SimpleNamespace(name=name, namespace=namespace, deletion_timestamp=None,
+                                           annotations=copy.deepcopy(body["metadata"].get("annotations")),
+                                           labels=body["metadata"]["labels"], uid=f"uid-{name}"),
             spec=types.SimpleNamespace(
                 node_name=body["spec"]["nodeName"],
-                containers=[types.SimpleNamespace(name=c["name"], image=c["image"]) for c in body["spec"]["containers"]],
+                containers=[types.SimpleNamespace(
+                    name=c["name"], image=c["image"],
+                    ports=[types.SimpleNamespace(container_port=p["containerPort"]) for p in c.get("ports", [])])
+                    for c in body["spec"]["containers"]],
                 volumes=[types.SimpleNamespace(name=v["name"], host_path=types.SimpleNamespace(path=v["hostPath"]["path"]))
                          for v in body["spec"].get("volumes", []) if "hostPath" in v]),
             status=types.SimpleNamespace(container_statuses=[types.SimpleNamespace(
@@ -70,9 +87,11 @@ class FakeV1:
         key, value = label_selector.split("=")
         return types.SimpleNamespace(items=[p for p in self.pods.values() if p.metadata.labels.get(key) == value])
 
-    def delete_namespaced_pod(self, name, ns):
+    def delete_namespaced_pod(self, name, ns, body=None):
         if name not in self.pods:
             raise ApiException(status=404, reason="Not Found")
+        if body and body.preconditions.uid != self.pods[name].metadata.uid:
+            raise ApiException(status=409)
         del self.pods[name]
 
     def list_namespaced_service(self, ns, label_selector=None):
@@ -196,10 +215,19 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "_remove_krb5_from_farm", rec("krb5_remove"))
     monkeypatch.setattr(main, "_remove_krb5_from_all_farms", rec("krb5_remove_all"))
     monkeypatch.setattr(main, "_record_krb5_cleanup_pending", rec("krb5_pending"))
-    monkeypatch.setattr(main, "allocate_nodeports", lambda username, pod_name, node_name, ports: (
-        e.calls.append(("allocate", pod_name)),
-        [dict(p, external_port=32000 + i) for i, p in enumerate(ports)])[1])
-    monkeypatch.setattr(main, "release_nodeports", rec("release"))
+    db.execute("CREATE TABLE nodeport_allocations (username, pod_name, node_name, internal_port, node_port, purpose)")
+    def allocate(username, pod_name, node_name, ports):
+        e.calls.append(("allocate", pod_name))
+        result = [dict(p, external_port=32000 + i) for i, p in enumerate(ports)]
+        db.executemany("INSERT INTO nodeport_allocations VALUES (?,?,?,?,?,?)", [
+            (username, pod_name, node_name, p["internal_port"], p["external_port"], p["usage_purpose"]) for p in result])
+        return result
+    def release(name):
+        e.calls.append(("release", name))
+        db.execute("DELETE FROM nodeport_allocations WHERE pod_name=?", (name,))
+    monkeypatch.setattr(main, "get_db_connection", lambda: Sql(db))
+    monkeypatch.setattr(main, "allocate_nodeports", allocate)
+    monkeypatch.setattr(main, "release_nodeports", release)
     monkeypatch.setattr(main, "create_nodeport_services", rec("svc_create"))
     monkeypatch.setattr(main, "delete_nodeport_services", rec("svc_delete"))
     monkeypatch.setattr(main, "wait_for_pod_deleted", lambda *a, **k: True)
@@ -833,7 +861,7 @@ def _assert_consistent_success(e, rid, username):
     return made
 
 
-def test_pod_create_transient_failure_reallocates_ports(env, monkeypatch):
+def test_pod_create_transient_failure_reuses_reserved_ports(env, monkeypatch):
     e = env
     orig = e.v1.create_namespaced_pod
     fail = _fail_first(e, "pod_create_attempt", exc=ApiException(status=500, reason="hiccup"))
@@ -843,9 +871,8 @@ def test_pod_create_transient_failure_reallocates_ports(env, monkeypatch):
     tick(e)
     _assert_consistent_success(e, "801", "exp-np-rw1")
     calls = [c[0] for c in e.calls]
-    # 실패 처리가 배정을 반환했으므로 포트를 다시 배정받고 나서 Pod를 만든다
-    assert calls.count("allocate") == 2
-    assert calls.index("allocate", calls.index("pod_create_attempt") + 1) < len(calls)
+    assert calls.count("allocate") == 1
+    assert calls.count("pod_create_attempt") == 2
 
 
 def test_wait_ready_transient_api_error_is_not_degraded(env, monkeypatch):
@@ -871,7 +898,7 @@ def test_service_create_transient_failure_does_not_succeed_without_pod(env, monk
                                               "account": {"passwd_base64": PW}})
     tick(e)
     _assert_consistent_success(e, "803", "exp-np-rw3")
-    assert [c[0] for c in e.calls].count("allocate") == 2
+    assert [c[0] for c in e.calls].count("allocate") == 1
 
 
 def test_home_transient_failure_retries_only_home(env, monkeypatch):
