@@ -55,6 +55,8 @@ resources:
 nfs:
   server: ""
   userSharePath: ""
+  # Exact findmnt SOURCE if the node uses a different NAS address/export alias.
+  homeMountSource: ""
   kubeSharePath: ""
   # Pod별 NFS client helper가 노드에 만드는 hostPath root. 기존 FARM 호환 기본값이며
   # LAB은 별도 root를 명시해야 한다.

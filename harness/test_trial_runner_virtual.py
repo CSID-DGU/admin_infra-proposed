@@ -251,19 +251,13 @@ def _method(env, monkeypatch, method):
         monkeypatch.setattr(sys.modules["main"], "VERIFY_MODE", method)
 
 
-def _keytab_secret_too(env, monkeypatch):
-    """principal 생성 대역이 keytab Secret 도 남겨야 관찰기가 효과를 확인할 수 있다."""
-    def create(name, uid, gid):
-        env.calls.append(("krb5_principal", (name,)))
-        env.v1.secrets[f"krb5-keytab-{name}"] = {"data": {}, "owners": []}
-    monkeypatch.setattr(sys.modules["main"], "_create_krb5_principal_and_secret", create)
-
-
 @pytest.mark.parametrize("method", METHODS)
 def test_a3_injection_is_verified_in_every_method(armed, env, monkeypatch, method):
     """A3-KRB5(C06): 효과가 적용된 뒤 응답을 잃었다는 사실은 비교군의 반응과 무관하게 성립한다."""
+    from test_fault_hooks import keytab_secret_too
+
     _method(env, monkeypatch, method)
-    _keytab_secret_too(env, monkeypatch)
+    keytab_secret_too(env, monkeypatch)
 
     out = _run(armed, _create_ports(env, "820"), trial_id=f"trial-a3-{method}", operation="CREATE",
                injector=_injector(armed, "A3-KRB5"), method=method)

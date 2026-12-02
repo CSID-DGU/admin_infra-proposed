@@ -108,10 +108,19 @@ def step_restore_missing_home(ctx):
         return
     uid, gid = ids
     try:
-        if _main.user_home_owner_uid(username) is not None:
+        if ctx.get("home_must_exist"):
+            _main.create_user_home_directory(username, uid, gid, must_exist=True)
             return
+        owner = _main.user_home_owner_uid(username)
+        if owner == uid:
+            return
+        if owner is not None:
+            raise _main.HomeOwnerMismatch(f"{username}: home owner {owner}, expected {uid}")
         if not _main.home_root_is_reachable():
             raise RuntimeError("home root is not reachable on the NAS")
+    except _main.HomeOwnerMismatch as e:
+        raise _main.StepFailed(_main.infra_error("CREATE_HOME_DIRECTORY", "HOME_OWNER_MISMATCH", str(e)),
+                               409, cause=e, retry=False)
     except Exception as e:
         _main.log_operation(request_id=request_id, username=username, resource_type="storage",
                             action=Action.CREATE_HOME, phase=_main._fail_phase(e),

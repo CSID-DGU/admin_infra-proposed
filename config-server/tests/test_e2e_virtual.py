@@ -171,9 +171,11 @@ def env(monkeypatch, tmp_path):
     # NAS 홈: 이름 → 소유자 uid. 실제 NAS 처럼 소유자가 다른 홈은 덮어쓰지 않는다.
     e.homes = {}
 
-    def create_home(name, uid, gid):
+    def create_home(name, uid, gid, *, must_exist=False):
         e.calls.append(("create_home", (name, uid, gid)))
         owner = e.homes.get(name)
+        if must_exist and owner is None:
+            raise FileNotFoundError(name)
         if owner is not None and owner != uid:
             raise main.HomeOwnerMismatch(f"{name} home owned by {owner}, requested {uid}")
         e.homes[name] = uid
@@ -187,7 +189,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "user_home_owner_uid", lambda name: e.homes.get(name))
     monkeypatch.setattr(main, "other_homes_owned_by",
                         lambda uid, name: sorted(n for n, o in e.homes.items() if o == uid and n != name))
-    monkeypatch.setattr(main, "_create_krb5_principal_and_secret", rec("krb5_principal"))
+    monkeypatch.setattr(main, "_create_krb5_principal_and_secret", rec("krb5_principal", True))
     monkeypatch.setattr(main, "_await_ad_replicated", rec("ad_replicated"))
     monkeypatch.setattr(main, "_delete_krb5_principal_and_secret", rec("krb5_principal_delete"))
     monkeypatch.setattr(main, "_deploy_krb5_to_farm", rec("krb5_deploy"))
@@ -872,20 +874,20 @@ def test_service_create_transient_failure_does_not_succeed_without_pod(env, monk
     assert [c[0] for c in e.calls].count("allocate") == 2
 
 
-def test_home_transient_failure_restarts_from_account(env, monkeypatch):
+def test_home_transient_failure_retries_only_home(env, monkeypatch):
     e = env
     monkeypatch.setattr(main, "create_user_home_directory", _fail_first(e, "create_home"))
     e.api.post("/operations/provision", json={"request_id": "804", "username": "exp-np-rw4",
                                               "account": {"passwd_base64": PW}})
     tick(e)
     made = _assert_consistent_success(e, "804", "exp-np-rw4")
-    # 되감은 뒤의 홈·principal은 원장에 다시 만든 계정의 uid로 만든다
+    # 홈 재시도에서도 최초 계정의 uid를 쓴다
     homes = [c[1] for c in e.calls if c[0] == "create_home"]
     assert homes[-1][1] == made["uid"]
     assert [c[1][1] for c in e.calls if c[0] == "krb5_principal"] == [made["uid"]]
 
 
-def test_krb5_transient_failure_restarts_from_account(env, monkeypatch):
+def test_krb5_transient_failure_retries_only_kerberos(env, monkeypatch):
     e = env
     monkeypatch.setattr(main, "_create_krb5_principal_and_secret", _fail_first(e, "krb5_principal"))
     e.api.post("/operations/provision", json={"request_id": "805", "username": "exp-np-rw5",
@@ -893,7 +895,8 @@ def test_krb5_transient_failure_restarts_from_account(env, monkeypatch):
     tick(e)
     _assert_consistent_success(e, "805", "exp-np-rw5")
     calls = [c[0] for c in e.calls]
-    assert calls.count("delete_home") == 1 and calls.count("create_home") == 2  # 지운 홈을 다시 만든다
+    assert "delete_home" not in calls and calls.count("create_home") == 1
+    assert calls.count("krb5_principal") == 2
 
 
 def test_ad_replication_wait_retries_only_itself(env, monkeypatch):
@@ -956,7 +959,7 @@ def test_rewind_is_not_used_in_baseline(env, monkeypatch):
 def test_compensation_continues_when_account_already_gone(env):
     """계정 되돌리기에서 원장에 계정이 이미 없으면 멈추지 않고 Kerberos 정리까지 한다."""
     e = env
-    ctx = {"request_id": "808", "node": "farm2", "pod_name": "ailab-exp-np-rw8-x"}
+    ctx = {"ad_principal_created": True, "home_reused": False, "request_id": "808", "node": "farm2", "pod_name": "ailab-exp-np-rw8-x"}
     with main.app.app_context():
         outcome = main._compensate_provision("provision", {"username": "exp-np-rw8"}, ctx,
                                              done=[s.__name__ for s in main.ACCOUNT_CREATE_STEPS])
@@ -1048,8 +1051,8 @@ def test_krb5_failure_keeps_returning_users_home(env, monkeypatch):
     assert _uid_of("exp-np-keep") == old_uid                          # 되감은 뒤에도 같은 번호
 
 
-def test_krb5_failure_rewind_keeps_uid_when_home_cleanup_fails(env, monkeypatch):
-    """새 홈 정리가 실패해 홈이 남아도, 되감은 계정 단계는 앞선 시도의 번호를 다시 써서 홈과 맞춘다."""
+def test_krb5_failure_preserves_account_and_home(env, monkeypatch):
+    """Kerberos만 재시도해 같은 계정과 홈을 사용한다."""
     e = env
     monkeypatch.setattr(main, "_create_krb5_principal_and_secret", _fail_first(e, "krb5_principal"))
     monkeypatch.setattr(main, "delete_user_home_directory", _fail_first(e, "delete_home", n=99))
@@ -1105,14 +1108,14 @@ def test_rewind_matches_expected_uid_even_after_a_new_uid_was_tried(env):
     assert _uid_of("exp-np-both") == old_uid
 
 
-def test_home_created_by_earlier_attempt_is_still_cleaned_up(env, monkeypatch):
-    """홈 단계가 홈을 만든 뒤 실패해 다시 돌면 두 번째엔 "이미 있음"으로 보인다 — 만든 사실은 유지해야 정리된다."""
+def test_lost_reply_and_kerberos_failure_preserve_published_home(env, monkeypatch):
+    """게시 직후 응답이 끊겨도 나중의 실패가 그 홈을 지우면 안 된다."""
     e = env
     real_create = main.create_user_home_directory
     calls = {"n": 0}
 
-    def create_then_fail_once(name, uid, gid):
-        created = real_create(name, uid, gid)
+    def create_then_fail_once(name, uid, gid, **kwargs):
+        created = real_create(name, uid, gid, **kwargs)
         calls["n"] += 1
         if calls["n"] == 1:
             err = RuntimeError("chmod dropped")
@@ -1123,7 +1126,20 @@ def test_home_created_by_earlier_attempt_is_still_cleaned_up(env, monkeypatch):
     monkeypatch.setattr(main, "_create_krb5_principal_and_secret", _fail_first(e, "krb5_principal", n=99))
     res = _provision(e, "1101", "exp-np-partial")
     assert res["phase"] == "FAIL", rows(e, "1101")
-    assert "exp-np-partial" not in e.homes                             # 이 작업이 만든 빈 홈은 남지 않는다
+    assert "exp-np-partial" in e.homes
+    assert not any(call == "delete_home" for call, _ in e.calls)
+
+
+def test_reuse_requires_home_even_if_ledger_account_exists(env):
+    e = env
+    name = "exp-np-verify-home"
+    _provision(e, "1102", name)
+    e.homes.pop(name)
+    e.api.post("/operations/provision", json={"request_id": "1103", "username": name, "home_must_exist": True})
+    tick(e)
+    assert result(e, "provision", "1103")["phase"] == "FAIL"
+    assert name not in e.homes
+    assert _uid_of(name) is not None
 
 
 def _provision_with_gpu_nodes(e, rid, gpu_nodes):
@@ -1176,3 +1192,13 @@ def test_missing_gpu_models_fails_instead_of_exposing_all_gpus(env):
         {"node_name": "farm2", "num_gpu": 1, "cpu_limit": "4", "memory_limit": "16Gi"}])
     assert res["phase"] == "FAIL"
     assert not e.v1.pods
+
+def test_compensation_preserves_preexisting_ad_identity(env, monkeypatch):
+    monkeypatch.setattr(main, "step_check_account_revocable", lambda _: None)
+    for changes in ({"home_reused": True, "ad_principal_created": True},
+                    {"home_reused": False, "ad_principal_created": False}, {}):
+        ctx = dict(request_id="1201", node="farm2", **changes)
+        with main.app.app_context():
+            result = main._compensate_provision("provision", {"username": "alice"}, ctx, ["step_create_krb5_principal"])
+        assert result == "held:IDENTITY_ORIGIN_UNCONFIRMED"
+    assert "krb5_principal_delete" not in [call for call, _ in env.calls]

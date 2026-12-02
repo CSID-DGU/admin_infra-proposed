@@ -933,20 +933,41 @@ def _farm_ad_ssh(remote_command: str, stdin_data: str = "", timeout: float = 30)
     raise last_error or RuntimeError("모든 AD DC 접속 실패")
 
 
-def _create_krb5_principal_and_secret(username: str, uid: int, gid: int) -> None:
-    keytab_b64 = _farm_ad_ssh(f"create {username} {uid} {gid}").strip()
-    if not keytab_b64:
-        raise RuntimeError(f"AD 계정 생성 결과 keytab이 비어 있음: {username}")
+def _create_krb5_principal_and_secret(username: str, uid: int, gid: int, *, request_id: str) -> bool:
+    reply = _farm_ad_ssh(f"prepare {username} {uid} {gid}").strip()
+    origin, _, keytab_b64 = reply.partition(" ")
+    if origin not in {"created", "existing"} or not keytab_b64:
+        raise RuntimeError(f"invalid AD prepare response for {username}")
     load_k8s()  # 계정 CRUD 경로는 load_k8s()를 안 거쳐 k8s 기본값 localhost:80으로 붙음 → in-cluster config 보장
     v1 = client.CoreV1Api()
     secret = client.V1Secret(
         metadata=client.V1ObjectMeta(
             name=f"krb5-keytab-{username}",
+            annotations={"provi/request-id": str(request_id), "provi/uid": str(uid), "provi/gid": str(gid)},
             namespace=app.config["NAMESPACE"],
         ),
         data={"krb5.keytab": keytab_b64},
     )
-    v1.create_namespaced_secret(namespace=app.config["NAMESPACE"], body=secret)
+    try:
+        v1.create_namespaced_secret(namespace=app.config["NAMESPACE"], body=secret)
+    except client.exceptions.ApiException as error:
+        if error.status != 409:
+            raise
+        previous = v1.read_namespaced_secret(secret.metadata.name, app.config["NAMESPACE"])
+        previous_data = (previous.data or {}).get("krb5.keytab")
+        annotations = previous.metadata.annotations or {}
+        if previous_data == keytab_b64:
+            return False
+        if previous_data and all(annotations.get(k) == v for k, v in secret.metadata.annotations.items()):
+            # This request published the Secret before losing its reply. Preserve metadata
+            # and guard the update against replacement between the read and patch.
+            v1.patch_namespaced_secret(secret.metadata.name, app.config["NAMESPACE"], {
+                "metadata": {"resourceVersion": previous.metadata.resource_version}, "data": secret.data,
+            })
+            return False
+        raise RuntimeError(f"existing keytab Secret conflicts with request for {username}") from error
+    return origin == "created"
+
 
 # DC 스크립트는 최대 45초 기다리고 마지막 조회에 15초를 더 쓸 수 있다. 그보다 먼저 끊으면 다음 DC 에서
 # 같은 대기를 처음부터 다시 한다.
@@ -1726,6 +1747,8 @@ def register_provision(body: ProvisionRequest):
     """
     username = body.username
     job = {"username": username}
+    if body.home_must_exist:
+        job["home_must_exist"] = True
     adopted_uid = _adoptable_account_uid(username, body.account.expected_uid) if body.account else None
     if adopted_uid is not None:
         # admin_be 의 계정 기록만 빠진 경우다(실패 작업이 계정을 남겼거나 수동 정리). 새로 만들면

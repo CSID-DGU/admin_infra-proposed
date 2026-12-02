@@ -1,0 +1,123 @@
+#!/usr/bin/python3 -I
+"""Storage-side, non-recursive provisioning. Install root-owned on each storage host."""
+import ctypes
+import errno
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+
+# Optional root-owned file: one absolute export root per line, for site-specific exports.
+ROOTS_FILE = Path("/etc/decs/home-roots")
+DEFAULT_ROOTS = ("/294t/dcloud/share/user-share", "/volume1/share/user", "/volume1/share/user-share")
+FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+class OwnerConflict(ValueError):
+    pass
+
+
+def open_root(root):
+    fd = os.open("/", FLAGS)
+    try:
+        for component in root.parts[1:]:
+            child = os.open(component, FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def prepare(root_fd, name, uid, gid, profile, verify_only):
+    def existing():
+        info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+            raise OwnerConflict(f"{name}: expected directory owned by UID {uid}, observed UID {info.st_uid}")
+        return "existing"
+
+    try:
+        return existing()
+    except FileNotFoundError:
+        if verify_only:
+            raise
+
+    # Nobody can access the staged home before its final ownership and mode are set.
+    with tempfile.TemporaryDirectory(prefix=".decs-home-", dir=f"/proc/self/fd/{root_fd}") as tmp:
+        home = Path(tmp) / "home"
+        home.mkdir(mode=0o700)
+        if profile == "uidctl":
+            for leaf in (".jupyter", "decs_jupyter_lab", ".vnc"):
+                directory = home / leaf
+                directory.mkdir(mode=0o700)
+                os.chown(directory, uid, gid)
+            config = home / ".jupyter/jupyter_notebook_config.py"
+            config.touch(mode=0o600, exist_ok=False)
+            os.chown(config, uid, gid)
+        os.chown(home, uid, gid)
+        os.chmod(home, 0o711 if profile == "provi" else 0o750)
+        # Linux RENAME_NOREPLACE also protects an existing *empty* directory.
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.renameat2(-100, os.fsencode(home), root_fd, os.fsencode(name), 1) == 0:
+            return "created"
+        code = ctypes.get_errno()
+        if code != errno.EEXIST:
+            raise OSError(code, os.strerror(code))
+        return existing()
+
+
+def main(args):
+    if len(args) != 5:
+        raise ValueError("expected PROFILE ACTION HOME UID GID")
+    profile, action, raw, uid, gid = args
+    if profile not in {"provi", "uidctl"} or action not in {"ensure", "verify", "stat"}:
+        raise ValueError("unknown home operation")
+    path = Path(raw)
+    if not path.is_absolute() or str(path) != raw or ".." in path.parts:
+        raise ValueError("expected a canonical absolute path")
+    name_pattern = r"[a-z_][a-z0-9_-]{0,31}" if profile == "provi" else r"[A-Za-z_][A-Za-z0-9_.-]{0,63}"
+    if not re.fullmatch(name_pattern, path.name) or path.name.startswith("_g_"):
+        raise ValueError("invalid home name")
+    roots = DEFAULT_ROOTS
+    try:
+        with ROOTS_FILE.open() as config:
+            metadata = os.fstat(config.fileno())
+            if metadata.st_uid or metadata.st_mode & 0o022 or not stat.S_ISREG(metadata.st_mode):
+                raise PermissionError("unsafe roots configuration")
+            roots = config.read().splitlines()
+    except FileNotFoundError:
+        pass
+    if str(path.parent) not in roots:
+        raise ValueError("home is outside the configured storage roots")
+    root_fd = open_root(path.parent)
+    try:
+        root_info = os.fstat(root_fd)
+        if root_info.st_uid != 0 or root_info.st_mode & 0o022:
+            raise PermissionError("home root must be owned by root and writable only by its owner")
+        if action == "stat":
+            try:
+                info = os.stat(path.name, dir_fd=root_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return "missing"
+            if not stat.S_ISDIR(info.st_mode):
+                raise OwnerConflict(f"{path.name}: not a directory")
+            return f"present {info.st_uid} {info.st_gid}"
+        if not all(re.fullmatch(r"[0-9]{1,10}", value) and 0 < int(value) < 4294967295
+                   for value in (uid, gid)):
+            raise ValueError("invalid UID/GID")
+        return prepare(root_fd, path.name, int(uid), int(gid), profile, action == "verify")
+    finally:
+        os.close(root_fd)
+
+
+if __name__ == "__main__":
+    try:
+        print(main(sys.argv[1:]))
+    except OwnerConflict as exc:
+        print(exc)
+        sys.exit(10)
+    except (ValueError, OSError, AttributeError) as exc:
+        sys.exit(str(exc))

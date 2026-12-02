@@ -1267,17 +1267,13 @@ def _user_home_path(username: str) -> str:
 
 
 def _home_owner_uid(ssh, quoted_path: str):
-    """홈의 소유자 uid. 홈이 없으면 None.
-    있는데 소유자를 읽지 못하면 HomeOwnerUnknown 이다 — "없음"으로 치면 이미 있는 홈에 다른 uid 로
-    chown 하거나, 이 작업이 새로 만든 홈으로 알고 지울 수 있다.
-    상위 디렉터리가 755 라 홈이 700 이어도 조회는 된다."""
-    code, _ = _ssh_capture(ssh, f"test -e {quoted_path}")
-    if code != 0:
+    code, result = _ssh_capture(ssh, f"sudo -n /usr/local/sbin/decs-prepare-home provi stat {quoted_path} 0 0")
+    if code == 0 and result == "missing":
         return None
-    code, current = _ssh_capture(ssh, f"stat -c %u {quoted_path}")
-    if code != 0 or not current.isdigit():
-        raise HomeOwnerUnknown(f"cannot read owner of existing home {quoted_path}: exit {code} {current!r}")
-    return int(current)
+    fields = result.split()
+    if code == 0 and len(fields) == 3 and fields[0] == "present" and fields[1].isdigit() and fields[2].isdigit():
+        return int(fields[1])
+    raise HomeOwnerUnknown(f"cannot read home identity {quoted_path}: exit {code} {result!r}")
 
 
 def user_home_owner_uid(username: str):
@@ -1307,46 +1303,18 @@ def other_homes_owned_by(uid: int, username: str) -> list:
                   if owner == str(int(uid)) and posixpath.basename(path) != username)
 
 
-def create_user_home_directory(username: str, uid: int, gid: int) -> bool:
-    """홈을 만들고 소유권을 배정한다. 새로 만들었으면 True, 이 uid 소유로 이미 있었으면 False.
-    이미 있는 홈의 소유자가 배정하려는 uid 와 다르면 덮어쓰지 않고 HomeOwnerMismatch 로 멈춘다.
-
-    NAS 가 Kerberos 주체를 푸는 값이 계정 대장의 uid 와 다를 수 있다. 실제로 구 운영에서
-    넘어온 계정은 NAS 캐시에 옛 uid 가 남아 있어서, 대장이 준 새 uid 로 chown 하면
-    NAS 판정 기준으로는 소유자가 아닌 상태가 되어 사용자가 자기 홈을 통째로 잃는다
-    (2026-09-19 yoon6yo 사례: NAS 는 20016, 대장은 21000). 그 경우 Pod 는 Running 이고
-    sshd 도 뜨기 때문에 내부 점검으로는 드러나지 않는다.
-
-    NAS 가 쓰는 값은 NAS 에서 `id -u '<NAS_IDMAP_DOMAIN>\\<사용자명>'` 으로 확인한다.
-
-    홈은 711 이다. 다른 사용자는 목록을 볼 수 없고 지나가기만 할 수 있어서, 사용자가 홈 아래 폴더의 그룹을
-    팀 그룹으로 바꾸면(chgrp + chmod 2770) 그 팀원이 그룹 권한으로 들어온다. 그 밖의 파일은 컨테이너의
-    umask 007 이 others 권한을 빼 두므로 이름을 알아도 열리지 않는다(admin_infra_server container-images)."""
+def create_user_home_directory(username: str, uid: int, gid: int, *, must_exist=False) -> bool:
     path = _user_home_path(username)
-    quoted = shlex.quote(path)
-    app.logger.info(f"[NAS SSH] creating home dir {path} uid={uid} gid={gid}")
+    action = "verify" if must_exist else "ensure"
+    command = shlex.join(["sudo", "-n", "/usr/local/sbin/decs-prepare-home", "provi", action,
+                          path, str(int(uid)), str(int(gid))])
     with _nas_ssh_client() as ssh:
-        current = _home_owner_uid(ssh, quoted)
-        if current is not None and current != int(uid):
-            app.logger.error(
-                f"[NAS SSH] home owner mismatch {path}: nas={current} requested={uid}"
-            )
-            domain = _nas_idmap_domain()
-            raise HomeOwnerMismatch(
-                f"{username} 의 홈이 이미 uid {current} 소유인데 {uid} 로 배정하려 했습니다. "
-                f"덮어쓰면 이 사용자가 홈에 접근하지 못합니다. "
-                f"NAS 에서 id -u '{domain}\\{username}' 으로 실제 값을 확인한 뒤, "
-                f"계정 대장의 uid 를 그 값으로 맞추거나 홈을 옮기고 다시 시도하십시오."
-            )
-        try:
-            _ssh_run(ssh, f"sudo mkdir -p {quoted}")
-            _ssh_run(ssh, f"sudo chown {int(uid)}:{int(gid)} {quoted}")
-            _ssh_run(ssh, f"sudo chmod 711 {quoted}")
-        except Exception as e:
-            # 없던 홈을 만들다 끊겼으면 빈 홈이 남았을 수 있다 — 되돌림이 이 홈을 지울 수 있게 알린다.
-            e.home_created = current is None
-            raise
-    return current is None
+        code, result = _ssh_capture(ssh, command)
+    if code == 10:
+        raise HomeOwnerMismatch(f"{username}: {result}")
+    if code or result not in ({"existing"} if must_exist else {"existing", "created"}):
+        raise HomeOwnerUnknown(f"cannot {action} home {path}: exit {code} {result!r}")
+    return result == "created"
 
 
 NAS_GSS_FLUSH_COMMAND = "sudo -n /usr/local/sbin/decs-nfs-flush-gss"

@@ -244,6 +244,10 @@ def main() -> int:
     except ValueError:
         die("invalid quoting")
 
+    if (len(args) == 8 and args[:4] == ["sudo", "-n", "/usr/local/sbin/decs-prepare-home", "provi"]
+            and args[4] in {"ensure", "verify", "stat"} and all(ID_RE.fullmatch(i) for i in args[6:])):
+        mutation_name(args[5], root)
+        return run(args[2:])
     if len(args) == 3 and args[:2] == ["test", "-e"]:
         return 0 if checked_path(args[2], root, allow_root=True).exists() else 1
     if len(args) == 3 and args[:2] == ["test", "-d"]:

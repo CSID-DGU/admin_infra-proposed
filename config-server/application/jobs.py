@@ -358,6 +358,8 @@ def _job_ctx(kind, request_id, job):
         ctx.update(group_name=job.get("name"), group_requested_gid=job.get("gid"),
                    group_members=job.get("members") or [], group_names=job.get("groups") or [])
     if kind == "provision":
+        if job.get("home_must_exist"):
+            ctx["home_must_exist"] = True
         ctx["config_by_request"] = True
         if job.get("account"):
             ctx.update(name=job["username"], **job["account"])
@@ -518,6 +520,11 @@ def _compensate_provision(kind, job, ctx, done):
     try:
         for step in (_main.step_check_account_revocable, _main.step_delete_account, _main.step_remove_krb5):
             try:
+                if step is _main.step_delete_account and (
+                    ctx.get("home_reused") is not False or
+                    (_main.app.config.get("KRB5_REALM") and ctx.get("ad_principal_created") is not True)
+                ):
+                    return "held:IDENTITY_ORIGIN_UNCONFIRMED"
                 step(comp)
             except _main.StepFailed as e:
                 # 원장에 계정이 이미 없으면 되돌릴 목표에 도달한 것이다. 멈추면 뒤의 Kerberos 정리가 빠진다.

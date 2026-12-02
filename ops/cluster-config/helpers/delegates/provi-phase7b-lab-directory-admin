@@ -121,21 +121,48 @@ ensure_not_group_member() {
   fi
 }
 
+export_user_keytab() (
+  set -e
+  local dir
+  dir="$(mktemp -d)"
+  trap 'rm -rf -- "$dir"' EXIT
+  samba-tool domain exportkeytab "$dir/keytab" --principal="${USERNAME}@${REALM}" >/dev/null
+  if [[ "$ACTION" == prepare ]]; then printf '%s ' "$1"; fi
+  base64 -w0 "$dir/keytab"
+)
+
 case "$ACTION" in
-  create)
+  create|prepare)
     USERNAME="$ARG1"; UID_ARG="$ARG2"; GID_ARG="$ARG3"
     GROUPNAME="${USERNAME}_gid"
     [[ "$UID_ARG" =~ $VALID_ID_RE ]] || { echo "invalid uid" >&2; exit 1; }
     [[ "$GID_ARG" =~ $VALID_ID_RE ]] || { echo "invalid gid" >&2; exit 1; }
 
-    samba-tool group show "$GROUPNAME" >/dev/null 2>&1 || samba-tool group add "$GROUPNAME" >/dev/null
-    set_group_unix_attrs "$GROUPNAME" "$GID_ARG"
-
-    if ! samba-tool user show "$USERNAME" >/dev/null 2>&1; then
-      new_password="Krb$(date +%y%m%d)!$(tr -dc A-Za-z0-9 </dev/urandom | head -c 24)"
-      samba-tool user create "$USERNAME" "$new_password" >/dev/null
-      samba-tool user setexpiry "$USERNAME" --noexpiry >/dev/null 2>&1 || true
+    if user_info="$(samba-tool user show "$USERNAME" 2>/dev/null)"; then
+      existing_uid="$(awk '/^uidNumber:/ {print $2}' <<< "$user_info")"
+      existing_gid="$(awk '/^gidNumber:/ {print $2}' <<< "$user_info")"
+      if [[ "$existing_uid" != "$UID_ARG" || "$existing_gid" != "$GID_ARG" ]]; then
+        echo "existing AD identity does not match requested UID/GID: $USERNAME" >&2
+        exit 1
+      fi
+      export_user_keytab existing
+      exit 0
     fi
+
+    assert_gid_unused_by_others "$GROUPNAME" "$GID_ARG"
+    if group_info="$(samba-tool group show "$GROUPNAME" 2>/dev/null)"; then
+      [[ "$(awk '/^gidNumber:/ {print $2}' <<< "$group_info")" == "$GID_ARG" ]] || {
+        echo "existing AD group does not match requested GID: $GROUPNAME" >&2
+        exit 1
+      }
+    else
+      samba-tool group add "$GROUPNAME" >/dev/null
+      set_group_unix_attrs "$GROUPNAME" "$GID_ARG" strict
+    fi
+
+    new_password="Krb!$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+    samba-tool user create "$USERNAME" "$new_password" >/dev/null
+    samba-tool user setexpiry "$USERNAME" --noexpiry >/dev/null 2>&1 || true
 
     user_info="$(samba-tool user show "$USERNAME")"
     if ! grep -q '^uidNumber:' <<< "$user_info"; then
@@ -172,10 +199,7 @@ PY
     ensure_group_member "$GROUPNAME" "$USERNAME"
     samba-tool user setprimarygroup "$USERNAME" "$GROUPNAME" >/dev/null
 
-    tmp_keytab="$(mktemp)"
-    samba-tool domain exportkeytab "$tmp_keytab" --principal="${USERNAME}@${REALM}" >/dev/null
-    base64 -w0 "$tmp_keytab"
-    rm -f "$tmp_keytab"
+    export_user_keytab created
     ;;
   delete)
     USERNAME="$ARG1"
