@@ -34,7 +34,7 @@ def _raw(fixture):
 # exec 차단, 내부 API 토큰 검사 끔). 여기서 빠지면 가상 계층이 실제 DB·클러스터에 닿으려다 실패한다 — #198 원장 잠금이 빠져
 # harness 시험 8개가 DB_HOST 로 깨진 채 남아 있었다. lease_env 는 아래 lease 로 따로 건다.
 # pod_nfs_node: Kerberos 를 쓰면 사용자 Pod 는 항상 Pod 별 독립 NFS client 를 쓰므로, 빠지면 Pod 생성이 노드에 nfs-attach 를 보내려다 실패한다.
-_TARGET_AUTOUSE = ("api_auth_off", "local_ledger_lock", "pod_group_sync", "pod_group_remove", "pod_password_sync",
+_TARGET_AUTOUSE = ("provision_journal", "api_auth_off", "local_ledger_lock", "pod_group_sync", "pod_group_remove", "pod_password_sync",
                    "pod_nfs_node")
 
 

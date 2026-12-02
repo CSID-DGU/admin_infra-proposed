@@ -113,3 +113,28 @@ def load_job_result(action, request_id):
     except Exception:
         return None
     return json.loads(raw) if raw else None
+
+
+def update_approval_input(action, request_id, token, state, result=None):
+    """Mutate only this generation, including when a late worker finishes."""
+    key = _job_key(action, request_id)
+    with r.pipeline() as pipe:
+        while True:
+            try:
+                pipe.watch(key)
+                raw = pipe.get(key)
+                stored = json.loads(raw) if raw else {}
+                if (stored.get("job") or {}).get("approval_token") != token:
+                    return False
+                pipe.multi()
+                if state == "delete":
+                    pipe.delete(key)
+                else:
+                    stored["state"] = state
+                    if state == "done":
+                        stored["result"] = result
+                    pipe.set(key, json.dumps(stored))
+                pipe.execute()
+                return True
+            except redis.WatchError:
+                continue

@@ -449,6 +449,7 @@ def _finish_job(kind, request_id, username, phase, error_code=None, error_detail
                 _main.set_pod_creation_status(request_id, "failed", error_code or "작업 실패")
         except Exception:
             _main.app.logger.warning("[JOB] pod status update failed", exc_info=True)
+    result = None
     if phase == Phase.SUCCESS:
         if kind == "provision" and (ctx.get("uid") is None or ctx.get("gid") is None):
             # 계정을 재사용한 작업도 원장의 UID 를 실어 준다 — admin_be 가 계정 기록이 빠진 사용자를
@@ -500,7 +501,9 @@ def _finish_job(kind, request_id, username, phase, error_code=None, error_detail
             except Exception:
                 _main.app.logger.warning("[JOB] pod status update failed", exc_info=True)
     _record_job_result(kind, request_id, username, {
-        "phase": phase.value, "error_code": error_code, "error_detail": error_detail,
+        "phase": phase.value, "error_code": error_code, "error_detail": error_detail, "resources": result if kind == "provision" else None,
+        "approval_token": ctx.get("approval_token"),
+        "approval_retry_safe": phase == Phase.FAIL and bool(ctx.get("approval_retry_safe")),
         "pod_name": ctx.get("pod_name"), "node_name": ctx.get("node") or ctx.get("pod_node_name"),
     })
 
@@ -509,20 +512,32 @@ def _record_job_result(kind, request_id, username, result):
     남겨 다음 바퀴에 결과 행만 다시 기록한다. 입력부터 지우면 제어기가 그 작업을 입력 없는 작업으로 보고
     실패로 기록해, 실제로 성공한 작업이 실패로 남는다."""
     action = JOB_ACTIONS[kind]
+    terminal = {}
+    if kind == "provision" and result.get("resources") is not None:
+        terminal["result"] = result["resources"]
+    if result.get("approval_retry_safe"):
+        terminal["approval_retry_safe"] = True
     try:
         _main.log_operation(request_id=request_id, username=username, action=action,
                       pod_name=result.get("pod_name"), node_name=result.get("node_name"),
                       phase=Phase(result["phase"]), error_code=result.get("error_code"),
-                      error_detail=result.get("error_detail"), raise_errors=True)
+                      error_detail=result.get("error_detail"), raise_errors=True,
+                      target_state=json.dumps(terminal, ensure_ascii=False) if terminal else None)
     except Exception:
         _main.app.logger.exception(f"[JOB] result row write failed, will retry: {kind} request_id={request_id}")
         try:
-            _main.mark_job_done(action.value, request_id, result)
+            if result.get("approval_token"):
+                _main.update_approval_input(action.value, request_id, result["approval_token"], "done", result)
+            else:
+                _main.mark_job_done(action.value, request_id, result)
         except Exception:
             _main.app.logger.exception("[JOB] job result save failed")
         return
     try:
-        _main.delete_job_input(action.value, request_id)
+        if result.get("approval_token"):
+            _main.update_approval_input(action.value, request_id, result["approval_token"], "delete")
+        else:
+            _main.delete_job_input(action.value, request_id)
     except Exception:
         _main.app.logger.warning("[JOB] job input delete failed", exc_info=True)
 
@@ -618,16 +633,33 @@ def _run_job(kind, request_id, username, job_id=None):
                     "job input not found in Redis")
         _release_lease(job_id)
         return
+    approval_token = (stored.get("job") or {}).get("approval_token")
+    if approval_token and job_id is not None:
+        try:
+            matches = _main.is_open_approval(job_id, approval_token)
+        except Exception:
+            _main.app.logger.exception("[JOB] cannot verify approval generation")
+            _release_lease(job_id)
+            return
+        if not matches:
+            _release_lease(job_id)
+            return
     if stored.get("state") == "done":
         # 지난번에 끝났지만 결과 행 기록이 실패한 작업 — 단계는 다시 돌리지 않고 결과 행만 기록한다.
         _record_job_result(kind, request_id, username, stored["result"])
         _release_lease(job_id)
         return
-    _main.mark_job_running(action.value, request_id)
+    if approval_token:
+        if not _main.update_approval_input(action.value, request_id, approval_token, "running"):
+            _release_lease(job_id)
+            return
+    else:
+        _main.mark_job_running(action.value, request_id)
 
     job = stored["job"]
     ctx = _job_ctx(kind, request_id, job)
     ctx.update(saved)
+    ctx["approval_token"] = job.get("approval_token")
     done = list(done)
     if done and _is_baseline():
         _interrupt_baseline_job(kind, request_id, username, job, ctx, done)
@@ -702,6 +734,8 @@ def _run_job(kind, request_id, username, job_id=None):
         _main.app.logger.warning(f"[JOB] lease lost {kind} request_id={request_id} — 새 소유자가 이어간다")
         return
     except _StepDegraded as e:
+        ctx["approval_retry_safe"] = (bool(job.get("approval_identity")) and not e.unknowable and not done and
+                                      not ctx.get("account_write_started") and e.step_name == "step_verify_legacy_identity")
         cause = e.cause
         body = cause.body if isinstance(cause, _main.StepFailed) else {"error": str(cause)}
         # 판정 불능·재시도 소진 — 자원을 임의로 되돌리지 않고 근거를 남겨 관리자에게 넘긴다.
@@ -713,6 +747,8 @@ def _run_job(kind, request_id, username, job_id=None):
         return
     except _main.StepFailed as e:
         code = e.body.get("error") if isinstance(e.body, dict) else None
+        ctx["approval_retry_safe"] = (bool(job.get("approval_identity")) and not e.unknown and not done and
+                                      not ctx.get("account_write_started") and name == "step_verify_legacy_identity")
         detail = {"error": e.body, "compensation": _compensate_provision(kind, job, ctx, done)}
         if e.unknown:
             detail["unknown"] = True

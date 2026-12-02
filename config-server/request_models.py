@@ -140,6 +140,8 @@ class ProvisionAccount(RequestBody):
 
 
 class ProvisionRequest(RequestBody):
+    retry_after_job_id: Optional[int] = Field(default=None, strict=True, ge=1, le=2**63 - 1,
+        description="관리자의 명시 재승인. 쓰기 전 실패가 확인된 직전 기존 홈 승인 작업 번호.")
     account_must_exist: bool = Field(default=False, description="기존 대장 계정의 동일한 UID/GID가 없으면 중단한다.")
     home_must_exist: bool = Field(default=False, description="기존 NAS 홈 연결. 홈이 없으면 생성을 중단한다.")
     request_id: str = Field(description="admin_be 신청 번호(양의 정수)", examples=["4821"])
