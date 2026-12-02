@@ -44,11 +44,14 @@ def locked_provision_start(cluster, request_id):
             cur.execute("SELECT GET_LOCK(%s, 10)", (name,))
             if cur.fetchone() != (1,):
                 raise TimeoutError("provision admission lock unavailable")
-            cur.execute("SELECT id, target_state FROM operation_log WHERE request_id=%s "
-                        "AND action='PROVISION' AND phase='START' AND job_id=id ORDER BY id DESC LIMIT 1",
+            cur.execute("SELECT s.id, s.target_state, e.phase, e.target_state FROM operation_log s "
+                        "LEFT JOIN operation_log e ON e.id=(SELECT MAX(id) FROM operation_log "
+                        "WHERE job_id=s.id AND action='PROVISION' AND phase IN ('SUCCESS','FAIL','UNKNOWN')) "
+                        "WHERE s.request_id=%s "
+                        "AND s.action='PROVISION' AND s.phase='START' AND s.job_id=s.id ORDER BY s.id DESC LIMIT 1",
                         (str(request_id),))
             row = cur.fetchone()
-        yield conn, (row[0], document(row[1])) if row else None
+        yield conn, (row[0], document(row[1]), row[2], document(row[3])) if row else None
     finally:
         conn.close()  # Closes the transaction and releases its named lock.
 
@@ -61,3 +64,18 @@ def prior_approval(target):
     return bool(target.get("legacy_identity") or (target.get("home_must_exist") and
                 (target.get("adopted_gid") is not None or
                  (target.get("account") or {}).get("expected_gid") is not None)))
+
+
+def is_open_approval(job_id, token):
+    """A stale controller iteration must never consume a different generation's Redis input."""
+    conn = get_log_db_connection(connect_timeout=5, read_timeout=10)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT s.target_state FROM operation_log s WHERE s.id=%s AND s.id=s.job_id "
+                        "AND s.action='PROVISION' AND s.phase='START' AND NOT EXISTS (SELECT 1 FROM operation_log e "
+                        "WHERE e.job_id=s.id AND e.action=s.action AND e.phase IN ('SUCCESS','FAIL','UNKNOWN'))",
+                        (job_id,))
+            row = cur.fetchone()
+        return bool(row and document(row[0]).get("approval_token") == token)
+    finally:
+        conn.close()

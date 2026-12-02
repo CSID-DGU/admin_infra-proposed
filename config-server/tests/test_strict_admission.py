@@ -18,8 +18,22 @@ def trial(env, monkeypatch):
         row = env.db.execute("SELECT id,target_state FROM operation_log WHERE request_id=? "
                              "AND action='PROVISION' AND phase='START' AND job_id=id ORDER BY id DESC LIMIT 1",
                              (str(request_id),)).fetchone()
-        yield None, (row[0], provision_admission.document(row[1])) if row else None
+        terminal = env.db.execute("SELECT phase,target_state FROM operation_log WHERE job_id=? "
+                                  "AND action='PROVISION' AND phase IN ('SUCCESS','FAIL','UNKNOWN') ORDER BY id DESC LIMIT 1",
+                                  (row[0],)).fetchone() if row else None
+        yield None, (row[0], provision_admission.document(row[1]), terminal[0] if terminal else None,
+                     provision_admission.document(terminal[1]) if terminal else {}) if row else None
     monkeypatch.setattr(main, "locked_provision_start", guard)
+    def retire(action, rid, token, state, result=None):
+        key = (action, rid)
+        if (env.redis.get(key, {}).get("job") or {}).get("approval_token") == token:
+            if state == "delete":
+                env.redis.pop(key)
+            else:
+                env.redis[key].update(state=state, result=result)
+            return 1
+        return 0
+    monkeypatch.setattr(main, "update_approval_input", retire)
     body = {"request_id": "702", "username": "strict-user", "home_must_exist": True,
             "account": {"expected_uid": 53004, "expected_gid": 53003,
                         "primary_group_name": "strict-group", "passwd_base64": "c2FtcGxl"}}
@@ -127,3 +141,45 @@ def test_ambiguous_old_success_cache_is_not_assigned_to_another_job(trial):
     env.job_results[("PROVISION","703")] = {"pod_name":"unknown-generation"}
     result = env.api.get("/operations/provision/703").get_json()
     assert result["phase"] == "SUCCESS" and result["result"] is None
+
+
+def test_only_explicit_retry_after_proven_unmodified_failure_can_correct_ids(trial):
+    env, body = trial
+    rid = body["request_id"]
+    first = submit(env, body).get_json()["job_id"]
+    old_job = deepcopy(env.redis[("PROVISION", rid)])
+    corrected = deepcopy(body)
+    corrected["account"]["expected_uid"] = 53100
+    assert submit(env, dict(corrected, retry_after_job_id=first)).status_code == 409
+    token = current_job_id.set(first)
+    try:
+        with main.app.app_context():
+            main._finish_job("provision", rid, body["username"], main.Phase.FAIL, "HOME_OWNER_MISMATCH",
+                             ctx={"approval_token":old_job["job"]["approval_token"], "approval_retry_safe":True})
+    finally:
+        current_job_id.reset(token)
+    assert env.api.get("/operations/provision/"+rid).json["approval_retry_safe"] is True
+    assert submit(env, corrected).status_code == 409
+    assert submit(env, dict(corrected, username="another", retry_after_job_id=first)).status_code == 409
+    # A delayed old completion must never erase the new work.
+    env.redis[("PROVISION",rid)] = old_job
+    retry = dict(corrected, retry_after_job_id=first)
+    second = submit(env, retry)
+    assert second.status_code == 202 and second.json["job_id"] != first
+    assert submit(env, retry).json["job_id"] == second.json["job_id"]
+    assert main.update_approval_input("PROVISION",rid,old_job["job"]["approval_token"],"delete") == 0
+    assert env.redis[("PROVISION",rid)]["job"]["retry_after_job_id"] == first
+    assert submit(env, body).status_code == 409
+    assert env.api.get("/operations/provision/"+rid).json["retry_after_job_id"] == first
+
+
+def test_invalid_retry_groups_and_unavailable_journal_have_identified_errors(trial, monkeypatch):
+    env, body = trial
+    assert submit(env, dict(body, retry_after_job_id=12), False).json["error"] == "INVALID_APPROVAL_RETRY"
+    bad = deepcopy(body)
+    bad["supplementary_groups"] = [{"name":"team", "gid":60000}, {"name":"team","gid":60001}]
+    assert submit(env, bad).json["error"] == "CONFLICTING_GROUPS"
+    def unavailable(*a): raise TimeoutError()
+    monkeypatch.setattr(main, "locked_provision_start", unavailable)
+    response = submit(env, body)
+    assert response.status_code == 503 and response.json["error"] == "APPROVAL_STORE_UNAVAILABLE"

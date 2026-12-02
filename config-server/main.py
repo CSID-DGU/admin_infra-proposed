@@ -1,4 +1,5 @@
 from flask import Flask, request, jsonify, Blueprint, g
+from uuid import uuid4
 import fcntl
 import re
 import time
@@ -1680,7 +1681,8 @@ def _now_ms():
     return int(time.time() * 1000)
 
 
-from adapters.provision_admission import approval_identity, document, locked_provision_start, prior_approval
+from adapters.pod_status import update_approval_input
+from adapters.provision_admission import approval_identity, document, is_open_approval, locked_provision_start, prior_approval
 
 
 def _approval_conflict():
@@ -1696,8 +1698,10 @@ def _register_job(kind, request_id, username, job):
     action = JOB_ACTIONS[kind]
     key = job_key(kind, request_id)
     identity = getattr(g, "provision_approval", None) if kind == "provision" else None
-    if identity:
+    if identity and not getattr(g, "repair_strict_input", False):
         job["approval_identity"] = identity
+        job["approval_token"] = uuid4().hex
+        job["retry_after_job_id"] = g.provision_retry_after
     try:
         if not getattr(g, "repair_strict_input", False) and not save_job_input(action.value, key, job):
             return jsonify(infra_error(
@@ -1790,6 +1794,8 @@ def register_provision(body: ProvisionRequest):
       409: {description: 같은 신청의 생성 작업이 아직 끝나지 않음}
     """
     strict = request.path.endswith("/existing-home")
+    if body.retry_after_job_id is not None and not strict:
+        return jsonify(infra_error("PROVISION", "INVALID_APPROVAL_RETRY", "retry requires existing-home")), 400
     if strict and not (body.home_must_exist and body.account and body.account.expected_uid is not None
                        and body.account.expected_gid is not None):
         return jsonify(infra_error("PROVISION", "EXISTING_IDENTITY_REQUIRED",
@@ -1802,23 +1808,33 @@ def register_provision(body: ProvisionRequest):
         with locked_provision_start(CLUSTER_ID, body.request_id) as (connection, previous):
             g.provision_connection = connection
             g.provision_approval = identity
+            retry_after = g.provision_retry_after = body.retry_after_job_id
             if previous:
-                job_id, target = previous
+                job_id, target, phase, outcome = previous
                 if strict or prior_approval(target):
-                    if identity is not None and target.get("approval_identity") == identity:
+                    prior = target.get("approval_identity")
+                    if strict and identity == prior and retry_after == target.get("retry_after_job_id"):
                         return _accepted_job(body.request_id, job_id)
-                    return _approval_conflict()
-            else:
-                # An admission process can die after SET NX but before START.
-                # No worker can discover that input. Only its original caller
-                # may publish it and ordinary approval cannot alter its account.
+                    if not (strict and prior and retry_after == job_id and phase == "FAIL" and
+                            outcome.get("approval_retry_safe") is True and prior["username"] == body.username):
+                        return _approval_conflict()
+            elif retry_after is not None:
+                return _approval_conflict()
+            if previous is None or retry_after is not None:
+                # A dead writer may have left a queued input without a START.
+                # An old worker can also die after its terminal SQL commit.
                 pending = load_job_input(Action.PROVISION.value, body.request_id) or {}
                 queued = pending.get("job") or {}
                 if pending and (strict or prior_approval(queued)):
-                    if not strict or queued.get("approval_identity") != identity or pending.get("state") != "queued":
+                    if (retry_after is not None and previous and target.get("approval_token")
+                            and queued.get("approval_token") == target["approval_token"]):
+                        update_approval_input(Action.PROVISION.value, body.request_id, target["approval_token"], "delete")
+                    elif (strict and queued.get("approval_identity") == identity and
+                          queued.get("retry_after_job_id") == retry_after and pending.get("state") == "queued"):
+                        g.repair_strict_input = True
+                        return _register_job("provision", body.request_id, body.username, queued)
+                    else:
                         return _approval_conflict()
-                    g.repair_strict_input = True
-                    return _register_job("provision", body.request_id, body.username, queued)
             return _register_provision_input(body)
     except (pymysql.MySQLError, RedisError, TimeoutError, ValueError, OSError):
         app.logger.exception("[JOB] provision admission lookup failed")
@@ -2173,21 +2189,30 @@ def get_job_result(kind, request_id):
     conn = get_log_db_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT op.phase, op.error_code, op.created_at, op.job_id, op.username, op.target_state, origin.target_state "
-                "FROM operation_log op LEFT JOIN operation_log origin ON origin.id=op.job_id "
-                "WHERE op.request_id=%s AND op.action=%s ORDER BY op.id DESC LIMIT 1",
-                (str(key), action.value),
-            )
+            if kind == "provision":
+                query = ("SELECT op.phase, op.error_code, op.created_at, op.job_id, op.username, "
+                         "op.target_state, origin.target_state FROM operation_log op "
+                         "LEFT JOIN operation_log origin ON origin.id=op.job_id "
+                         "WHERE op.request_id=%s AND op.action=%s ORDER BY op.id DESC LIMIT 1")
+            else:
+                query = ("SELECT phase, error_code, created_at, job_id FROM operation_log "
+                         "WHERE request_id=%s AND action=%s ORDER BY id DESC LIMIT 1")
+            cur.execute(query, (str(key), action.value))
             row = cur.fetchone()
     finally:
         conn.close()
     if row is None:
         return jsonify({"request_id": request_id, "kind": kind, "phase": "none"}), 200
+    if kind != "provision":
+        phase, error_code, created_at, job_id = row
+        return jsonify({"request_id": request_id, "kind": kind, "job_id": job_id, "phase": phase,
+                        "error_code": error_code, "updated_at": str(created_at),
+                        "result": load_job_result(action.value, key)}), 200
     phase, error_code, created_at, job_id, username, terminal, origin = row
     result = None
+    stored = document(terminal)
+    receipt = document(origin)
     if phase == Phase.SUCCESS.value:
-        stored = document(terminal)
         if "result" in stored:
             result = stored["result"]
         else:
@@ -2207,7 +2232,9 @@ def get_job_result(kind, request_id):
                     conn.close()
     return jsonify({"request_id": request_id, "kind": kind, "job_id": job_id, "username": username, "phase": phase,
                     "error_code": error_code, "updated_at": str(created_at),
-                    "approval_identity": document(origin).get("approval_identity"), "result": result}), 200
+                    "approval_identity": receipt.get("approval_identity"), "retry_after_job_id": receipt.get("retry_after_job_id"),
+                    "approval_retry_safe": phase == "FAIL" and stored.get("approval_retry_safe") is True,
+                    "result": result}), 200
 
 
 # 한 신청에서 돌려줄 최근 작업 수. 재승인·재회수가 반복돼도 응답이 커지지 않게 한다.
