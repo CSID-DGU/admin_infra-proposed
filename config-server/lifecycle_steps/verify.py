@@ -14,6 +14,7 @@
 """
 import json
 import os
+import shlex
 import socket
 import time
 
@@ -161,13 +162,19 @@ def step_verify_uid(ctx):
 def step_verify_home_io(ctx):
     """② 사용자 권한으로 홈에 쓰기/읽기 왕복 + 홈이 NFS 마운트인지(silent split 검출)."""
     def check(ctx):
-        u, token = ctx["username"], f".verify-{ctx['request_id']}"
+        u = ctx["username"]
+        # mktemp creates a private file exclusively, including when two probes run together.
+        roundtrip_script = """file=$(mktemp -- "$HOME/.provi-verify.XXXXXXXXXX") || exit 1
+trap 'rm -f -- "$file" || exit 1' EXIT
+trap 'exit 1' HUP INT TERM
+echo ok > "$file" && cat -- "$file"
+"""
         # 소유권도 함께 관측한다 — sec=krb5 마운트에서 티켓이 없으면 NFS 클라이언트가 모든 파일을
         # nobody(65534)로 매핑하고 쓰기를 거부한다. 그 경우 "권한 문제"가 아니라 인증 문제다.
         # 구분자로 자른다 — 내용(첫 토큰에 "/"나 ":" 포함)으로 df 줄을 찾으면, stderr가 stdout에
         # 섞여 오는 _sh 특성상 "su: warning: ..." 같은 stderr 줄이 콜론 때문에 df 줄로 오인된다.
         # __SU=$?로 rm 실패(잔재가 쌓이는 사고)도 왕복 실패로 잡는다.
-        cmd = (f"su -s /bin/sh {u} -c 'echo ok > ~/{token} && cat ~/{token} && rm ~/{token}'"
+        cmd = (f"su -s /bin/sh {u} -c {shlex.quote(roundtrip_script)}"
                f"; echo __SU=$?; echo __DF; df -P /home/{u} | tail -1; echo __OWNER; stat -c %u /home/{u}")
         out, rc = _sh(ctx["pod_name"], cmd)
         head, _, rest = out.partition("__DF")
