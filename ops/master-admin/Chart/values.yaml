@@ -158,6 +158,8 @@ networkPolicy:
   # ranges cover the LAB management node after egress SNAT and the LAB Pod
   # CIDR when source addresses are preserved. LAB5/LAB10 host addresses are
   # not admitted.
+  # The FARM controller reaches the NodePort through the management node SNAT.
+  allowFarmConfigCallback: false
   backendLabIngress:
     enabled: false
     cidrs:

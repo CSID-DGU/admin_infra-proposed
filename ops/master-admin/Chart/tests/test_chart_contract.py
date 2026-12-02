@@ -294,7 +294,7 @@ def test_release_contract_records_both_readonly_credential_switches():
 
 
 def test_active_lab_backend_nodeport_is_exact_and_source_restricted():
-    objects = rendered_objects(
+    options = (
         "--set-string", "dataMode=ACTIVE",
         "--set-string", "runtimeMode=ACTIVE",
         "--set", "activation.confirmSingleWriter=true",
@@ -305,7 +305,7 @@ def test_active_lab_backend_nodeport_is_exact_and_source_restricted():
         "--set-string", "adminBackend.service.externalTrafficPolicy=Local",
         "--set", "networkPolicy.backendLabIngress.enabled=true",
     )
-    indexed = by_kind_name(objects)
+    indexed = by_kind_name(rendered_objects(*options))
     service = indexed[("Service", "master-admin-backend")]
     assert service["spec"]["type"] == "NodePort"
     assert service["spec"]["externalTrafficPolicy"] == "Local"
@@ -321,6 +321,17 @@ def test_active_lab_backend_nodeport_is_exact_and_source_restricted():
     ]
     assert len(lab_rules) == 1
     assert lab_rules[0]["ports"] == [{"protocol": "TCP", "port": 8080}]
+
+    farm_rule = {"from": [{"ipBlock": {"cidr": "192.168.2.198/32"}}], "ports": [{"protocol": "TCP", "port": 8080}]}
+    assert farm_rule not in policy["spec"]["ingress"]
+    enabled = by_kind_name(rendered_objects(*options, "--set", "networkPolicy.allowFarmConfigCallback=true"))
+    assert enabled[("NetworkPolicy", "master-admin-backend")]["spec"]["ingress"] == [*policy["spec"]["ingress"], farm_rule]
+
+
+def test_farm_callback_is_rejected_without_active_nodeport():
+    result = helm_template("--set", "networkPolicy.allowFarmConfigCallback=true", check=False)
+    assert result.returncode != 0
+    assert "FARM callback ingress requires" in result.stderr
 
 
 def test_lab_backend_nodeport_is_rejected_outside_active():
