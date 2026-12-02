@@ -101,12 +101,17 @@ def test_strict_registration_validates_and_reuses_exact_pair_without_password_ch
     url = "/operations/provision/existing-home"
     assert api.post(url, json=data).status_code == 202
     assert registered[0]["adopted_gid"] == 54999 and "account" not in registered[0]
+    from application import jobs
+    assert jobs._job_steps("provision", registered[0])[0] is main.step_restore_missing_home
     assert _shadow_hash() == OLD_HASH
     for field, value in (("expected_gid", 55001), ("primary_group_name", "wrong")):
         bad = {**data, "account": {**data["account"], field: value}}
         response = api.post(url, json=bad)
         assert response.status_code == 409 and response.get_json()["error"] == "EXISTING_IDENTITY_MISMATCH"
     assert api.post(url, json={**data, "username": "noentry"}).status_code == 409
+    with main.app.app_context():
+        main.write_passwd_lines(main.read_passwd_lines() + ["other:x:55000:54789::/home/other:/bin/bash"])
+    assert api.post(url, json=data).status_code == 409
     assert len(registered) == 1 and _shadow_hash() == OLD_HASH
 
 

@@ -1706,13 +1706,15 @@ def _adoptable_account_uid(username: str, expected_uid, expected_gid=None):
     UID 가 다르면 같은 이름을 쓰던 다른 사람의 계정일 수 있어 이어받지 않는다(새로 만들려다 막힌다)."""
     if expected_uid is None:
         return None
-    for line in read_passwd_lines():
-        rec = parse_passwd_line(line)
-        if rec and rec["name"] == username:
-            if expected_gid is not None and (rec["uid"], rec["gid"]) != (expected_uid, expected_gid):
-                raise ValueError("existing ledger UID/GID differs from requested identity")
-            return rec["uid"] if rec["uid"] == expected_uid else None
-    return None
+    users = [u for line in read_passwd_lines() if (u := parse_passwd_line(line))]
+    named = [u for u in users if u["name"] == username]
+    if not named:
+        return None
+    if expected_gid is not None:
+        if (len(named) != 1 or (named[0]["uid"], named[0]["gid"]) != (expected_uid, expected_gid)
+                or any(u["name"] != username and u["uid"] == expected_uid for u in users)):
+            raise ValueError("existing ledger UID/GID differs from requested identity or UID is ambiguous")
+    return expected_uid if named[0]["uid"] == expected_uid else None
 
 
 def _username_group_conflict(username: str) -> Optional[str]:
@@ -1784,9 +1786,9 @@ def register_provision(body: ProvisionRequest):
         # admin_be 의 계정 기록만 빠진 경우다(실패 작업이 계정을 남겼거나 수동 정리). 새로 만들면
         # USER_ALREADY_EXISTS 로 막히므로, 이 사용자가 쓰던 바로 그 계정이면 재사용 경로로 돌린다.
         if account.expected_gid is not None:
-            if account.primary_group_name and not any(
-                    (g := parse_group_line(line)) and g["gid"] == account.expected_gid and g["name"] == account.primary_group_name
-                    for line in read_group_lines()):
+            groups_by_gid = [g["name"] for line in read_group_lines()
+                             if (g := parse_group_line(line)) and g["gid"] == account.expected_gid]
+            if len(groups_by_gid) != 1 or (account.primary_group_name and groups_by_gid != [account.primary_group_name]):
                 return jsonify(infra_error("PROVISION", "EXISTING_IDENTITY_MISMATCH", "existing primary group differs")), 409
             job["adopted_gid"] = account.expected_gid
         elif not body.home_must_exist:

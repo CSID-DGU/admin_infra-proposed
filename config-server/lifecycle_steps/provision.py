@@ -1590,6 +1590,8 @@ def _returning_owner_uid(ctx):
     그 값만 믿지 않고 홈 소유자로 한 번 더 확인해, 기록이 틀려도 남의 홈을 넘겨받지 않게 한다.
     홈이 없으면 지킬 데이터가 없으므로 새 번호를 준다."""
     candidates = [int(c) for c in (ctx.get("uid"), ctx.get("expected_uid")) if c is not None]
+    if ctx.get("expected_gid") is not None:
+        candidates = [ctx["expected_uid"]]
     if not candidates:
         if ctx.get("home_must_exist"):
             raise _main.StepFailed(_main.infra_error("CREATE_ACCOUNT", "EXPECTED_UID_REQUIRED",

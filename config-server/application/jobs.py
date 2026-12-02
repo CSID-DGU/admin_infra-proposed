@@ -166,6 +166,8 @@ def _judge_interrupted_account(ctx):
                 _main.app.logger.warning(
                     f"[JOB] 쓰기 시작 표시 uid {marker}와 다른 uid {entry['uid']}의 계정 {name} — 다른 신청이 만든 계정, 건드리지 않음")
                 return False
+            if ctx.get("expected_gid") is not None and entry["gid"] != ctx["expected_gid"]:
+                raise _StepDegraded("step_create_account", "EXISTING_IDENTITY_MISMATCH", "primary GID changed", unknowable=True)
             missing = _account_missing_parts(ctx, entry)
             if missing:
                 # 이 작업이 쓰다 만 계정이다. 치우고 처음부터 다시 쓴다. 앞선 시도의 uid를 후보로 두어, 그 번호의
@@ -324,6 +326,9 @@ def _job_steps(kind, job):
         if any(sg.get("gid") is None for sg in supp_groups):
             # gid 없이 온 새 공유 그룹이 있다 — 뒤의 단계가 모두 gid 를 쓰므로 맨 앞에서 정한다.
             steps = [_main.step_resolve_new_groups] + steps
+        if job.get("adopted_gid") is not None:
+            # Verify the reused ledger identity and its home before any group changes.
+            steps = [_main.step_restore_missing_home] + [step for step in steps if step is not _main.step_restore_missing_home]
         if _main.VERIFY_MODE == "full":
             # 다섯 시험을 모두 통과해야 작업 SUCCESS 행이 남는다 — 통과 전엔 완료로 기록되지 않는다.
             steps = steps + verify.VERIFY_ACCESS_STEPS
