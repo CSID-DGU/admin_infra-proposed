@@ -122,3 +122,26 @@ def test_corrupt_record_stops_allocation(etc, group_job):
     r = group_job("create", **{"name": "teamx"})
     assert r.phase == "FAIL" and r.error == "ISSUED_ID_RECORD_FAILED"
     assert "teamx" not in _gids()
+
+
+@pytest.mark.parametrize("occupied", ["", "group", "other_primary", "missing_home", "foreign_home"])
+def test_register_legacy_numeric_pair_preserves_private_gid_and_rejects_collisions(etc, logs, monkeypatch, occupied):
+    etc(passwd=["other:x:30008:30005::/home/other:/bin/bash"] if occupied == "other_primary" else [],
+        group=["othergroup:x:30005:"] if occupied == "group" else [])
+    old_pw, old_groups = main.read_passwd_lines(), main.read_group_lines()
+    monkeypatch.setattr(main, "user_home_owner_uid", lambda _name: {"missing_home": None, "foreign_home": 30099}.get(occupied, 30006))
+    monkeypatch.setattr(main, "other_homes_owned_by", lambda *_: [])
+    ctx = {"request_id": "15", "name": "newbie", "pg_name": "primary", "expected_gid": 30005,
+           "expected_uid": 30006, "home_must_exist": True, "supp_groups": [], "gecos": "", "plaintext_pw": "test"}
+    if occupied:
+        with pytest.raises(main.StepFailed) as caught:
+            provision.step_create_account(ctx)
+        expected = "EXPECTED_GID_CONFLICT" if occupied in ("group", "other_primary") else "HOME_OWNER_MISMATCH"
+        assert caught.value.body["error"] == expected
+        assert main.read_passwd_lines() == old_pw
+        assert main.read_group_lines() == old_groups
+        return
+    provision.step_create_account(ctx)
+    assert (ctx["uid"], ctx["gid"]) == (30006, 30005)
+    assert _gids()["primary"] == 30005
+    assert main.read_issued_id_max("uid") == 30006

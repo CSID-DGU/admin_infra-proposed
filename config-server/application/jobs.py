@@ -358,6 +358,8 @@ def _job_ctx(kind, request_id, job):
         ctx.update(group_name=job.get("name"), group_requested_gid=job.get("gid"),
                    group_members=job.get("members") or [], group_names=job.get("groups") or [])
     if kind == "provision":
+        if job.get("adopted_gid") is not None:
+            ctx["expected_identity"] = (job["adopted_uid"], job["adopted_gid"])
         if job.get("home_must_exist"):
             ctx["home_must_exist"] = True
         ctx["config_by_request"] = True

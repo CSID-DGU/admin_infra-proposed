@@ -89,3 +89,51 @@ def test_result_fills_gid_when_only_uid_was_set(etc, monkeypatch):
     with main.app.app_context():
         jobs._finish_job("provision", "42", "alice", main.Phase.SUCCESS, ctx=ctx)
     assert saved[0]["uid"] == 55000 and saved[0]["gid"] == 55000
+
+
+def test_strict_registration_validates_and_reuses_exact_pair_without_password_change(etc, api, registered, monkeypatch):
+    monkeypatch.setattr(main, "CLUSTER_ID", "LAB")
+    with main.app.app_context():
+        main.write_passwd_lines([l.replace("alice:x:55000:55000:", "alice:x:55000:54999:") for l in main.read_passwd_lines()])
+        main.write_group_lines(main.read_group_lines() + ["labprimary:x:54999:"])
+    data = dict(_body(55000), home_must_exist=True, account_must_exist=True)
+    data["account"].update(expected_gid=54999, primary_group_name="labprimary")
+    url = "/operations/provision/existing-home"
+    assert api.post(url, json=data).status_code == 202
+    assert registered[0]["adopted_gid"] == 54999 and "account" not in registered[0]
+    assert _shadow_hash() == OLD_HASH
+    for field, value in (("expected_gid", 55001), ("primary_group_name", "wrong")):
+        bad = {**data, "account": {**data["account"], field: value}}
+        response = api.post(url, json=bad)
+        assert response.status_code == 409 and response.get_json()["error"] == "EXISTING_IDENTITY_MISMATCH"
+    assert api.post(url, json={**data, "username": "noentry"}).status_code == 409
+    assert len(registered) == 1 and _shadow_hash() == OLD_HASH
+
+
+@pytest.mark.parametrize("updates", [{"home_must_exist": False}, {"account": None}])
+def test_strict_url_cannot_downgrade_requirements(etc, api, registered, updates, monkeypatch):
+    monkeypatch.setattr(main, "CLUSTER_ID", "LAB")
+    data = dict(_body(55000), home_must_exist=True)
+    data["account"]["expected_gid"] = 55000
+    r = api.post("/operations/provision/existing-home", json={**data, **updates})
+    assert r.status_code == 400
+    assert not registered and _shadow_hash() == OLD_HASH
+
+
+@pytest.mark.parametrize("gid", [110, 65534, 70000])
+def test_requested_gid_range(etc, api, registered, gid, monkeypatch):
+    monkeypatch.setattr(main, "CLUSTER_ID", "LAB")
+    data = dict(_body(55000), home_must_exist=True)
+    data["account"]["expected_gid"] = gid
+    assert api.post("/operations/provision/existing-home", json=data).status_code == 400
+    assert not registered and _shadow_hash() == OLD_HASH
+
+
+def test_strict_worker_checks_identity_again_before_touching_home(etc):
+    from lifecycle_steps import home
+    with main.app.app_context(), pytest.raises(main.StepFailed) as changed:
+        home.step_restore_missing_home({"username": "alice", "request_id": "41", "expected_identity": (55000,54999), "home_must_exist": True})
+    assert changed.value.body["error"] == "EXISTING_IDENTITY_MISMATCH"
+    with main.app.app_context(), pytest.raises(main.StepFailed) as missing:
+        home.step_restore_missing_home({"username": "absent", "request_id": "42", "home_must_exist": True})
+    assert missing.value.body["error"] == "ACCOUNT_NOT_FOUND"

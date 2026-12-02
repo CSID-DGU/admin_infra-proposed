@@ -50,3 +50,8 @@ def test_revoke_removes_the_user_from_shared_group_members(etc):
     groups = _revoke("alice")
     assert groups["shared"] == ["bob"]
     assert groups["bob"] == []
+
+
+def test_does_not_drop_another_users_primary_group(etc):
+    main.write_passwd_lines(main.read_passwd_lines() + ["legacy:x:22001:21000::/home/legacy:/bin/bash"])
+    assert "alice" in _revoke("alice")
