@@ -187,10 +187,10 @@ def test_untrusted_uid_never_claims_an_existing_home_even_during_publish(etc, lo
     assert rejected.value.body["error"] == "HOME_OWNER_MISMATCH"
     assert "newbie" not in _uids()
     monkeypatch.setattr(main, "create_user_home_directory", lambda *_: False)
-    monkeypatch.setattr(main, "_rollback_user", lambda *_: None)
+    monkeypatch.setattr(main, "_rollback_user", lambda *_: pytest.fail("unconfirmed home must preserve the ledger"))
     with pytest.raises(main.StepFailed) as failed:
         provision.step_create_home(dict(ctx, uid=21000, gid=21000))
-    assert failed.value.body["error"] == "HOME_OWNER_MISMATCH"
+    assert failed.value.body["error"] == "HOME_CREATION_UNCONFIRMED"
 
 
 def test_legacy_retry_never_infers_ownership_from_existing_secret_or_removes_external_resources():

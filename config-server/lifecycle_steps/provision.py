@@ -1914,10 +1914,14 @@ def step_create_home(ctx):
         else:
             created = _main.create_user_home_directory(name, ctx["uid"], ctx["gid"])
             if created is False and ctx.get("new_home_only") and not ctx.get("home_created"):
-                raise _main.HomeOwnerMismatch(f"{name}: existing home requires a verified previous owner")
+                # Another creator or a lost success reply. Preserve the ledger and home for explicit verification.
+                raise _main.StepFailed(_main.infra_error("CREATE_HOME_DIRECTORY", "HOME_CREATION_UNCONFIRMED",
+                                       f"{name}: existing home has no confirmed creation receipt"), 409, retry=False)
             if created:
                 ctx["home_created"] = True
             ctx["home_reused"] = not created
+    except _main.StepFailed:
+        raise
     except Exception as e:
         # 소유자 불일치는 NAS 장애가 아니라 사람이 uid 를 맞춰 줘야 하는 상황이다. 재시도해도
         # 같은 결과이므로 오류 코드를 갈라서, 감수자가 저널만 보고 원인을 알 수 있게 한다.
