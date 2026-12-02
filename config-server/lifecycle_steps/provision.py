@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import time
+import uuid
 
 import requests
 import urllib3
@@ -18,6 +19,7 @@ from kubernetes import client
 from typing import List, Optional
 
 from adapters.job_control import LeaseLost
+from lifecycle_steps import pod_resume
 from adapters.operation_log import Action, Phase
 from request_models import SHA512_CRYPT_RE
 
@@ -324,20 +326,48 @@ def login_password_for_recreate(v1, ns, old_pod_name, user_info):
     return login_password_hash(user_info)
 
 
-def ensure_account_secret(v1, ns, pod_name, username, passwd_hash):
-    """Pod가 읽을 로그인 비밀번호 해시 Secret을 만든다(있으면 새 값으로 바꾼다). 해시가 비거나 형식이 다르면 만들지 않는다."""
+def ensure_account_secret(v1, ns, pod_name, username, passwd_hash, *, job_annotations=None):
+    """Create the Pod login Secret. An existing Secret is never replaced during admission."""
     body = client.V1Secret(
-        metadata=client.V1ObjectMeta(name=account_secret_name(pod_name), namespace=ns,
+        metadata=client.V1ObjectMeta(name=account_secret_name(pod_name), namespace=ns, annotations=job_annotations,
                                      labels={"app": "ailab-account", "ailab.dgu/pod": pod_name, "username": username}),
         type="Opaque",
         string_data={"USER_PW_HASH": checked_login_password_hash(passwd_hash)},
     )
     try:
-        v1.create_namespaced_secret(namespace=ns, body=body)
+        return v1.create_namespaced_secret(namespace=ns, body=body)
     except client.exceptions.ApiException as e:
-        if e.status != 409:
+        if e.status != 409 or job_annotations is None:
             raise
-        v1.replace_namespaced_secret(account_secret_name(pod_name), ns, body)
+        secret = v1.read_namespaced_secret(account_secret_name(pod_name), ns)
+        check_owned_secret(secret, pod_name, username, job_annotations)
+        return secret
+
+
+def check_owned_secret(secret, pod_name, username, annotations, pod_uid=None, expected_uid=None):
+    meta = secret.metadata
+    labels = meta.labels or {}
+    refs = meta.owner_references or []
+    if (not meta.uid or (expected_uid and meta.uid != expected_uid) or labels.get("app") != "ailab-account" or labels.get("username") != username
+            or labels.get("ailab.dgu/pod") != pod_name
+            or any((meta.annotations or {}).get(k) != v for k, v in annotations.items())
+            or (refs and not (len(refs) == 1 and refs[0].kind == "Pod"
+                              and refs[0].name == pod_name and refs[0].uid == pod_uid))):
+        pod_resume.hold("POD_SECRET_OWNERSHIP_CONFLICT", pod_name)
+
+
+def finish_owned_secret(v1, ns, ctx, pod):
+    """Recover the gap between create and ownerReference without replacing a password."""
+    name = account_secret_name(ctx["pod_name"])
+    secret = v1.read_namespaced_secret(name, ns)
+    check_owned_secret(secret, ctx["pod_name"], ctx["username"], pod_resume.annotations(ctx),
+                       pod.metadata.uid, ctx.get("created_secret_uid"))
+    if not secret.metadata.owner_references:
+        v1.patch_namespaced_secret(name, ns, {"metadata": {
+            "resourceVersion": secret.metadata.resource_version,
+            "ownerReferences": [{"apiVersion": "v1", "kind": "Pod", "name": ctx["pod_name"],
+                                 "uid": pod.metadata.uid, "blockOwnerDeletion": False}]}})
+
 
 
 def own_account_secret(v1, ns, pod_name, created_pod):
@@ -430,6 +460,77 @@ def _cleanup_create_failure(pod_name, v1=None, delete_services=False, node=None)
         rollback["podNfs"] = _main.release_pod_nfs(node, pod_name)
 
     return rollback
+
+def cleanup_pod_step(ctx, v1=None, delete_services=False):
+    """Release named resources only after the exact Pod has gone."""
+    name, node = ctx["pod_name"], ctx["node"]
+    if ctx.get("_pod_job_id") is None:
+        return _main._cleanup_create_failure(name, v1, delete_services=delete_services, node=node)
+    ns = _main.app.config["NAMESPACE"]
+    v1 = pod_resume.client_for(ctx)
+    try:
+        pod = pod_resume.read_pod(ctx)
+        if pod is not None:
+            pod_resume.validate(ctx, pod, deleting=bool(ctx.get("pod_cleanup_error")))
+            if not ctx.get("created_pod_uid"):
+                pod_resume.hold("POD_CLEANUP_OWNERSHIP_UNCONFIRMED", name)
+        rows = pod_resume.allocation_rows(ctx)
+        if rows or not ctx.get("pod_cleanup_error"):
+            pod_resume.check_allocations(ctx, rows)
+        try:
+            secret = v1.read_namespaced_secret(account_secret_name(name), ns)
+        except client.exceptions.ApiException as exc:
+            if exc.status != 404:
+                raise
+            secret = None
+        if secret:
+            check_owned_secret(secret, name, ctx["username"], pod_resume.annotations(ctx),
+                               ctx.get("created_pod_uid"), ctx.get("created_secret_uid"))
+        log_tail = None
+        if pod:
+            try:
+                log_tail = v1.read_namespaced_pod_log(name, ns, tail_lines=POD_FAILURE_LOG_LINES)
+            except Exception:
+                pass
+            if not pod.metadata.deletion_timestamp:
+                v1.delete_namespaced_pod(name, ns, body=client.V1DeleteOptions(
+                    preconditions=client.V1Preconditions(uid=pod.metadata.uid)))
+            if pod_resume.read_pod(ctx) is not None:
+                _main.wait_for_pod_deleted(v1, name, ns)
+            if pod_resume.read_pod(ctx) is not None:
+                pod_resume.hold("POD_DELETE_UNCONFIRMED", name)
+        if secret:
+            try:
+                v1.delete_namespaced_secret(account_secret_name(name), ns, body=client.V1DeleteOptions(
+                    preconditions=client.V1Preconditions(uid=secret.metadata.uid)))
+            except client.exceptions.ApiException as exc:
+                if exc.status != 404:
+                    raise
+        # Services created by this path are Pod-owned. Kubernetes collects them by owner UID.
+        pod_resume.allocation_rows(ctx, release=True)
+        rollback = {"nodeportsReleased": True, "podDeleted": True, "servicesDeleted": False}
+        if _main.pod_nfs_enabled():
+            rollback["podNfs"] = _main.release_pod_nfs(node, name)
+        if log_tail:
+            rollback["podLogTail"] = log_tail.strip()[-POD_FAILURE_LOG_CHARS:]
+        return rollback
+    except _main._StepDegraded:
+        raise
+    except Exception as exc:
+        pod_resume.hold("POD_CLEANUP_UNCONFIRMED", exc)
+
+
+def finish_failed_pod(ctx, stage=None, code=None, detail=None, status=None):
+    """Checkpoint the terminal decision before deleting anything; a successor finishes it."""
+    if stage:
+        ctx["pod_cleanup_error"] = dict(stage=stage, code=code, detail=detail, status=status)
+    ctx["_checkpoint"]()
+    error = ctx["pod_cleanup_error"]
+    rollback = cleanup_pod_step(ctx, ctx.get("v1"))
+    raise _main.StepFailed(_main.infra_error(error["stage"], error["code"], error["detail"],
+                                              pod_name=ctx["pod_name"], rollback=rollback),
+                           error["status"], retry=False)
+
 
 def step_fetch_user_config(ctx):
     request_id, username = ctx["request_id"], ctx["username"]
@@ -723,6 +824,10 @@ def step_build_pod_spec(ctx):
     _main.app.logger.info("[CREATE POD] building pod spec")
     _main.set_pod_creation_status(request_id, "building_pod_spec", f"pod spec 생성 중 (node={best_node})")
 
+    if ctx.get("_pod_job_id") is not None:
+        if pod_resume.recover(ctx) or ctx.get("pod_spec"):
+            return
+
     try:
         if not best_node:
             raise ValueError(
@@ -775,6 +880,10 @@ def step_build_pod_spec(ctx):
 
     ctx["pod_spec"] = spec_wrapper["config"]["kubernetes"]["pod"]
     ctx["allocated_ports"] = allocated_ports
+    if ctx.get("_pod_job_id") is not None:
+        ctx["pod_admission_id"] = uuid.uuid4().hex
+        ctx["pod_spec"]["metadata"].setdefault("annotations", {}).update(pod_resume.annotations(ctx))
+        ctx["_checkpoint"]()  # Never send a Secret or Pod until this manifest is durable.
     _main.app.logger.info("[CREATE POD] pod spec built")
 
 def step_create_pod_k8s(ctx):
@@ -793,7 +902,7 @@ def step_create_pod_k8s(ctx):
             )
     except ValueError as e:
         _main.set_pod_creation_status(request_id, "failed", "배치 노드 검증 실패")
-        rollback = _main._cleanup_create_failure(pod_name, node=best_node)
+        rollback = cleanup_pod_step(ctx)
         raise _main.StepFailed(_main.infra_error(
             "CREATE_POD", "PLACEMENT_NODE_EXCLUDED", str(e),
             rollback=rollback, pod_name=pod_name,
@@ -804,7 +913,7 @@ def step_create_pod_k8s(ctx):
         v1 = client.CoreV1Api()
     except Exception as e:
         _main.app.logger.exception("[CREATE POD] k8s client setup failed")
-        rollback = _main._cleanup_create_failure(pod_name, node=best_node)
+        rollback = cleanup_pod_step(ctx)
         raise _main.StepFailed(_main.infra_error(
             "CREATE_POD",
             "K8S_CLIENT_SETUP_FAILED",
@@ -814,11 +923,30 @@ def step_create_pod_k8s(ctx):
         ), 500, restart_from=POD_RESTART_STEP)
     ctx["v1"] = v1
 
+    managed = ctx.get("_pod_job_id") is not None
+    if managed and pod_resume.recover(ctx):
+        return
+
+    secret = None
+    if managed:
+        try:
+            secret = v1.read_namespaced_secret(account_secret_name(pod_name), ns)
+        except client.exceptions.ApiException as exc:
+            if exc.status != 404:
+                raise
+            if ctx.get("created_secret_uid"):
+                pod_resume.hold("OWNED_SECRET_MISSING", pod_name)
+        if secret:
+            check_owned_secret(secret, pod_name, username, pod_resume.annotations(ctx),
+                               expected_uid=ctx.get("created_secret_uid"))
+        ctx["_checkpoint"]()  # do not send a create from an uncommitted in-memory checkpoint
     try:
-        passwd_hash = login_password_hash(ctx["user_info"])
+        passwd_hash = None if secret else login_password_hash(ctx["user_info"])
     except LoginPasswordMissing as e:
         _main.set_pod_creation_status(request_id, "failed", "로그인 비밀번호 없음")
-        rollback = _main._cleanup_create_failure(pod_name, node=best_node)
+        if managed:
+            finish_failed_pod(ctx, "CREATE_POD", "LOGIN_PASSWORD_MISSING", str(e), 422)
+        rollback = cleanup_pod_step(ctx)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="pod",
                       action=Action.CREATE_POD_K8S, phase=Phase.FAIL,
@@ -833,16 +961,39 @@ def step_create_pod_k8s(ctx):
                   node_name=best_node, resource_type="pod",
                   action=Action.CREATE_POD_K8S, phase=Phase.START)
     try:
-        ensure_account_secret(v1, ns, pod_name, username, passwd_hash)
+        if secret is None:
+            secret = ensure_account_secret(v1, ns, pod_name, username, passwd_hash,
+                                           job_annotations=pod_resume.annotations(ctx) if managed else None)
+        if managed:
+            ctx["created_secret_uid"] = secret.metadata.uid
+            ctx["pod_spec"]["metadata"]["annotations"][pod_resume.SECRET_UID] = secret.metadata.uid
+            ctx["_checkpoint"]()
         created = v1.create_namespaced_pod(
             namespace=ns,
             body=ctx["pod_spec"]
         )
-        own_account_secret(v1, ns, pod_name, created)
+        if managed:
+            pod_resume.validate(ctx, created)
+            ctx["created_pod_uid"] = created.metadata.uid
+            finish_owned_secret(v1, ns, ctx, created)
+        else:
+            own_account_secret(v1, ns, pod_name, created)
+    except (_main._StepDegraded, LeaseLost):
+        raise
     except client.exceptions.ApiException as e:
+        if managed and pod_resume.recover(ctx):
+            return
+        if e.status == 409:
+            pod_resume.hold("POD_CREATE_CONFLICT", pod_name)
+        if managed and (not e.status or e.status >= 500 or e.status in (408, 429)):
+            raise _main.StepFailed(_main.infra_error("CREATE_POD", "POD_CREATE_FAILED",
+                                                     e.reason, pod_name=pod_name), 500, cause=e) from e
+
+        if managed:
+            finish_failed_pod(ctx, "CREATE_POD", "POD_CREATE_FAILED", e.reason, e.status)
         _main.app.logger.exception("[CREATE POD] pod creation failed")
         _main.set_pod_creation_status(request_id, "failed", "pod 생성 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1, node=best_node)
+        rollback = cleanup_pod_step(ctx, v1)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="pod",
                       action=Action.CREATE_POD_K8S, phase=Phase.FAIL,
@@ -856,9 +1007,13 @@ def step_create_pod_k8s(ctx):
             **_main.k8s_error_fields(e),
         ), 500, restart_from=POD_RESTART_STEP)
     except Exception as e:
+        if managed:
+            if pod_resume.recover(ctx):
+                return
+            raise   # transport or ownerReference result unknown; preserve all resources
         _main.app.logger.exception("[CREATE POD] pod creation failed")
         _main.set_pod_creation_status(request_id, "failed", "pod 생성 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1, node=best_node)
+        rollback = cleanup_pod_step(ctx, v1)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="pod",
                       action=Action.CREATE_POD_K8S, phase=_main._fail_phase(e),
@@ -913,6 +1068,8 @@ def step_wait_ready(ctx):
         last_progress_stage = "pulling_image"
         for i in range(max_wait):
             pod = v1.read_namespaced_pod(pod_name, ns)
+            if ctx.get("_pod_job_id") is not None:
+                pod_resume.validate(ctx, pod)
             if _main.is_pod_ready(pod):
                 _main.app.logger.info(f"[CREATE POD] pod ready after {i+1} seconds")
                 close_sub(Phase.SUCCESS)
@@ -945,7 +1102,9 @@ def step_wait_ready(ctx):
             close_sub(Phase.FAIL, "POD_READY_TIMEOUT")
             _main.app.logger.info(f"[CREATE POD] deleting failed pod: {pod_name}")
             _main.set_pod_creation_status(request_id, "failed", failure_reason.split(":", 1)[0])
-            rollback = _main._cleanup_create_failure(pod_name, v1, node=best_node)
+            if ctx.get("_pod_job_id") is not None:
+                finish_failed_pod(ctx, "WAIT_POD_READY", "POD_READY_TIMEOUT", failure_reason, 500)
+            rollback = cleanup_pod_step(ctx, v1)
             # 컨테이너가 남긴 마지막 출력을 이 단계 행에 함께 남긴다. 작업 단위 행에도 실리지만,
             # 단계별로 볼 때 먼저 보게 되는 것은 이 행이다.
             log_tail = rollback.get("podLogTail")
@@ -963,13 +1122,16 @@ def step_wait_ready(ctx):
                 rollback=rollback,
                 pod_name=pod_name,
             ), 500, retry=False)
-    except _main.StepFailed:
+    except (_main.StepFailed, _main._StepDegraded, LeaseLost):
         raise
     except client.exceptions.ApiException as e:
         close_sub(Phase.FAIL, "POD_READY_CHECK_FAILED")
         _main.app.logger.exception("[CREATE POD] pod ready check failed")
         _main.set_pod_creation_status(request_id, "failed", "pod ready 확인 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1, node=best_node)
+        if ctx.get("_pod_job_id") is not None:
+            raise _main.StepFailed(_main.infra_error("WAIT_POD_READY", "POD_READY_CHECK_FAILED", str(e),
+                                                     pod_name=pod_name), 500, cause=e) from e
+        rollback = cleanup_pod_step(ctx, v1)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="pod",
                       action=Action.WAIT_READY, phase=Phase.FAIL,
@@ -986,7 +1148,10 @@ def step_wait_ready(ctx):
         close_sub(Phase.FAIL, "POD_READY_CHECK_FAILED")
         _main.app.logger.exception("[CREATE POD] pod ready check failed")
         _main.set_pod_creation_status(request_id, "failed", "pod ready 확인 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1, node=best_node)
+        if ctx.get("_pod_job_id") is not None:
+            raise _main.StepFailed(_main.infra_error("WAIT_POD_READY", "POD_READY_CHECK_FAILED", str(e),
+                                                     pod_name=pod_name), 500, cause=e) from e
+        rollback = cleanup_pod_step(ctx, v1)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="pod",
                       action=Action.WAIT_READY, phase=_main._fail_phase(e),
@@ -1017,13 +1182,22 @@ def step_create_services(ctx):
                   node_name=best_node, resource_type="service",
                   action=Action.CREATE_SERVICE, phase=Phase.START)
     try:
+        owned = {}
+        if ctx.get("_pod_job_id") is not None:
+            pod_resume.recover(ctx, required=True)
+            owned["owner_uid"] = ctx["created_pod_uid"]
         _main.create_nodeport_services(username, ns, pod_name, ctx["allocated_ports"],
                                        blocked=bool(ctx.get("access_blocked")),
-                                       decided_at=ctx.get("access_decided_at") or 0)
+                                       decided_at=ctx.get("access_decided_at") or 0, **owned)
+    except _main._StepDegraded:
+        raise
     except client.exceptions.ApiException as e:
         _main.app.logger.exception("[CREATE POD] service creation failed")
         _main.set_pod_creation_status(request_id, "failed", "서비스 생성 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1, delete_services=True, node=best_node)
+        if ctx.get("_pod_job_id") is not None:
+            raise _main.StepFailed(_main.infra_error("CREATE_NODEPORT_SERVICE", "NODEPORT_SERVICE_CREATE_FAILED",
+                                                     str(e), pod_name=pod_name), 500, cause=e) from e
+        rollback = cleanup_pod_step(ctx, v1, delete_services=True)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="service",
                       action=Action.CREATE_SERVICE, phase=Phase.FAIL,
@@ -1039,7 +1213,10 @@ def step_create_services(ctx):
     except Exception as e:
         _main.app.logger.exception("[CREATE POD] service creation failed")
         _main.set_pod_creation_status(request_id, "failed", "서비스 생성 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1, delete_services=True, node=best_node)
+        if ctx.get("_pod_job_id") is not None:
+            raise _main.StepFailed(_main.infra_error("CREATE_NODEPORT_SERVICE", "NODEPORT_SERVICE_CREATE_FAILED",
+                                                     str(e), pod_name=pod_name), 500, cause=e) from e
+        rollback = cleanup_pod_step(ctx, v1, delete_services=True)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="service",
                       action=Action.CREATE_SERVICE, phase=_main._fail_phase(e),
