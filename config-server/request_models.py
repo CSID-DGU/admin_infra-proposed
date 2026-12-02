@@ -95,6 +95,9 @@ class ProvisionAccount(RequestBody):
         description="이 사용자가 예전에 쓰던 UID. 원장에 같은 이름·UID의 계정이 남아 있으면 새로 만들지 않고 이어받는다. "
                     "원장에 없으면 NAS 홈 소유자가 이 값과 같을 때 새 번호 대신 이 번호로 계정을 만든다")
 
+    expected_gid: Optional[int] = Field(default=None, ge=1, strict=True,
+                                         description="expected_uid와 함께 보낼 정확한 기본 GID. 홈 디렉터리 그룹과 별개다.")
+
     @field_validator("passwd_hash")
     @classmethod
     def _sha512_crypt(cls, value):
@@ -123,6 +126,8 @@ class ProvisionAccount(RequestBody):
 
     @model_validator(mode="after")
     def _exactly_one_password(self):
+        if self.expected_gid is not None and self.expected_uid is None:
+            raise ValueError("expected_gid requires expected_uid")
         if (self.passwd_hash is None) == (self.passwd_base64 is None):
             raise ValueError("passwd_hash와 passwd_base64 중 하나만 보내야 합니다")
         return self
@@ -135,6 +140,7 @@ class ProvisionAccount(RequestBody):
 
 
 class ProvisionRequest(RequestBody):
+    account_must_exist: bool = Field(default=False, description="기존 대장 계정의 동일한 UID/GID가 없으면 중단한다.")
     home_must_exist: bool = Field(default=False, description="기존 NAS 홈 연결. 홈이 없으면 생성을 중단한다.")
     request_id: str = Field(description="admin_be 신청 번호(양의 정수)", examples=["4821"])
     username: UnixName = Field(examples=["exp-np-001"])

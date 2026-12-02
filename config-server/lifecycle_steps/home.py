@@ -103,7 +103,13 @@ def step_restore_missing_home(ctx):
     이미 있는 홈은 사용자 데이터라 손대지 않는다 — 소유자·권한도 그대로 둔다."""
     request_id, username = ctx["request_id"], ctx["username"]
     ids = _ledger_ids(username)
+    if ctx.get("expected_identity") and ids != tuple(ctx["expected_identity"]):
+        raise _main.StepFailed(_main.infra_error(
+            "CREATE_HOME_DIRECTORY", "EXISTING_IDENTITY_MISMATCH", "existing ledger UID/GID changed"), 409, retry=False)
     if ids is None:
+        if ctx.get("home_must_exist"):
+            raise _main.StepFailed(_main.infra_error(
+                "CREATE_HOME_DIRECTORY", "ACCOUNT_NOT_FOUND", "missing account in ledger"), 409, retry=False)
         # 대장에 없는 계정은 뒤의 Pod 사양 단계가 제 오류로 멈춘다. 여기서 uid 를 지어내지 않는다.
         return
     uid, gid = ids

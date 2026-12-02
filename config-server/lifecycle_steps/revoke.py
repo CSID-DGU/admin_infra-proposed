@@ -324,6 +324,7 @@ def _remove_account_leftovers(username):
     """passwd에는 없는데 남은 계정 흔적(shadow 줄, 개인 그룹 줄, 그룹 멤버십)을 지우고 지운 것 목록을 돌려준다.
     계정 삭제가 passwd를 쓴 뒤 멈추면 생긴다. 공용 그룹은 멤버만 빼고 줄은 남긴다(#180). 호출자가 원장 잠금을 쥔다."""
     removed = []
+    primary_gids = {u["gid"] for line in _main.read_passwd_lines() if (u := _main.parse_passwd_line(line))}
     sh_lines = _main.read_shadow_lines()
     sh_new = [l for l in sh_lines if (_main.parse_shadow_line(l) or {}).get("name") != username]
     if len(sh_new) != len(sh_lines):
@@ -342,7 +343,7 @@ def _remove_account_leftovers(username):
             changed = True
         # passwd 줄이 없어 gid를 모르므로 개인 그룹은 사용자명과 같은 이름으로 찾는다. 공용 그룹 이름은
         # 계정명과 겹칠 수 없다(#152·#199).
-        if rec["name"] == username and not rec["members"]:
+        if rec["name"] == username and not rec["members"] and rec["gid"] not in primary_gids and rec["gid"] < _main.SHARED_GID_MIN:
             removed.append(f"group:{rec['name']}")
             changed = True
             continue
@@ -479,6 +480,7 @@ def step_delete_account(ctx):
             # 공용 그룹은 멤버가 0명이어도 남긴다 — AD 그룹·admin_be 행은 그대로라
             # 줄만 지우면 승인이 GROUP_NOT_FOUND 로 실패하고 빈 gid 가 다른 그룹에 다시 배정된다(#180).
             # 공용 그룹 삭제는 명시적 그룹 삭제 경로의 몫이다(#177).
+            used_primary_gids = {u["gid"] for line in new_lines if (u := _main.parse_passwd_line(line))}
             g_lines = _main.read_group_lines()
             g_new = []
             for gl in g_lines:
@@ -491,7 +493,7 @@ def step_delete_account(ctx):
                     grec["members"] = [m for m in grec["members"] if m != username]
 
                 is_primary_group = grec.get("gid") == removed_user.get("gid")
-                if is_primary_group and not grec.get("members"):
+                if is_primary_group and not grec.get("members") and grec["gid"] not in used_primary_gids and grec["gid"] < _main.SHARED_GID_MIN:
                     continue
 
                 g_new.append(_main.format_group_entry(grec))

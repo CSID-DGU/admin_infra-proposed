@@ -382,7 +382,7 @@ def _enforce_account_prefix():
         names.append(request.view_args["username"])
     body = request.get_json(silent=True)
     if isinstance(body, dict):
-        if request.path in ("/operations/migrate", "/operations/provision", "/operations/revoke",
+        if request.path in ("/operations/migrate", "/operations/provision", "/operations/provision/existing-home", "/operations/revoke",
                             "/operations/password", "/operations/home", "/operations/port",
                             "/operations/access"):
             names.append(body.get("username"))
@@ -1131,11 +1131,12 @@ class NodeIdentityTimeout(RuntimeError):
     """노드가 한도 안에 사용자와 홈 소유자를 기대한 uid로 보지 못함."""
 
 
-def _wait_node_identity(node: dict, username: str, uid: int) -> None:
+def _wait_node_identity(node: dict, username: str, uid: int, gid: int | None = None) -> None:
+    identity = f"{username} {int(uid)}" if gid is None else f"{username} {int(uid)} {int(gid)}"
     deadline = time.monotonic() + NODE_IDENTITY_WAIT_SEC
     last = None
     while True:
-        out = _farm_ssh(node["host"], node["port"], f"check-identity {username} {int(uid)}")
+        out = _farm_ssh(node["host"], node["port"], f"check-identity {identity}")
         state = next((line.strip() for line in out.splitlines() if line.startswith("identity_state=")), "")
         if state == "identity_state=ready":
             return
@@ -1192,7 +1193,7 @@ def _wait_nas_groups(username: str, gids) -> int:
         time.sleep(NAS_GROUP_POLL_SEC)
 
 
-def _deploy_krb5_to_farm(username: str, uid: int, node_name: str) -> None:
+def _deploy_krb5_to_farm(username: str, uid: int, node_name: str, gid: int | None = None) -> None:
     """k8s Secret에서 keytab을 꺼내 원격 관리 스크립트의 deploy 액션으로 전달한다.
     keytab/env 작성, timer 기동, TGT 발급 확인까지 전부 원격에서 끝난다."""
     node = _get_farm_node_info(node_name)
@@ -1204,8 +1205,15 @@ def _deploy_krb5_to_farm(username: str, uid: int, node_name: str) -> None:
     )
     keytab_b64 = secret.data["krb5.keytab"]
 
-    _wait_node_identity(node, username, uid)
-    _farm_ssh(node["host"], node["port"], f"deploy {username} {uid}", stdin_data=keytab_b64)
+    identity = f"{username} {int(uid)}"
+    if gid is not None and gid != uid:
+        if CLUSTER_ID != "LAB":
+            raise RuntimeError("node helper does not support a separate primary GID")
+        _wait_node_identity(node, username, uid, gid)
+        identity += f" {int(gid)}"
+    else:
+        _wait_node_identity(node, username, uid)
+    _farm_ssh(node["host"], node["port"], f"deploy {identity}", stdin_data=keytab_b64)
     app.logger.info(f"[KRB5] farm 배포 완료 + TGT 확인됨: {username} → {node_name}")
     try:
         _clear_krb5_cleanup_pending(username, node_name)
@@ -1693,16 +1701,20 @@ def _register_job(kind, request_id, username, job):
     return jsonify({"request_id": request_id, "job_id": job_id, "status": "accepted"}), 202
 
 
-def _adoptable_account_uid(username: str, expected_uid):
+def _adoptable_account_uid(username: str, expected_uid, expected_gid=None):
     """원장에 같은 이름의 계정이 있고 UID 가 expected_uid 와 같으면 그 UID. 아니면 None.
     UID 가 다르면 같은 이름을 쓰던 다른 사람의 계정일 수 있어 이어받지 않는다(새로 만들려다 막힌다)."""
     if expected_uid is None:
         return None
-    for line in read_passwd_lines():
-        rec = parse_passwd_line(line)
-        if rec and rec["name"] == username:
-            return rec["uid"] if rec["uid"] == expected_uid else None
-    return None
+    users = [u for line in read_passwd_lines() if (u := parse_passwd_line(line))]
+    named = [u for u in users if u["name"] == username]
+    if not named:
+        return None
+    if expected_gid is not None:
+        if (len(named) != 1 or (named[0]["uid"], named[0]["gid"]) != (expected_uid, expected_gid)
+                or any(u["name"] != username and u["uid"] == expected_uid for u in users)):
+            raise ValueError("existing ledger UID/GID differs from requested identity or UID is ambiguous")
+    return expected_uid if named[0]["uid"] == expected_uid else None
 
 
 def _username_group_conflict(username: str) -> Optional[str]:
@@ -1721,6 +1733,7 @@ def _username_group_conflict(username: str) -> Optional[str]:
     return None
 
 
+@app.route("/operations/provision/existing-home", methods=["POST"])
 @app.route("/operations/provision", methods=["POST"])
 @validate_body(ProvisionRequest)
 def register_provision(body: ProvisionRequest):
@@ -1749,11 +1762,37 @@ def register_provision(body: ProvisionRequest):
     job = {"username": username}
     if body.home_must_exist:
         job["home_must_exist"] = True
-    adopted_uid = _adoptable_account_uid(username, body.account.expected_uid) if body.account else None
+    account = body.account
+    if request.path.endswith("/existing-home") or body.account_must_exist:
+        if not (body.home_must_exist and account and account.expected_uid is not None and account.expected_gid is not None):
+            return jsonify(infra_error("PROVISION", "EXISTING_IDENTITY_REQUIRED",
+                                       "existing-home requires home_must_exist and the exact account UID/GID")), 400
+    if account and account.expected_gid is not None:
+        if username in RESERVED_ACCOUNT_NAMES or account.primary_group_name in RESERVED_ACCOUNT_NAMES:
+            return jsonify(infra_error("PROVISION", "RESERVED_IDENTITY", "reserved username or primary group")), 400
+        upper = min(UID_MAX or SHARED_GID_MIN - 1, SHARED_GID_MIN - 1)
+        if any(number == 65534 or not UID_MIN <= number <= upper
+               for number in (account.expected_uid, account.expected_gid)):
+            return jsonify(infra_error("PROVISION", "IDENTITY_OUT_OF_RANGE", "UID/GID outside private account range")), 400
+        if account.expected_gid != account.expected_uid and CLUSTER_ID != "LAB":
+            return jsonify(infra_error("PROVISION", "SEPARATE_GID_UNSUPPORTED", "LAB node helper is required")), 400
+    try:
+        adopted_uid = _adoptable_account_uid(username, account.expected_uid, account.expected_gid) if account else None
+    except ValueError as error:
+        return jsonify(infra_error("PROVISION", "EXISTING_IDENTITY_MISMATCH", str(error))), 409
+    if body.account_must_exist and adopted_uid is None:
+        return jsonify(infra_error("PROVISION", "EXISTING_ACCOUNT_REQUIRED", "existing matching ledger account required")), 409
     if adopted_uid is not None:
         # admin_be 의 계정 기록만 빠진 경우다(실패 작업이 계정을 남겼거나 수동 정리). 새로 만들면
         # USER_ALREADY_EXISTS 로 막히므로, 이 사용자가 쓰던 바로 그 계정이면 재사용 경로로 돌린다.
-        set_ledger_password(username, body.account.password_hash())
+        if account.expected_gid is not None:
+            groups_by_gid = [g["name"] for line in read_group_lines()
+                             if (g := parse_group_line(line)) and g["gid"] == account.expected_gid]
+            if len(groups_by_gid) != 1 or (account.primary_group_name and groups_by_gid != [account.primary_group_name]):
+                return jsonify(infra_error("PROVISION", "EXISTING_IDENTITY_MISMATCH", "existing primary group differs")), 409
+            job["adopted_gid"] = account.expected_gid
+        elif not body.home_must_exist:
+            set_ledger_password(username, account.password_hash())
         groups = {g.name: g.model_dump() for g in [*body.account.supplementary_groups, *body.supplementary_groups]}
         job["adopted_uid"] = adopted_uid
         if groups:
@@ -1775,6 +1814,7 @@ def register_provision(body: ProvisionRequest):
             "passwd_hash": account.password_hash(),
             # 원장엔 없지만 이 사람이 예전에 쓰던 uid — 계정 단계가 NAS 홈 소유자와 맞춰 보고 되돌려 준다.
             "expected_uid": account.expected_uid,
+            "expected_gid": account.expected_gid,
         }
 
     # supplementary_groups는 account가 없을 때도 처리 (기존 계정 재사용 경로)

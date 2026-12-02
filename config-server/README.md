@@ -213,6 +213,8 @@ baseline과 생성 실패 보상 경로는 운영처럼 `USER_NOT_FOUND`(404)로
 
 LAB/FARM AD의 `prepare` 명령은 기존 계정의 UID/GID가 일치하면 그룹을 변경하지 않고 keytab을 내보낸다. Config Server와 함께 사용하는 LAB dispatcher/delegate와 FARM의 `admin_infra_server/kerberos-nfs/script/ad/decs-ad-admin`도 이 명령을 지원해야 한다.
 
+기존 Docker 사용자 이전을 등록할 때는 `POST /operations/provision/existing-home`에 `home_must_exist: true`, `account.expected_uid`, `account.expected_gid` 및 기존 기본 그룹 이름(`account.primary_group_name`)을 보낸다. 이 전용 URL이 없는 구버전은 요청을 거부한다. `account_must_exist: true`를 함께 보내면 원장에 계정이 없는 경우도 거부한다. UID/GID는 관리 개인 계정 범위 안이어야 하고, 두 번호가 다르면 해당 명령을 지원하는 LAB 노드 helper가 먼저 설치되어야 한다. 기존 원장 계정은 일치 여부를 확인하고 비밀번호를 다시 쓰지 않는다. 새 원장 항목은 소유권이 불명확한 기존 그룹에 가입하지 않도록 충돌 시 중단한다. 홈의 소유 GID는 기본 그룹과 독립적으로 보존한다.
+
 기존 홈을 반드시 연결할 때는 `POST /operations/provision`에 `"home_must_exist": true`를 보낸다. 계정을 함께 등록하는 경우 기존 `account.expected_uid`를 포함한다. 기존 홈의 UID를 확인하고 그룹, mode, ACL을 보존한다. 새 홈은 Provi에서 0711, uidctl에서 0750으로 한 번만 초기화한다. 스토리지에 게시된 홈은 이후 단계 실패 시에도 보존한다. Pod의 실제 NFS 주소 표기가 `nfs.server:nfs.userSharePath`와 다르면 `nfs.homeMountSource`에 노드가 사용하는 export 이름을 지정한다.
 
 홈 삭제 작업은 지우기 직전 NAS의 전용 스크립트 `decs-home-size`(`config-server/nas/decs-home-size`)로 홈 크기를 재서 결과(`size_bytes`)에 싣는다. 스크립트는 사용자 이름 하나만 받아 그 홈의 `du -sb`만 하며, NAS에 설치하고 NOPASSWD로 열어 두어야 한다. 정확한 설치 절차와 sudoers 규칙은 비공개 운영 문서를 따른다.

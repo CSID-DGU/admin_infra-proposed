@@ -21,7 +21,7 @@
 #   list                        이 노드에 keytab 이 있는 사용자 이름 목록
 #   check-identity <사용자> <uid> 이 노드에서 사용자와 홈 소유자가 uid 로 보이는지 한 번 보고 상태를 출력
 #                               (ready / name_pending / home_pending). 아무것도 만들지 않는다
-#   deploy <사용자> <uid>        keytab(stdin, base64) 설치 → 티켓 발급 → 갱신 타이머 등록
+#   deploy <사용자> <uid> [gid]        keytab(stdin, base64) 설치 → 티켓 발급 → 갱신 타이머 등록
 #   refresh <사용자>             티켓을 keytab 으로 강제 재발급(AD 그룹 변경 반영용)
 #   remove <사용자>              타이머 해제, 티켓·환경 파일·keytab 삭제
 #   sync-timers                 유닛 파일을 맞추고, 다음 실행 시각이 없는 갱신 타이머를 되살림
@@ -55,7 +55,7 @@ REALM="$LAB_KRB5_REALM"
 SYSTEMCTL_TIMEOUT=120
 REFRESH_TIMEOUT=45
 
-read -r ACTION USERNAME UID_ARG <<< "${SSH_ORIGINAL_COMMAND:-}"
+read -r ACTION USERNAME UID_ARG GID_ARG EXTRA <<< "${SSH_ORIGINAL_COMMAND:-}"
 
 case "$ACTION" in
   list)
@@ -79,6 +79,15 @@ esac
 
 if [[ "$ACTION" != "sync-timers" && "$ACTION" != "idmap-group-sync" ]]; then
   [[ "$USERNAME" =~ $VALID_USERNAME_RE ]] || { echo "invalid username" >&2; exit 1; }
+fi
+
+if [[ "$ACTION" == deploy || "$ACTION" == check-identity ]]; then
+  [[ -z "$EXTRA" ]] || { echo "unexpected identity arguments" >&2; exit 1; }
+  if [[ -n "$GID_ARG" ]]; then
+    for value in "$UID_ARG" "$GID_ARG"; do
+      [[ "$value" =~ ^[2-6][0-9]{4}$ && "$value" != 65534 ]] || { echo "invalid private UID/GID" >&2; exit 1; }
+    done
+  fi
 fi
 
 KEYTAB="/etc/provi/lab-krb/keytabs/${USERNAME}.keytab"
@@ -252,8 +261,12 @@ node_home_root() {
 # 한 번 보고 상태 한 줄을 출력한다: ready / name_pending / home_pending.
 check_identity() {
   local got home keys
-  got="$(timeout 10 getent passwd "$USERNAME" | cut -d: -f3 || true)"
-  if [[ "$got" != "$UID_ARG" ]]; then
+  local expected="$UID_ARG" fields=3
+  if [[ -n "$GID_ARG" ]]; then
+    expected="$UID_ARG:$GID_ARG"; fields=3,4
+  fi
+  got="$(timeout 10 getent passwd "$USERNAME" | cut -d: -f"$fields" || true)"
+  if [[ "$got" != "$expected" ]]; then
     echo "identity_state=name_pending got=${got:-none}"
     return 0
   fi
@@ -297,7 +310,7 @@ DECS_KRB_KEYTAB=${KEYTAB}
 DECS_KRB_CCACHE=FILE:${CCACHE_FILE}
 DECS_KRB_CCACHE_DIR=/run/user/${UID_ARG}
 DECS_KRB_UID=${UID_ARG}
-DECS_KRB_GID=${UID_ARG}
+DECS_KRB_GID=${GID_ARG:-$UID_ARG}
 EOF
     chmod 400 "$ENVFILE"
 

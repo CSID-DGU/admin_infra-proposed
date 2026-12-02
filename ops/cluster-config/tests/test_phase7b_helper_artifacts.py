@@ -838,3 +838,19 @@ def test_home_preparation_dispatch_limits_profile_root_and_arguments(monkeypatch
         with pytest.raises(SystemExit):
             dispatch(invalid)
     assert calls == [args]
+
+
+def test_lab_node_dispatch_validates_both_ids_before_calling_delegate(tmp_path):
+    delegate = tmp_path / "delegate"
+    delegate.write_text('#!/bin/bash\nprintf "%s" "$SSH_ORIGINAL_COMMAND"\n')
+    delegate.chmod(0o755)
+    script = read("provi-phase7b-node-dispatch").replace("/bin/hostname -s", "printf lab4").replace(
+        "/usr/local/sbin/provi-phase7b-lab-node-admin", str(delegate))
+    def call(args):
+        return subprocess.run(["bash", "-c", script], env={**os.environ,"SSH_ORIGINAL_COMMAND":"lab-node-v1 "+args}, capture_output=True, text=True)
+    for args in ("check-identity alice 21006 21005", "deploy alice 21006 21005", "deploy alice 21006"):
+        result = call(args)
+        assert result.returncode == 0 and result.stdout == args
+    for args in ("deploy alice 21006 0", "deploy alice 21006 65534", "check-identity alice 21006 11000",
+                 "deploy alice 21006 21005 extra"):
+        assert call(args).returncode != 0

@@ -1248,7 +1248,10 @@ def build_pod_spec(
                           node_name=target_node, resource_type="kerberos",
                           action=Action.DEPLOY_KRB5, phase=Phase.START)
             try:
-                _main._deploy_krb5_to_farm(username, uid, target_node)
+                if _main.CLUSTER_ID == "LAB" and primary_gid != uid:
+                    _main._deploy_krb5_to_farm(username, uid, target_node, primary_gid)
+                else:
+                    _main._deploy_krb5_to_farm(username, uid, target_node)
             except Exception as e:
                 _main.log_operation(request_id=status_key, username=username, pod_name=pod_name,
                               node_name=target_node, resource_type="kerberos",
@@ -1521,7 +1524,9 @@ def _rollback_user(name: str, primary_gid: Optional[int] = None) -> None:
     "primary group conflict"로 막히지 않게 한다(#210)."""
     with _main.ledger_lock():
         pw_lines = _main.read_passwd_lines()
-        _main.write_passwd_lines([l for l in pw_lines if (_main.parse_passwd_line(l) or {}).get("name") != name])
+        remaining = [l for l in pw_lines if (_main.parse_passwd_line(l) or {}).get("name") != name]
+        used_primary_gids = {u["gid"] for line in remaining if (u := _main.parse_passwd_line(line))}
+        _main.write_passwd_lines(remaining)
 
         sh_lines = _main.read_shadow_lines()
         _main.write_shadow_lines([l for l in sh_lines if (_main.parse_shadow_line(l) or {}).get("name") != name])
@@ -1536,7 +1541,7 @@ def _rollback_user(name: str, primary_gid: Optional[int] = None) -> None:
             if name in rec["members"]:
                 rec["members"] = [m for m in rec["members"] if m != name]
             personal = rec["name"] == name or (primary_gid is not None and rec["gid"] == primary_gid)
-            if personal and not rec["members"]:
+            if personal and not rec["members"] and rec["gid"] not in used_primary_gids and rec["gid"] < _main.SHARED_GID_MIN:
                 continue
             cleaned.append(_main.format_group_entry(rec))
         _main.write_group_lines(cleaned)
@@ -1545,7 +1550,8 @@ def _allocate_next_uid(lines, min_uid: int = 20000, issued_max: int = 0) -> int:
     """관리 유저(uid >= min_uid, home=/home/) 최댓값과 지금까지 발급한 최댓값(issued_max) 중 큰 쪽 + 1부터
     시작해 passwd 전체에서 사용 중이지 않은 uid를 반환한다. 원장에서 지워진 번호는 다시 주지 않는다.
     시스템 계정이 중간 번호를 점유해도 건너뛰므로 충돌이 없다."""
-    used_uids = {rec["uid"] for line in lines if (rec := _main.parse_passwd_line(line))}
+    used_uids = {number for line in lines if (rec := _main.parse_passwd_line(line))
+                 for number in (rec["uid"], rec["gid"])}
     managed_uids = {
         rec["uid"] for line in lines
         if (rec := _main.parse_passwd_line(line))
@@ -1584,6 +1590,8 @@ def _returning_owner_uid(ctx):
     그 값만 믿지 않고 홈 소유자로 한 번 더 확인해, 기록이 틀려도 남의 홈을 넘겨받지 않게 한다.
     홈이 없으면 지킬 데이터가 없으므로 새 번호를 준다."""
     candidates = [int(c) for c in (ctx.get("uid"), ctx.get("expected_uid")) if c is not None]
+    if ctx.get("expected_gid") is not None:
+        candidates = [ctx["expected_uid"]]
     if not candidates:
         if ctx.get("home_must_exist"):
             raise _main.StepFailed(_main.infra_error("CREATE_ACCOUNT", "EXPECTED_UID_REQUIRED",
@@ -1596,6 +1604,11 @@ def _returning_owner_uid(ctx):
     try:
         owner = _main.user_home_owner_uid(name)
         uid = owner if owner in candidates else None
+        if uid is not None:
+            ctx["home_must_exist"] = True
+        if owner is None and not ctx.get("home_must_exist") and ctx.get("expected_gid") is not None:
+            uid = ctx["expected_uid"]
+            ctx["unclaimed_explicit_ids"] = True
         sharers = _main.other_homes_owned_by(uid, name) if uid is not None else []
     except Exception as e:
         _main.app.logger.exception("[ACCOUNTS] home owner lookup failed for user=%s", name)
@@ -1604,7 +1617,7 @@ def _returning_owner_uid(ctx):
                       error_code="NAS_SSH_FAILED", error_detail=str(e))
         raise _main.StepFailed(_main.infra_error(
             "CREATE_ACCOUNT", "NAS_SSH_FAILED", f"failed to look up home owner for {name}"), 500, cause=e)
-    if ctx.get("home_must_exist") and uid is None:
+    if (ctx.get("home_must_exist") or ctx.get("expected_gid") is not None) and uid is None:
         raise _main.StepFailed(_main.infra_error("CREATE_ACCOUNT", "HOME_OWNER_MISMATCH",
                                f"existing home missing or UID mismatch for {name}"), 409, retry=False)
     return uid, sharers
@@ -1669,7 +1682,6 @@ def step_create_account(ctx):
 
             if returning_uid is not None:
                 uid = _reclaim_uid(ctx, returning_uid, uid_sharers, lines)
-                ctx["home_must_exist"] = True
             else:
                 uid = _main._allocate_next_uid(lines, min_uid=_main.UID_MIN,
                                                issued_max=_main.read_issued_id_max("uid"))
@@ -1683,8 +1695,24 @@ def step_create_account(ctx):
                         f"uid range {_main.UID_MIN}~{_main.UID_MAX} exhausted",
                     ), 500)
                 _main.app.logger.info(f"[ACCOUNTS] auto-assigned uid={uid} for user={name}")
-            gid = uid
-            _main.record_issued_id("uid", uid)
+            gid = ctx.get("expected_gid") or uid
+            if ctx.get("expected_gid") is not None:
+                if ctx.get("unclaimed_explicit_ids") and min(uid, gid) <= _main.read_issued_id_max("uid"):
+                    raise _main.StepFailed(_main.infra_error(
+                        "CREATE_ACCOUNT", "EXPECTED_UID_CONFLICT", "requested IDs have no home proof and may have been issued"),
+                        409, retry=False)
+                # Reserve the pair before any file or allocation watermark is changed. An existing
+                # group without its user has unknown ownership; never adopt it by number alone.
+                conflicting_user = any((u := _main.parse_passwd_line(line)) and
+                                       (u["gid"] in (uid, gid) or u["uid"] == gid) for line in lines)
+                conflicting_group = any((g := _main.parse_group_line(line)) and
+                                        (g["gid"] in (uid, gid) or g["name"] in (name, pg_name))
+                                        for line in _main.read_group_lines())
+                if conflicting_user or conflicting_group:
+                    raise _main.StepFailed(_main.infra_error(
+                        "CREATE_ACCOUNT", "EXPECTED_GID_CONFLICT", "requested private UID/GID or group name is in use"),
+                        409, retry=False)
+            _main.record_issued_id("uid", max(uid, gid))
 
             # 쓰기 시작 표시(#210). 이 이름의 계정이 없음을 잠금 안에서 확인한 직후, 계정 파일에 쓰기 전에
             # 이 작업의 진행 기록에 남긴다. 이 단계 도중 제어기가 죽으면 이어받은 쪽이 이 표시로 "이 작업이
