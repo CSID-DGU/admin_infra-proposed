@@ -161,6 +161,7 @@ def log_operation(
     job_id=None,
     target_state=None,
     start_job=False,
+    connection=None,
     timeouts=None,
 ):
     """
@@ -196,7 +197,7 @@ def log_operation(
 
     conn = None
     try:
-        conn = get_log_db_connection(**(timeouts or {}))
+        conn = connection if connection is not None else get_log_db_connection(**(timeouts or {}))
 
         if duration_ms is None and phase_value in (Phase.SUCCESS.value, Phase.FAIL.value, Phase.UNKNOWN.value):
             duration_ms = _lookup_elapsed_ms(conn, request_id, action_value, attempt)
@@ -228,5 +229,5 @@ def log_operation(
         if raise_errors:
             raise
     finally:
-        if conn is not None:
+        if conn is not None and connection is None:
             conn.close()

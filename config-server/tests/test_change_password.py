@@ -130,7 +130,7 @@ def test_result_is_looked_up_by_the_same_number(api, monkeypatch):
             seen.append(params)
 
         def fetchone(self):
-            return ("SUCCESS", None, "2026-10-01 00:00:00", 77)
+            return ("SUCCESS", None, "2026-10-01 00:00:00", 77, "alice", json.dumps({"result": {"key": KEY}}), "{}")
 
     class Conn:
         def cursor(self):

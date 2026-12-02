@@ -1,10 +1,11 @@
-from flask import Flask, request, jsonify, Blueprint
+from flask import Flask, request, jsonify, Blueprint, g
 import fcntl
 import re
 import time
 from typing import List, Optional
 from kubernetes import client, watch
 import pymysql
+from redis.exceptions import RedisError
 import os
 import requests
 import urllib3
@@ -1679,11 +1680,26 @@ def _now_ms():
     return int(time.time() * 1000)
 
 
+from adapters.provision_admission import approval_identity, document, locked_provision_start, prior_approval
+
+
+def _approval_conflict():
+    return jsonify(infra_error("REGISTER_JOB", "APPROVAL_IDENTITY_CONFLICT",
+                               "request ID already belongs to another or unverifiable approval")), 409
+
+
+def _accepted_job(request_id, job_id):
+    return jsonify({"request_id": request_id, "job_id": job_id, "status": "accepted"}), 202
+
+
 def _register_job(kind, request_id, username, job):
     action = JOB_ACTIONS[kind]
     key = job_key(kind, request_id)
+    identity = getattr(g, "provision_approval", None) if kind == "provision" else None
+    if identity:
+        job["approval_identity"] = identity
     try:
-        if not save_job_input(action.value, key, job):
+        if not getattr(g, "repair_strict_input", False) and not save_job_input(action.value, key, job):
             return jsonify(infra_error(
                 "REGISTER_JOB", "JOB_ALREADY_REGISTERED",
                 f"{kind} job for request {request_id} is already registered and not finished",
@@ -1700,15 +1716,20 @@ def _register_job(kind, request_id, username, job):
     try:
         job_id = log_operation(request_id=key, username=username, action=action,
                                phase=Phase.START, target_state=json.dumps(target, ensure_ascii=False),
-                               start_job=True, raise_errors=True)
+                               start_job=True, raise_errors=True, **(
+                                   {"connection": g.provision_connection} if kind == "provision" and
+                                   getattr(g, "provision_connection", None) is not None else {}))
     except Exception as e:
-        delete_job_input(action.value, key)
+        # A commit may have reached MySQL even if its reply was lost. The next
+        # strict POST recovers the saved input or returns the committed receipt.
+        if identity is None:
+            delete_job_input(action.value, key)
         return jsonify(infra_error("REGISTER_JOB", "JOB_LOG_UNAVAILABLE", str(e))), 503
 
     if kind in ("provision", "migrate"):
         set_pod_creation_status(request_id, "started", "요청 접수")
     app.logger.info(f"[JOB] registered {kind} request_id={request_id} job_id={job_id} username={username}")
-    return jsonify({"request_id": request_id, "job_id": job_id, "status": "accepted"}), 202
+    return _accepted_job(request_id, job_id)
 
 
 def _adoptable_account_uid(username: str, expected_uid, expected_gid=None):
@@ -1768,13 +1789,50 @@ def register_provision(body: ProvisionRequest):
       400: {description: 입력 오류}
       409: {description: 같은 신청의 생성 작업이 아직 끝나지 않음}
     """
+    strict = request.path.endswith("/existing-home")
+    if strict and not (body.home_must_exist and body.account and body.account.expected_uid is not None
+                       and body.account.expected_gid is not None):
+        return jsonify(infra_error("PROVISION", "EXISTING_IDENTITY_REQUIRED",
+                                   "existing-home requires home_must_exist and the exact account UID/GID")), 400
+    try:
+        identity = approval_identity(body) if strict else None
+    except ValueError as error:
+        return jsonify(infra_error("PROVISION", "CONFLICTING_GROUPS", str(error))), 400
+    try:
+        with locked_provision_start(CLUSTER_ID, body.request_id) as (connection, previous):
+            g.provision_connection = connection
+            g.provision_approval = identity
+            if previous:
+                job_id, target = previous
+                if strict or prior_approval(target):
+                    if identity is not None and target.get("approval_identity") == identity:
+                        return _accepted_job(body.request_id, job_id)
+                    return _approval_conflict()
+            else:
+                # An admission process can die after SET NX but before START.
+                # No worker can discover that input. Only its original caller
+                # may publish it and ordinary approval cannot alter its account.
+                pending = load_job_input(Action.PROVISION.value, body.request_id) or {}
+                queued = pending.get("job") or {}
+                if pending and (strict or prior_approval(queued)):
+                    if not strict or queued.get("approval_identity") != identity or pending.get("state") != "queued":
+                        return _approval_conflict()
+                    g.repair_strict_input = True
+                    return _register_job("provision", body.request_id, body.username, queued)
+            return _register_provision_input(body)
+    except (pymysql.MySQLError, RedisError, TimeoutError, ValueError, OSError):
+        app.logger.exception("[JOB] provision admission lookup failed")
+        return jsonify(infra_error("REGISTER_JOB", "APPROVAL_STORE_UNAVAILABLE", "cannot verify approval journal")), 503
+
+
+def _register_provision_input(body):
     username = body.username
     job = {"username": username}
     if body.home_must_exist:
         job["home_must_exist"] = True
     account = body.account
     strict_route = request.path.endswith("/existing-home")
-    if strict_route or body.account_must_exist:
+    if body.account_must_exist:
         if not (body.home_must_exist and account and account.expected_uid is not None and account.expected_gid is not None):
             return jsonify(infra_error("PROVISION", "EXISTING_IDENTITY_REQUIRED",
                                        "existing-home requires home_must_exist and the exact account UID/GID")), 400
@@ -2116,8 +2174,9 @@ def get_job_result(kind, request_id):
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT phase, error_code, created_at, job_id FROM operation_log "
-                "WHERE request_id=%s AND action=%s ORDER BY id DESC LIMIT 1",
+                "SELECT op.phase, op.error_code, op.created_at, op.job_id, op.username, op.target_state, origin.target_state "
+                "FROM operation_log op LEFT JOIN operation_log origin ON origin.id=op.job_id "
+                "WHERE op.request_id=%s AND op.action=%s ORDER BY op.id DESC LIMIT 1",
                 (str(key), action.value),
             )
             row = cur.fetchone()
@@ -2125,10 +2184,30 @@ def get_job_result(kind, request_id):
         conn.close()
     if row is None:
         return jsonify({"request_id": request_id, "kind": kind, "phase": "none"}), 200
-    phase, error_code, created_at, job_id = row
-    return jsonify({"request_id": request_id, "kind": kind, "job_id": job_id, "phase": phase,
+    phase, error_code, created_at, job_id, username, terminal, origin = row
+    result = None
+    if phase == Phase.SUCCESS.value:
+        stored = document(terminal)
+        if "result" in stored:
+            result = stored["result"]
+        else:
+            # Old releases cached by request alone; only an unambiguous,
+            # single-attempt result can be assigned to a pre-upgrade job.
+            old = load_job_result(action.value, key)
+            if old is not None:
+                conn = get_log_db_connection()
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT COUNT(*), MAX(id) FROM operation_log WHERE request_id=%s "
+                                    "AND action=%s AND phase='START' AND job_id=id", (str(key), action.value))
+                        count, only = cur.fetchone()
+                        if count == 1 and only == job_id:
+                            result = old
+                finally:
+                    conn.close()
+    return jsonify({"request_id": request_id, "kind": kind, "job_id": job_id, "username": username, "phase": phase,
                     "error_code": error_code, "updated_at": str(created_at),
-                    "result": load_job_result(action.value, key)}), 200
+                    "approval_identity": document(origin).get("approval_identity"), "result": result}), 200
 
 
 # 한 신청에서 돌려줄 최근 작업 수. 재승인·재회수가 반복돼도 응답이 커지지 않게 한다.

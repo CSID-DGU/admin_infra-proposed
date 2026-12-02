@@ -449,6 +449,7 @@ def _finish_job(kind, request_id, username, phase, error_code=None, error_detail
                 _main.set_pod_creation_status(request_id, "failed", error_code or "작업 실패")
         except Exception:
             _main.app.logger.warning("[JOB] pod status update failed", exc_info=True)
+    result = None
     if phase == Phase.SUCCESS:
         if kind == "provision" and (ctx.get("uid") is None or ctx.get("gid") is None):
             # 계정을 재사용한 작업도 원장의 UID 를 실어 준다 — admin_be 가 계정 기록이 빠진 사용자를
@@ -500,7 +501,7 @@ def _finish_job(kind, request_id, username, phase, error_code=None, error_detail
             except Exception:
                 _main.app.logger.warning("[JOB] pod status update failed", exc_info=True)
     _record_job_result(kind, request_id, username, {
-        "phase": phase.value, "error_code": error_code, "error_detail": error_detail,
+        "phase": phase.value, "error_code": error_code, "error_detail": error_detail, "resources": result,
         "pod_name": ctx.get("pod_name"), "node_name": ctx.get("node") or ctx.get("pod_node_name"),
     })
 
@@ -513,7 +514,9 @@ def _record_job_result(kind, request_id, username, result):
         _main.log_operation(request_id=request_id, username=username, action=action,
                       pod_name=result.get("pod_name"), node_name=result.get("node_name"),
                       phase=Phase(result["phase"]), error_code=result.get("error_code"),
-                      error_detail=result.get("error_detail"), raise_errors=True)
+                      error_detail=result.get("error_detail"), raise_errors=True,
+                      target_state=(json.dumps({"result": result["resources"]}, ensure_ascii=False)
+                                    if result.get("resources") is not None else None))
     except Exception:
         _main.app.logger.exception(f"[JOB] result row write failed, will retry: {kind} request_id={request_id}")
         try:

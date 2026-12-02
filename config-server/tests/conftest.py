@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import itertools
 import os
 import pathlib
@@ -19,6 +20,18 @@ import main  # noqa: E402
 def api_auth_off(monkeypatch):
     """토큰 검사는 test_api_token에서 따로 본다. 나머지 시험은 라우트 동작만 보므로 로컬 개발처럼 검사를 끈다."""
     monkeypatch.setattr(main, "API_AUTH_DISABLED", True)
+
+
+@pytest.fixture(autouse=True)
+def provision_journal(monkeypatch):
+    """A new journal per unit test. The actual lock/SQL adapter has isolated integration coverage."""
+    starts = {}
+    @contextmanager
+    def guard(cluster, request_id):
+        yield None, starts.get((cluster, str(request_id)))
+    monkeypatch.setattr(main, "locked_provision_start", guard)
+    monkeypatch.setattr(main, "load_job_input", lambda *args: None)
+    return starts
 
 
 @pytest.fixture(autouse=True)
