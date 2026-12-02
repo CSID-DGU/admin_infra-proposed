@@ -1,5 +1,8 @@
 """접근 검증 probe(VERIFY_MODE=full) — 판정 규칙 단위 테스트.
 저수준 관찰 도구(_sh, _tcp_check)만 대역으로 바꾸고 판정 로직은 실제로 돈다."""
+import os
+import subprocess
+
 import pytest
 
 import main
@@ -111,9 +114,42 @@ def test_home_io_passes_on_nfs_roundtrip(probe_env):
     assert probe_env["logs"][-1]["phase"] == Phase.SUCCESS
 
 
+@pytest.mark.parametrize("fail_read", [False, True])
+def test_home_io_preserves_existing_file_and_cleans_up(probe_env, monkeypatch, tmp_path, fail_read):
+    home = tmp_path / "test home"
+    home.mkdir()
+    original = home / ".verify-9"
+    original.write_bytes(b"existing user data")
+    before = original.stat()
+    env = dict(os.environ, HOME=str(home))
+    if fail_read:
+        cat = tmp_path / "cat"
+        cat.write_text("#!/bin/sh\nexit 1\n")
+        cat.chmod(0o755)
+        env["PATH"] = str(tmp_path) + os.pathsep + env["PATH"]
+
+    def run_probe_shell(pod, command):
+        # Run the actual user shell in a temporary home; simulate the Pod user and mount.
+        setup = """su() { /bin/sh -c "$5"; }
+df() { echo 'nas:/test 100 0 100 0% /home'; }
+stat() { command stat -c %u "$HOME"; }
+"""
+        result = subprocess.run(["/bin/sh", "-c", setup + command], env=env, capture_output=True, text=True)
+        return result.stdout, result.returncode
+
+    monkeypatch.setattr(verify, "_sh", run_probe_shell)
+    if fail_read:
+        with pytest.raises(StepFailed):
+            verify.step_verify_home_io(dict(CTX))
+    else:
+        verify.step_verify_home_io(dict(CTX))
+    assert list(home.iterdir()) == [original]
+    assert original.read_bytes() == b"existing user data"
+    assert (original.stat().st_ino, original.stat().st_ctime_ns) == (before.st_ino, before.st_ctime_ns)
+
+
 def test_home_io_fails_when_token_cleanup_fails(probe_env):
-    """rm 실패(__SU!=0)를 왕복 실패로 잡는다 — 안 그러면 .verify-<request_id> 잔재가
-    홈에 쌓여 나중 잔재 검사에 걸린다."""
+    """임시 파일을 정리하지 못하면 왕복 검증도 실패해야 한다."""
     probe_env["sh"]["df -P"] = (
         "ok\n__SU=1\n__DF\nnas:/volume1/share/user 100 0 100 1% /home\n__OWNER\n50000", 0)
     with pytest.raises(StepFailed):
