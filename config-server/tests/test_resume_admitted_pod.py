@@ -92,7 +92,7 @@ def test_reclaims_the_original_resources(env, lease_env, monkeypatch, mode, cut)
     ("other-job", "POD_OWNERSHIP_CONFLICT"), ("old-pod", "POD_OWNERSHIP_CONFLICT"),
     ("ledger", "POD_PORT_ALLOCATION_MISMATCH"), ("uid", "POD_OWNERSHIP_CONFLICT"),
     ("node", "POD_OWNERSHIP_CONFLICT"), ("username", "POD_OWNERSHIP_CONFLICT"),
-    ("image", "POD_SPEC_MISMATCH"), ("secret-owner", "POD_SECRET_OWNERSHIP_CONFLICT"),
+    ("image", "POD_SPEC_MISMATCH"), ("secret-ref", "POD_SPEC_MISMATCH"), ("secret-owner", "POD_SECRET_OWNERSHIP_CONFLICT"),
     ("secret-uid", "POD_SECRET_OWNERSHIP_CONFLICT"), ("new-attempt", "POD_OWNERSHIP_CONFLICT"),
 ])
 def test_unproved_identity_holds_all_resources(env, lease_env, monkeypatch, conflict, expected):
@@ -106,6 +106,8 @@ def test_unproved_identity_holds_all_resources(env, lease_env, monkeypatch, conf
         p.metadata.annotations[pod_resume.JOB] = "999999"
     elif conflict == "new-attempt":
         p.metadata.annotations[pod_resume.ADMISSION] = "other-attempt"
+    elif conflict == "secret-ref":
+        p.spec.containers[0].env[0].value_from.secret_key_ref.name = "other-secret"
     elif conflict == "image":
         p.spec.containers[0].image = "wrong:tag"
     elif conflict == "old-pod":

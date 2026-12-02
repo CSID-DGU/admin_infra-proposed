@@ -73,6 +73,9 @@ class FakeV1:
                 node_name=body["spec"]["nodeName"],
                 containers=[types.SimpleNamespace(
                     name=c["name"], image=c["image"],
+                    env=[types.SimpleNamespace(name=e["name"], value_from=types.SimpleNamespace(
+                        secret_key_ref=types.SimpleNamespace(**e["valueFrom"]["secretKeyRef"])))
+                        for e in c.get("env", []) if "secretKeyRef" in e.get("valueFrom", {})],
                     ports=[types.SimpleNamespace(container_port=p["containerPort"]) for p in c.get("ports", [])])
                     for c in body["spec"]["containers"]],
                 volumes=[types.SimpleNamespace(name=v["name"], host_path=types.SimpleNamespace(path=v["hostPath"]["path"]))

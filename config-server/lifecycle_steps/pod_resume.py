@@ -110,20 +110,34 @@ def validate(ctx, pod, *, deleting=False):
                 sorted(p.container_port for p in (actual.ports or [])) !=
                 sorted(p["containerPort"] for p in spec.get("ports", []))):
             hold("POD_SPEC_MISMATCH", ctx["pod_name"])
+        expected_refs = {e["name"]: e["valueFrom"]["secretKeyRef"] for e in spec.get("env", [])
+                         if "secretKeyRef" in e.get("valueFrom", {})}
+        for name, target in expected_refs.items():
+            matches = [e for e in actual.env or [] if e.name == name]
+            ref = matches[0].value_from.secret_key_ref if len(matches) == 1 and matches[0].value_from else None
+            if ref is None or (ref.name, ref.key) != (target["name"], target["key"]):
+                hold("POD_SPEC_MISMATCH", ctx["pod_name"])
 
 
 def recover(ctx, *, required=False):
     """Bind the new worker's API client; a matching name alone never proves ownership."""
     import main
-    for attempt in range(max(1, main.STEP_MAX_ATTEMPTS)):
+    from adapters.job_control import LeaseLost
+    from application.jobs import _StepDegraded
+    limit = max(1, main.STEP_MAX_ATTEMPTS)
+    for attempt in range(limit):
         try:
             return _recover(ctx, required)
-        except (client.exceptions.ApiException, pymysql.OperationalError, OSError, urllib3.exceptions.HTTPError) as exc:
+        except (_StepDegraded, LeaseLost):
+            raise
+        except (client.exceptions.ApiException, pymysql.OperationalError, pymysql.InterfaceError, OSError, urllib3.exceptions.HTTPError) as exc:
             if isinstance(exc, client.exceptions.ApiException) and exc.status not in (0, 409, 429) and 0 < (exc.status or 0) < 500:
                 hold("POD_RECOVERY_READ_FAILED", exc)
-            if attempt + 1 >= max(1, main.STEP_MAX_ATTEMPTS):
+            if attempt + 1 >= limit:
                 hold("POD_RECOVERY_READ_FAILED", exc)
             time.sleep(main.RETRY_DELAY_SEC)
+        except Exception as exc:
+            hold("POD_RECOVERY_READ_FAILED", exc)
 
 
 def _recover(ctx, required):
