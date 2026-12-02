@@ -1290,13 +1290,16 @@ def home_root_is_reachable() -> bool:
     return code == 0
 
 
-def other_homes_owned_by(uid: int, username: str) -> list:
+def other_homes_owned_by(uid: int, username: str, *, require_complete=False) -> list:
     """username 말고 uid 소유인 홈 이름들. #201 이전에는 지워진 번호가 다른 사람에게 다시 나갔으므로,
     그 사람들도 회수돼 원장에 없으면 홈 소유자만이 번호를 나눠 쓴 흔적이다."""
     root = shlex.quote(os.environ["NFS_USER_SHARE_PATH"])
     with _nas_ssh_client() as ssh:
         code, out = _ssh_capture(ssh, f"stat -c '%u %n' {root}/*")
     rows = [line.split(" ", 1) for line in out.splitlines() if " " in line]
+    if require_complete and (code or not rows or len(rows) != len(out.splitlines()) or
+                             any(not owner.isdecimal() for owner, _ in rows)):
+        raise RuntimeError("incomplete NAS home owner listing")
     if code != 0 and not rows:
         raise RuntimeError(f"cannot list home owners under {root}: exit {code}")
     return sorted(posixpath.basename(path) for owner, path in rows

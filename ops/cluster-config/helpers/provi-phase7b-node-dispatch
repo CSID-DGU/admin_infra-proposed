@@ -8,7 +8,7 @@ readonly PROFILE='lab-node-v1'
 readonly DELEGATE='/usr/local/sbin/provi-phase7b-lab-node-admin'
 readonly NAME_RE='[a-z_][a-z0-9_-]{0,31}'
 readonly ID_RE='[0-9]+'
-readonly PRIVATE_ID_RE='[2-6][0-9]{4}'
+readonly PRIVATE_ID_RE='[1-6][0-9]{4}'
 readonly K8S_RE='[a-z0-9]([-a-z0-9.]{0,61}[a-z0-9])?'
 
 die() { echo "phase7b-node-dispatch: $*" >&2; exit 64; }
@@ -70,9 +70,12 @@ case "$action" in
   list|nfs-list|idmap-group-sync) ;;
   check-identity\ *|deploy\ *)
     if [[ "$action" =~ ^(check-identity|deploy)\ ${NAME_RE}\ (${PRIVATE_ID_RE})\ (${PRIVATE_ID_RE})$ ]]; then
-      [[ "${BASH_REMATCH[2]}" != 65534 && "${BASH_REMATCH[3]}" != 65534 ]] || die 'reserved uid/gid'
+      uid="${BASH_REMATCH[2]}"; gid="${BASH_REMATCH[3]}"
+      [[ "$uid" != 65534 && "$gid" != 65534 ]] || die 'reserved uid/gid'
+      [[ ( "$uid" == 1* && "$gid" == 1* ) || ( "$uid" != 1* && "$gid" != 1* ) ]] || die 'mixed legacy and managed IDs'
     else
       [[ "$action" =~ ^(check-identity|deploy)\ ${NAME_RE}\ ${ID_RE}$ ]] || die 'invalid node action'
+      [[ ! "${action##* }" =~ ^0*1[0-9]{4}$ ]] || die 'legacy IDs require the primary GID'
     fi
     ;;
   remove\ *)

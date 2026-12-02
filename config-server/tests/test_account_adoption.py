@@ -142,3 +142,73 @@ def test_strict_worker_checks_identity_again_before_touching_home(etc):
     with main.app.app_context(), pytest.raises(main.StepFailed) as missing:
         home.step_restore_missing_home({"username": "absent", "request_id": "42", "home_must_exist": True})
     assert missing.value.body["error"] == "ACCOUNT_NOT_FOUND"
+
+
+def legacy_request():
+    return {"request_id": "42", "username": "labfixture", "home_must_exist": True,
+            "account": {"passwd_hash": HASH, "expected_uid": 10104, "expected_gid": 10103,
+                        "primary_group_name": "labfixtureg"}}
+
+
+@pytest.mark.parametrize("case", ["ok", "farm", "ordinary", "mixed", "no_group", "no_ad", "add_group", "only_uid"])
+def test_legacy_pair_requires_strict_lab_ad_existing_home(etc, api, registered, monkeypatch, case):
+    data = legacy_request()
+    route = "/operations/provision" if case in ("ordinary", "only_uid") else "/operations/provision/existing-home"
+    monkeypatch.setattr(main, "CLUSTER_ID", "FARM" if case == "farm" else "LAB")
+    monkeypatch.setitem(main.app.config, "KRB5_REALM", "" if case == "no_ad" else "LAB.TEST")
+    monkeypatch.setattr(main, "UID_MIN", 20000)
+    if case == "mixed":
+        data["account"]["expected_gid"] = 20001
+    if case == "no_group":
+        del data["account"]["primary_group_name"]
+    if case == "only_uid":
+        del data["account"]["expected_gid"]
+    if case == "add_group":
+        data["supplementary_groups"] = [{"name": "a_team", "gid": 70001}]
+    result = api.post(route, json=data)
+    if case == "ok":
+        assert result.status_code == 202
+        job = registered[0]
+        assert job["legacy_identity"] == {"uid": 10104, "gid": 10103, "group": "labfixtureg"}
+        assert main._job_steps("provision", job)[0] is main.step_verify_legacy_identity
+    else:
+        assert result.status_code == 400 and not registered
+
+
+def test_new_admissions_get_exclusive_home_semantics_and_old_jobs_keep_recovery(etc, api, registered):
+    from application import jobs
+    api.post("/operations/provision", json=_body(None))
+    job = registered[0]
+    assert job["new_home_only"] and jobs._job_ctx("provision", "41", job)["new_home_only"]
+    del job["new_home_only"]
+    assert "new_home_only" not in jobs._job_ctx("provision", "41", job)
+
+
+def test_legacy_keytab_uses_existing_only_even_if_user_disappears(monkeypatch):
+    commands = []
+    def disappeared(command):
+        commands.append(command)
+        raise RuntimeError("AD user disappeared")
+    monkeypatch.setattr(main, "CLUSTER_ID", "LAB")
+    monkeypatch.setattr(main, "_farm_ad_ssh", disappeared)
+    with pytest.raises(ValueError):
+        main._create_krb5_principal_and_secret("labfixture", 10104, 10103, request_id="42")
+    with pytest.raises(RuntimeError, match="disappeared"):
+        main._create_krb5_principal_and_secret("labfixture", 10104, 10103, request_id="42", legacy_group="labfixtureg")
+    assert commands == ["export-existing labfixture 10104 10103 labfixtureg"]
+
+
+def test_reusing_a_legacy_ledger_account_requires_its_home_after_import(monkeypatch):
+    from lifecycle_steps import home
+    seen = []
+    monkeypatch.setattr(main, "CLUSTER_ID", "LAB")
+    monkeypatch.setattr(home, "_ledger_ids", lambda _: (10104, 10103))
+    monkeypatch.setattr(main, "log_operation", lambda **_: None)
+    def must_exist(name, uid, gid, **options):
+        seen.append((name, uid, gid, options))
+        raise main.HomeOwnerMismatch("missing home")
+    monkeypatch.setattr(main, "create_user_home_directory", must_exist)
+    with pytest.raises(main.StepFailed) as rejected:
+        home.step_restore_missing_home({"request_id": "42", "username": "labfixture"})
+    assert rejected.value.body["error"] == "HOME_OWNER_MISMATCH"
+    assert seen == [("labfixture", 10104, 10103, {"must_exist": True})]

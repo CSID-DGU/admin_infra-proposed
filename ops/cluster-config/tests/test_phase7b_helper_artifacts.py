@@ -848,9 +848,118 @@ def test_lab_node_dispatch_validates_both_ids_before_calling_delegate(tmp_path):
         "/usr/local/sbin/provi-phase7b-lab-node-admin", str(delegate))
     def call(args):
         return subprocess.run(["bash", "-c", script], env={**os.environ,"SSH_ORIGINAL_COMMAND":"lab-node-v1 "+args}, capture_output=True, text=True)
-    for args in ("check-identity alice 21006 21005", "deploy alice 21006 21005", "deploy alice 21006"):
+    for args in ("check-identity alice 10104 10103", "deploy alice 10104 10103",
+                 "check-identity alice 21006 21005", "deploy alice 21006 21005", "deploy alice 21006"):
         result = call(args)
         assert result.returncode == 0 and result.stdout == args
     for args in ("deploy alice 21006 0", "deploy alice 21006 65534", "check-identity alice 21006 11000",
-                 "deploy alice 21006 21005 extra"):
+                 "deploy alice 10104", "deploy alice 010104", "deploy alice 10104 21005", "deploy alice 21006 21005 extra"):
         assert call(args).returncode != 0
+
+
+@pytest.mark.parametrize("case,ok", [("matching", True), ("uidctl_pair", True), ("foreign_uid_group", False), ("missing", False), ("changed_gid", False),
+                                     ("shared_primary", False), ("group_alias", False), ("protected", False),
+                                     ("replaced_after_export", False)])
+def test_directory_legacy_reader_checks_unique_unix_identity_before_export(case, ok, tmp_path):
+    helper = read("delegates/provi-phase7b-lab-directory-admin")
+    config = tmp_path / "config"
+    config.write_text("LAB_KRB5_REALM=LAB.TEST\nLAB_NIS_DOMAIN=lab\n")
+    helper = helper.replace("CONFIG=/etc/provi/phase7b-lab-directory.env", f"CONFIG={config}")
+    helper = helper.replace('$(stat -c \'%U:%G:%a:%h\' "$CONFIG")', "root:root:644:1")
+    # Exercise the actual delegate and embedded read-only query using test LDAP and samba-tool processes.
+    package = tmp_path / "samba"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "auth.py").write_text("def system_session(): return None\n")
+    (package / "param.py").write_text("class LoadParm:\n    def load_default(self): pass\n")
+    (package / "samdb.py").write_text(textwrap.dedent("""
+        import os
+        class SamDB:
+            def __init__(self, **kwargs): pass
+            def search(self, expression, attrs):
+                case = os.environ['TEST_CASE']
+                if 'objectClass=user' in expression:
+                    assert all(v in expression for v in ('uidNumber=10104', 'gidNumber=10103', 'sAMAccountName=alice'))
+                    user = {'sAMAccountName':[b'alice'], 'uidNumber':[b'10104'], 'gidNumber':[b'10103'],
+                            'userAccountControl':[b'512'], 'objectGUID':[b'u' * 16]}
+                    if case == 'replaced_after_export' and os.path.exists(os.environ['CALLS']):
+                        user['objectGUID'] = [b'x' * 16]
+                    if case == 'missing': return []
+                    if case == 'protected': user['adminCount'] = [b'1']
+                    if case == 'changed_gid': user['gidNumber'] = [b'10109']
+                    if case == 'shared_primary': return [user, dict(user, sAMAccountName=[b'other'], uidNumber=[b'10999'])]
+                    return [user]
+                assert 'gidNumber=10103' in expression
+                group = {'sAMAccountName':[b'aliceg'], 'gidNumber':[b'10103'], 'objectGUID':[b'g' * 16]}
+                if case in ('uidctl_pair', 'foreign_uid_group'):
+                    extra = {'sAMAccountName':[b'alice_gid'], 'gidNumber':[b'10104'], 'objectGUID':[b'p' * 16]}
+                    if case == 'foreign_uid_group': extra['member'] = [b'CN=other,DC=lab']
+                    return [group, extra]
+                return [group, group] if case == 'group_alias' else [group]
+    """))
+    samba = tmp_path / "samba-tool"
+    log = tmp_path / "calls"
+    samba.write_text('#!/bin/sh\necho "$1 $2" >> "$CALLS"\n'
+                     '[ "$1" = domain ] && [ "$2" = exportkeytab ] || exit 91\n'
+                     'printf dummy > "$3"\n')
+    samba.chmod(0o755)
+    env = dict(os.environ, PYTHONPATH=str(tmp_path), PATH=f"{tmp_path}:{os.environ['PATH']}",
+               TEST_CASE=case, CALLS=str(log))
+    def call(command):
+        return subprocess.run(["bash", "-c", helper], env=dict(env, SSH_ORIGINAL_COMMAND=command),
+                              text=True, capture_output=True)
+    for command in ("verify-existing", "export-existing"):
+        result = call(f"{command} alice 10104 10103 aliceg")
+        assert (result.returncode == 0) == (ok or (case == "replaced_after_export" and command == "verify-existing")), result.stderr
+        if result.returncode:
+            assert not result.stdout
+    assert (log.read_text().splitlines() if log.exists() else []) == (["domain exportkeytab"] if ok or case == "replaced_after_export" else [])
+    for command in ("prepare alice 10104 10103", "create alice 10104 10103", "group-create aliceg 10103"):
+        assert call(command).returncode != 0
+    assert (log.read_text().splitlines() if log.exists() else []) == (["domain exportkeytab"] if ok or case == "replaced_after_export" else [])
+
+
+@pytest.mark.parametrize("case,ready", [("matching", True), ("uid_reverse", False), ("group", False),
+                                        ("home_owner", False), ("symlink", False), ("local_mount", False)])
+def test_node_refuses_keytab_write_until_legacy_owner_matches(case, ready, tmp_path):
+    helper = read("delegates/provi-phase7b-lab-node-admin")
+    config = tmp_path / "config"
+    root = tmp_path / "homes4"
+    root.mkdir()
+    home = root / "alice"
+    if case == "symlink":
+        home.symlink_to(root)
+    else:
+        home.mkdir()
+    config.write_text(f"LAB_KRB5_REALM=LAB.TEST\nLAB_NIS_DOMAIN=lab\nLAB_NODE_HOME_ROOT_TEMPLATE='{tmp_path}/homes{{index}}'\n")
+    helper = helper.replace("CONFIG=/etc/provi/phase7b-lab-node.env", f"CONFIG={config}").replace(
+        '$(stat -c \'%U:%G:%a:%h\' "$CONFIG")', "root:root:644:1")
+    log = tmp_path / "install-log"
+    commands = {
+        "hostname": "echo lab4",
+        "findmnt": '[ "$TEST_CASE" = local_mount ] && echo ext4 || echo nfs4',
+        "getent": """if [ "$1" = group ]; then
+            test "$TEST_CASE" != group || exit 2
+            echo 'aliceg:x:10103:'
+        elif [ "$TEST_CASE" = uid_reverse ] && [ "$2" = 10104 ]; then
+            echo 'other:x:10104:10103::/home/other:/bin/bash'
+        else
+            echo 'alice:x:10104:10103::/home/alice:/bin/bash'
+        fi""",
+        "stat": 'if [ "$1" = -c ] && [ "$2" = %u ]; then [ "$TEST_CASE" = home_owner ] && echo 10109 || echo 10104; else exec /usr/bin/stat "$@"; fi',
+        "install": 'echo called >> "$INSTALL_LOG"; exit 91',
+        "nfsidmap": "exit 1",
+    }
+    for name, script in commands.items():
+        executable = tmp_path / name
+        executable.write_text(f"#!/bin/sh\n{script}\n")
+        executable.chmod(0o755)
+    def call(action):
+        env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", TEST_CASE=case, INSTALL_LOG=str(log),
+                   SSH_ORIGINAL_COMMAND=f"{action} alice 10104 10103")
+        return subprocess.run(["bash", "-c", helper], env=env, capture_output=True, text=True)
+    probe = call("check-identity")
+    assert probe.returncode == 0, probe.stderr
+    assert (probe.stdout.strip() == "identity_state=ready") == ready
+    assert call("deploy").returncode != 0
+    assert log.exists() == ready

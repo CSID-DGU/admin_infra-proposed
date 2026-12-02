@@ -38,7 +38,7 @@ NIS_DOMAIN="$LAB_NIS_DOMAIN"
 # config-server의 SSH 한도(75초)보다 짧아야 한다. 마지막 조회 한 번(최대 15초)까지 더해도 넘지 않게 둔다.
 REPLICATION_WAIT_SECONDS=45
 
-read -r ACTION ARG1 ARG2 ARG3 <<< "${SSH_ORIGINAL_COMMAND:-}"
+read -r ACTION ARG1 ARG2 ARG3 ARG4 EXTRA <<< "${SSH_ORIGINAL_COMMAND:-}"
 
 # 2번째 인자는 액션에 따라 사용자명이거나 그룹명이다. 문자 규칙은 같다 —
 # 이 값이 samba-tool 인자와 LDAP 검색식에 들어가므로 여기서 먼저 막는다.
@@ -127,12 +127,81 @@ export_user_keytab() (
   dir="$(mktemp -d)"
   trap 'rm -rf -- "$dir"' EXIT
   samba-tool domain exportkeytab "$dir/keytab" --principal="${USERNAME}@${REALM}" >/dev/null
-  if [[ "$ACTION" == prepare ]]; then printf '%s ' "$1"; fi
+  if [[ "$ACTION" == prepare || "$ACTION" == export-existing ]]; then printf '%s ' "$1"; fi
   base64 -w0 "$dir/keytab"
 )
 
 case "$ACTION" in
+  verify-existing|export-existing)
+    USERNAME="$ARG1"; UID_ARG="$ARG2"; GID_ARG="$ARG3"; GROUPNAME="$ARG4"
+    [[ -z "$EXTRA" && "$UID_ARG" =~ ^1[0-9]{4}$ && "$GID_ARG" =~ ^1[0-9]{4}$ && "$GROUPNAME" =~ $VALID_NAME_RE ]] || exit 64
+    # The Unix primary group read by NSS/NFS can differ from the Windows primaryGroupID.
+    verified_ad_objects() {
+      python3 - "$USERNAME" "$UID_ARG" "$GID_ARG" "$GROUPNAME" <<'PY'
+import sys
+from samba.auth import system_session
+from samba.param import LoadParm
+from samba.samdb import SamDB
+
+name, uid, gid, group = sys.argv[1:]
+lp = LoadParm()
+lp.load_default()
+db = SamDB(url='/var/lib/samba/private/sam.ldb', session_info=system_session(), lp=lp)
+
+def attr(row, field):
+    return [bytes(value).decode() for value in row.get(field, [])]
+
+ids = f'(uidNumber={uid})(uidNumber={gid})(gidNumber={uid})(gidNumber={gid})'
+users = db.search(expression=f'(&(objectClass=user)(|(sAMAccountName={name}){ids}))',
+                  attrs=['sAMAccountName', 'uidNumber', 'gidNumber', 'distinguishedName', 'userAccountControl', 'adminCount', 'servicePrincipalName',
+                         'objectGUID', 'msDS-KeyVersionNumber'])
+if len(users) != 1:
+    raise SystemExit('legacy UID and private GID must belong to exactly one AD user')
+user = users[0]
+if (attr(user, 'sAMAccountName'), attr(user, 'uidNumber'), attr(user, 'gidNumber')) != ([name], [uid], [gid]):
+    raise SystemExit('existing AD user name, UID and primary GID must match')
+flags = int(attr(user, 'userAccountControl')[0])
+if not flags & 0x200 or flags & (0x2 | 0x800 | 0x1000 | 0x2000) or attr(user, 'adminCount') == ['1'] or attr(user, 'servicePrincipalName'):
+    raise SystemExit('service, disabled and protected accounts cannot be imported')
+group_ids = f'(gidNumber={gid})(gidNumber={uid})'
+groups = db.search(expression=f'(&(objectClass=group)(|(sAMAccountName={group})(msSFU30Name={group}){group_ids}))',
+                   attrs=['sAMAccountName', 'msSFU30Name', 'gidNumber', 'adminCount', 'objectGUID', 'member'])
+primary = [row for row in groups if attr(row, 'gidNumber') == [gid]]
+if len(primary) != 1 or group not in (attr(primary[0], 'sAMAccountName') + attr(primary[0], 'msSFU30Name')):
+    raise SystemExit('existing AD Unix group name and GID must match uniquely')
+if any(attr(row, 'adminCount') == ['1'] for row in groups):
+    raise SystemExit('protected groups cannot be imported')
+extra = [row for row in groups if attr(row, 'gidNumber') != [gid]]
+if extra:
+    # uidctl creates this private user_gid group before selecting the actual Unix primary group.
+    # It may be unused or list the owner. Do not grant membership in it or modify it.
+    own_dn = {dn.casefold() for dn in attr(user, 'distinguishedName')}
+    if (uid == gid or len(extra) != 1 or attr(extra[0], 'gidNumber') != [uid]
+            or attr(extra[0], 'sAMAccountName') != [f'{name}_gid']
+            or group in attr(extra[0], 'msSFU30Name')
+            or not {dn.casefold() for dn in attr(extra[0], 'member')}.issubset(own_dn)):
+        raise SystemExit('unexpected or shared group with the legacy UID')
+guids = [bytes(row['objectGUID'][0]) for row in [user, *primary, *extra]]
+if any(len(guid) != 16 for guid in guids):
+    raise SystemExit('missing object identifiers')
+print(*(guid.hex() for guid in guids), *attr(user, 'msDS-KeyVersionNumber'))
+PY
+    }
+    snapshot="$(verified_ad_objects)"
+    if [[ "$ACTION" == verify-existing ]]; then
+      printf 'existing\n'
+    else
+      # Resolve again after key extraction. Never publish a keytab from an account replaced during the export.
+      payload="$(export_user_keytab existing)"
+      current="$(verified_ad_objects)"
+      [[ "$current" == "$snapshot" ]] || { echo "AD identity changed during key export" >&2; exit 1; }
+      printf '%s' "$payload"
+    fi
+    ;;
   create|prepare)
+    [[ -z "$ARG4$EXTRA" ]] || exit 64
+    # A legacy account can only be read. Ordinary prepare never creates it, even after a concurrent deletion.
+    [[ ! "$ARG2" =~ ^0*1[0-9]{4}$ && ! "$ARG3" =~ ^0*1[0-9]{4}$ ]] || exit 64
     USERNAME="$ARG1"; UID_ARG="$ARG2"; GID_ARG="$ARG3"
     GROUPNAME="${USERNAME}_gid"
     [[ "$UID_ARG" =~ $VALID_ID_RE ]] || { echo "invalid uid" >&2; exit 1; }
@@ -207,6 +276,7 @@ PY
     echo "decs_ad_identity_deleted username=${USERNAME}"
     ;;
   group-create)
+    [[ ! "$ARG2" =~ ^0*1[0-9]{4}$ ]] || exit 64
     GROUPNAME="$ARG1"; GID_ARG="$ARG2"
     [[ "$GID_ARG" =~ $VALID_ID_RE ]] || { echo "invalid gid" >&2; exit 1; }
     # <사용자>_gid 는 create가 만드는 개인 그룹 이름이다. 공용 그룹이 그 이름을 쓰면

@@ -1248,7 +1248,7 @@ def build_pod_spec(
                           node_name=target_node, resource_type="kerberos",
                           action=Action.DEPLOY_KRB5, phase=Phase.START)
             try:
-                if _main.CLUSTER_ID == "LAB" and primary_gid != uid:
+                if _main.CLUSTER_ID == "LAB" and (primary_gid != uid or _main._legacy_lab_id(uid)):
                     _main._deploy_krb5_to_farm(username, uid, target_node, primary_gid)
                 else:
                     _main._deploy_krb5_to_farm(username, uid, target_node)
@@ -1580,6 +1580,38 @@ def _allocate_next_gid(lines, min_gid: int = 20000, issued_max: int = 0) -> int:
         candidate += 1
     return candidate
 
+def step_verify_legacy_identity(ctx):
+    """Verify the actual LAB RFC2307 identity and the non-symlink home before adding a ledger record."""
+    identity = ctx["legacy_identity"]
+    name = ctx["username"]
+    uid, gid, group = identity["uid"], identity["gid"], identity["group"]
+    if (_main.CLUSTER_ID != "LAB" or not _main._ad_enabled() or not ctx.get("home_must_exist")
+            or not all(_main._legacy_lab_id(i) for i in (uid, gid))):
+        raise _main.StepFailed(_main.infra_error("PROVISION", "LEGACY_IDENTITY_REQUIRED",
+                               "strict LAB existing-home preconditions required"), 409, retry=False)
+    if ctx.get("name") and (ctx.get("expected_uid"), ctx.get("expected_gid"), ctx.get("pg_name")) != (uid, gid, group):
+        raise _main.StepFailed(_main.infra_error("PROVISION", "EXISTING_IDENTITY_MISMATCH",
+                               "inconsistent ledger import request"), 409, retry=False)
+    if ctx.get("expected_identity"):
+        with _main.ledger_lock():
+            try:
+                ledger_uid = _main._adoptable_account_uid(name, uid, gid)
+            except ValueError as error:
+                raise _main.StepFailed(_main.infra_error("PROVISION", "EXISTING_IDENTITY_MISMATCH",
+                                       str(error)), 409, retry=False) from error
+            groups = [entry["name"] for line in _main.read_group_lines()
+                      if (entry := _main.parse_group_line(line)) and entry["gid"] == gid]
+        if ledger_uid != uid or groups != [group]:
+            raise _main.StepFailed(_main.infra_error("PROVISION", "EXISTING_IDENTITY_MISMATCH",
+                                   "local ledger group or user changed"), 409, retry=False)
+    if _main._farm_ad_ssh(f"verify-existing {name} {uid} {gid} {group}").strip() != "existing":
+        raise _main.StepFailed(_main.infra_error("PROVISION", "EXISTING_IDENTITY_MISMATCH",
+                               "existing AD identity not verified"), 409, retry=False)
+    if _main.user_home_owner_uid(name) != uid or _main.other_homes_owned_by(uid, name, require_complete=True):
+        raise _main.StepFailed(_main.infra_error("PROVISION", "HOME_OWNER_MISMATCH",
+                               "unique existing home owner required"), 409, retry=False)
+
+
 def _returning_owner_uid(ctx):
     """이 사람이 예전에 쓰던 uid 이고 NAS 홈이 지금도 그 uid 소유면 (그 번호, 같은 번호를 가진 다른 홈 이름들).
     아니면 (None, []).
@@ -1589,13 +1621,17 @@ def _returning_owner_uid(ctx):
     후보는 같은 작업의 앞선 시도가 받은 uid(되감기 재시도)와 admin_be 가 보낸 expected_uid 다.
     그 값만 믿지 않고 홈 소유자로 한 번 더 확인해, 기록이 틀려도 남의 홈을 넘겨받지 않게 한다.
     홈이 없으면 지킬 데이터가 없으므로 새 번호를 준다."""
-    candidates = [int(c) for c in (ctx.get("uid"), ctx.get("expected_uid")) if c is not None]
+    previous_uid = ctx.get("uid") if not ctx.get("new_home_only") or ctx.get("home_created") else None
+    candidates = [int(c) for c in (previous_uid, ctx.get("expected_uid")) if c is not None]
     if ctx.get("expected_gid") is not None:
         candidates = [ctx["expected_uid"]]
     if not candidates:
         if ctx.get("home_must_exist"):
             raise _main.StepFailed(_main.infra_error("CREATE_ACCOUNT", "EXPECTED_UID_REQUIRED",
                                    "provide account.expected_uid when registering an existing home"), 400, retry=False)
+        if ctx.get("new_home_only") and _main.user_home_owner_uid(ctx["name"]) is not None:
+            raise _main.StepFailed(_main.infra_error("CREATE_ACCOUNT", "HOME_OWNER_MISMATCH",
+                                   "existing home requires verified previous ownership"), 409, retry=False)
         return None, []
     request_id, name = ctx["request_id"], ctx["name"]
     # 원장에 이미 있으면 계정 단계가 USER_ALREADY_EXISTS 로 바로 멈춘다 — NAS 장애가 그 원인을 가리지 않게 한다.
@@ -1631,7 +1667,9 @@ def _reclaim_uid(ctx, uid, sharers, passwd_lines) -> int:
     request_id, name = ctx["request_id"], ctx["name"]
     own_groups = {name, ctx.get("pg_name") or name}
     conflict = None
-    if uid < _main.UID_MIN or (_main.UID_MAX is not None and uid > _main.UID_MAX):
+    legacy = (ctx.get("legacy_identity") or {}).get("uid") == uid and ctx.get("home_must_exist")
+    if not legacy and ((_main.CLUSTER_ID == "LAB" and _main._legacy_lab_id(uid)) or uid < _main.UID_MIN
+                       or (_main.UID_MAX is not None and uid > _main.UID_MAX)):
         conflict = f"uid {uid} is outside {_main.UID_MIN}~{_main.UID_MAX}"
     else:
         holder = next((r["name"] for l in passwd_lines
@@ -1668,7 +1706,12 @@ def step_create_account(ctx):
     _main.log_operation(request_id=request_id, username=name, resource_type="account",
                   action=Action.CREATE_ACCOUNT, phase=Phase.START)
     # NAS 조회는 원장 잠금 밖에서 한다 — 잠금을 쥔 채 SSH 를 기다리면 다른 계정 작업이 모두 멈춘다.
+    if ctx.get("legacy_identity"):
+        step_verify_legacy_identity(ctx)
     returning_uid, uid_sharers = _returning_owner_uid(ctx)
+    if ctx.get("legacy_identity") and returning_uid != ctx["legacy_identity"]["uid"]:
+        raise _main.StepFailed(_main.infra_error("CREATE_ACCOUNT", "EXISTING_IDENTITY_MISMATCH",
+                               "legacy owner changed before ledger registration"), 409, retry=False)
     try:
         with _main.ledger_lock(), _main.LockedFile(_main.app.config["PASSWD_PATH"], "r+") as f:
             content = f.read()
@@ -1683,7 +1726,8 @@ def step_create_account(ctx):
             if returning_uid is not None:
                 uid = _reclaim_uid(ctx, returning_uid, uid_sharers, lines)
             else:
-                uid = _main._allocate_next_uid(lines, min_uid=_main.UID_MIN,
+                minimum = max(20000, _main.UID_MIN) if _main.CLUSTER_ID == "LAB" else _main.UID_MIN
+                uid = _main._allocate_next_uid(lines, min_uid=minimum,
                                                issued_max=_main.read_issued_id_max("uid"))
                 if _main.UID_MAX is not None and uid > _main.UID_MAX:
                     _main.log_operation(request_id=request_id, username=name, resource_type="account",
@@ -1712,7 +1756,8 @@ def step_create_account(ctx):
                     raise _main.StepFailed(_main.infra_error(
                         "CREATE_ACCOUNT", "EXPECTED_GID_CONFLICT", "requested private UID/GID or group name is in use"),
                         409, retry=False)
-            _main.record_issued_id("uid", max(uid, gid))
+            if not ctx.get("legacy_identity"):
+                _main.record_issued_id("uid", max(uid, gid))
 
             # 쓰기 시작 표시(#210). 이 이름의 계정이 없음을 잠금 안에서 확인한 직후, 계정 파일에 쓰기 전에
             # 이 작업의 진행 기록에 남긴다. 이 단계 도중 제어기가 죽으면 이어받은 쪽이 이 표시로 "이 작업이
@@ -1868,7 +1913,15 @@ def step_create_home(ctx):
             ctx["home_reused"] = True
         else:
             created = _main.create_user_home_directory(name, ctx["uid"], ctx["gid"])
+            if created is False and ctx.get("new_home_only") and not ctx.get("home_created"):
+                # Another creator or a lost success reply. Preserve the ledger and home for explicit verification.
+                raise _main.StepFailed(_main.infra_error("CREATE_HOME_DIRECTORY", "HOME_CREATION_UNCONFIRMED",
+                                       f"{name}: existing home has no confirmed creation receipt"), 409, retry=False)
+            if created:
+                ctx["home_created"] = True
             ctx["home_reused"] = not created
+    except _main.StepFailed:
+        raise
     except Exception as e:
         # 소유자 불일치는 NAS 장애가 아니라 사람이 uid 를 맞춰 줘야 하는 상황이다. 재시도해도
         # 같은 결과이므로 오류 코드를 갈라서, 감수자가 저널만 보고 원인을 알 수 있게 한다.
@@ -1881,7 +1934,7 @@ def step_create_home(ctx):
         _main.log_operation(request_id=request_id, username=name, resource_type="storage",
                       action=Action.CREATE_HOME, phase=_main._fail_phase(e),
                       error_code=code, error_detail=str(e))
-        if mismatch:
+        if mismatch and not ctx.get("legacy_identity"):
             _main._rollback_user(name)  # Only the account registered by the preceding create step.
         detail = str(e) if mismatch else f"failed to prepare home directory for {name}"
         raise _main.StepFailed(_main.infra_error("CREATE_HOME_DIRECTORY", code, detail), 500,
@@ -1898,8 +1951,9 @@ def step_create_krb5_principal(ctx):
     _main.log_operation(request_id=request_id, username=name, resource_type="kerberos",
                   action=Action.CREATE_KRB5_PRINCIPAL, phase=Phase.START)
     try:
+        options = {"legacy_group": ctx["legacy_identity"]["group"]} if ctx.get("legacy_identity") else {}
         ctx["ad_principal_created"] = _main._create_krb5_principal_and_secret(
-            name, ctx["uid"], ctx["gid"], request_id=request_id)
+            name, ctx["uid"], ctx["gid"], request_id=request_id, **options)
     except Exception as e:
         _main.app.logger.exception("[ACCOUNTS] KRB5 principal preparation failed for user=%s", name)
         _main.log_operation(request_id=request_id, username=name, resource_type="kerberos",
