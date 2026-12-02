@@ -299,9 +299,8 @@ def test_failed_start_of_a_node_mount_pod_does_not_touch_the_node(env, nodes, mo
     assert res["phase"] != "SUCCESS" and nodes.calls == []
 
 
-def test_retry_of_the_same_pod_asks_the_node_again(env, nodes, monkeypatch):
-    """Pod 생성이 실패해 같은 Pod 이름으로 다시 만들 때마다 nfs-attach 를 다시 부른다. 노드는 남아 있는 것을
-    그대로 답하고 마지막 attach 시각을 새로 적는다(그래야 정리 작업이 그 사이에 지우지 않는다)."""
+def test_retry_of_the_same_pod_keeps_its_nfs_client(env, nodes, monkeypatch):
+    """A retry after an ambiguous create keeps the original NFS client and manifest."""
     e = env
     real_create, failures = e.v1.create_namespaced_pod, [1]
 
@@ -315,8 +314,7 @@ def test_retry_of_the_same_pod_asks_the_node_again(env, nodes, monkeypatch):
     res = _provision(e, "306", "exp-np-n6")
     assert res["phase"] == "SUCCESS", rows(e, "306")
     pod_name = res["result"]["pod_name"]
-    # 첫 시도: attach → Pod 생성 실패 → detach(지움). 다시 시도: attach(새로 만듦) → Pod 생성
-    assert [c.split()[0] for c in nodes.commands()] == ["nfs-attach", "nfs-detach", "nfs-attach"]
+    assert [c.split()[0] for c in nodes.commands()] == ["nfs-attach"]
     assert all(c.split()[-1] == pod_name for c in nodes.commands())
     assert list(nodes.made["farm2"]) == [(NS, pod_name)]
 

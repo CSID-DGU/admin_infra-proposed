@@ -610,7 +610,8 @@ def create_nodeport_services(username: str, namespace: str, pod_name: str, extra
             ports = svc.spec.ports or []
             if (labels.get("app") != "ailab-nodeport" or labels.get("username") != username
                     or len(refs) != 1 or refs[0].kind != "Pod" or refs[0].name != pod_name or refs[0].uid != owner_uid
-                    or len(ports) != 1 or ports[0].target_port != ports[0].port
+                    or svc.spec.type != "NodePort" or svc.spec.selector not in (service_selector(pod_name), service_selector(pod_name, True))
+                    or len(ports) != 1 or ports[0].protocol != "TCP" or ports[0].target_port != ports[0].port
                     or (ports[0].port, ports[0].node_port) not in wanted):
                 hold("POD_SERVICE_OWNERSHIP_CONFLICT", pod_name)
             retained.add((ports[0].port, ports[0].node_port))

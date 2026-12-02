@@ -102,7 +102,7 @@ DEFER_DONE = {"step_build_pod_spec": "step_create_pod_k8s"}
 SAVED_CTX_KEYS = ("uid", "gid", "pod_name", "node", "allocated_ports", "pod_node_name",
                   "verify_ports", "verify_node", "home_created", "account_write_started",
                   "old_pod_name", "from_node", "skipped", "skip_reason", "old_pod_cleanup", "committed_image",
-                  "committed_image_node", "pod_nfs_node", "pod_spec", "created_pod_uid", "pod_cleanup_error")
+                  "committed_image_node", "pod_nfs_node", "pod_spec", "created_pod_uid", "created_secret_uid", "pod_cleanup_error")
 
 def _saved_ctx(ctx):
     return {k: ctx[k] for k in SAVED_CTX_KEYS if k in ctx}
@@ -694,7 +694,7 @@ def _run_job(kind, request_id, username, job_id=None):
                     raise _StepDegraded(rw.step_name, "RETRIES_EXHAUSTED", rw.err, unknowable=False) from rw.err
                 rewinds += 1
                 if rw.restart_from == "step_build_pod_spec":
-                    for key in ("pod_spec", "created_pod_uid", "allocated_ports"):
+                    for key in ("pod_spec", "created_pod_uid", "created_secret_uid", "allocated_ports"):
                         ctx.pop(key, None)
                 i = names.index(rw.restart_from)
                 dropped = set(names[i:])

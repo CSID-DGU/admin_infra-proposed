@@ -30,6 +30,8 @@ class FakeV1:
         body.metadata.resource_version = "1"
         self.secrets[name] = {"data": dict(body.string_data or {}), "owners": [], "metadata": body.metadata}
 
+        return body
+
     def read_namespaced_secret(self, name, namespace):
         if name not in self.secrets:
             raise ApiException(status=404, reason="Not Found")
@@ -954,7 +956,7 @@ def test_ad_replication_failure_in_baseline_fails_once(env, monkeypatch):
     assert calls.count("ad_replicated") == 1 and "krb5_deploy" not in calls
 
 
-def test_rewind_exhausted_is_handed_off_as_degraded(env, monkeypatch):
+def test_service_retries_exhausted_preserves_the_pod(env, monkeypatch):
     """되감기를 다 써도 안 되면 같은 단계 재시도 소진과 똑같이 DEGRADED로 넘긴다(계정은 점검용으로 보존)."""
     e = env
     monkeypatch.setattr(main, "create_nodeport_services", _fail_first(e, "svc_create", n=99))
@@ -964,7 +966,7 @@ def test_rewind_exhausted_is_handed_off_as_degraded(env, monkeypatch):
     res = result(e, "provision", "806")
     assert res["phase"] == "FAIL" and res["error_code"] == "DEGRADED"
     assert [c[0] for c in e.calls].count("svc_create") == main.STEP_MAX_ATTEMPTS
-    assert e.v1.pods == {}                                             # 새 Pod는 단계가 정리했다
+    assert len(e.v1.pods) == 1                                          # 서비스 실패가 정상 Pod를 지우지 않는다
     assert "exp-np-rw6" in passwd_names()
     detail = e.db.execute("SELECT error_detail FROM operation_log WHERE request_id='806'"
                           " AND action='PROVISION' AND phase='FAIL'").fetchone()[0]

@@ -64,21 +64,32 @@ def read_pod(ctx):
         return None
 
 
-def validate(ctx, pod):
+def validate_manifest(ctx):
+    import main
+    saved = ctx.get("pod_spec") or {}
+    meta = saved.get("metadata") or {}
+    labels = meta.get("labels") or {}
+    expected = annotations(ctx) if ctx.get("allocated_ports") else {}
+    if (not expected or meta.get("name") != ctx["pod_name"] or meta.get("namespace") != main.app.config["NAMESPACE"]
+            or labels.get("username") != ctx["username"] or labels.get("pod_name") != ctx["pod_name"]
+            or (saved.get("spec") or {}).get("nodeName") != main.require_placement_node(ctx["node"])
+            or any((meta.get("annotations") or {}).get(k) != v for k, v in expected.items())):
+        hold("POD_OWNERSHIP_CONFLICT", ctx["pod_name"])
+
+
+def validate(ctx, pod, *, deleting=False):
     import main
     meta = pod.metadata
     labels = meta.labels or {}
     saved = ctx.get("pod_spec") or {}
     expected = annotations(ctx) if ctx.get("allocated_ports") else {}
-    wanted = saved.get("metadata", {})
+    validate_manifest(ctx)
     containers = {c.name: c for c in pod.spec.containers}
-    if (not expected or not saved
-            or any((wanted.get("annotations") or {}).get(k) != v for k, v in expected.items())
-            or any((meta.annotations or {}).get(k) != v for k, v in expected.items())
+    if (any((meta.annotations or {}).get(k) != v for k, v in expected.items())
             or (meta.name, meta.namespace, pod.spec.node_name) !=
                (ctx["pod_name"], main.app.config["NAMESPACE"], main.require_placement_node(ctx["node"]))
             or not meta.uid or (ctx.get("created_pod_uid") and ctx["created_pod_uid"] != meta.uid)
-            or meta.deletion_timestamp or labels.get("username") != ctx["username"]
+            or (meta.deletion_timestamp and not deleting) or labels.get("username") != ctx["username"]
             or labels.get("app") != "ailab-guest" or labels.get("managed-by") != "ailab-infra"
             or labels.get("pod_name") != ctx["pod_name"]):
         hold("POD_OWNERSHIP_CONFLICT", ctx["pod_name"])
@@ -112,6 +123,7 @@ def _recover(ctx, required):
         if required or ctx.get("created_pod_uid"):
             hold("OWNED_POD_MISSING", ctx["pod_name"])
         if ctx.get("pod_spec"):
+            validate_manifest(ctx)
             check_allocations(ctx)
         else:
             # A legacy checkpoint did not prove who allocated an orphan Secret/port set.

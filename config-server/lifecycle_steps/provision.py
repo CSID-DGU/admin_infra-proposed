@@ -326,7 +326,7 @@ def login_password_for_recreate(v1, ns, old_pod_name, user_info):
 
 
 def ensure_account_secret(v1, ns, pod_name, username, passwd_hash, *, job_annotations=None):
-    """Pod가 읽을 로그인 비밀번호 해시 Secret을 만든다(있으면 새 값으로 바꾼다). 해시가 비거나 형식이 다르면 만들지 않는다."""
+    """Create the Pod login Secret. An existing Secret is never replaced during admission."""
     body = client.V1Secret(
         metadata=client.V1ObjectMeta(name=account_secret_name(pod_name), namespace=ns, annotations=job_annotations,
                                      labels={"app": "ailab-account", "ailab.dgu/pod": pod_name, "username": username}),
@@ -334,22 +334,20 @@ def ensure_account_secret(v1, ns, pod_name, username, passwd_hash, *, job_annota
         string_data={"USER_PW_HASH": checked_login_password_hash(passwd_hash)},
     )
     try:
-        v1.create_namespaced_secret(namespace=ns, body=body)
+        return v1.create_namespaced_secret(namespace=ns, body=body)
     except client.exceptions.ApiException as e:
-        if e.status != 409:
+        if e.status != 409 or job_annotations is None:
             raise
-        if job_annotations is None:
-            raise
-        else:
-            secret = v1.read_namespaced_secret(account_secret_name(pod_name), ns)
-            check_owned_secret(secret, pod_name, username, job_annotations)
+        secret = v1.read_namespaced_secret(account_secret_name(pod_name), ns)
+        check_owned_secret(secret, pod_name, username, job_annotations)
+        return secret
 
 
-def check_owned_secret(secret, pod_name, username, annotations, pod_uid=None):
+def check_owned_secret(secret, pod_name, username, annotations, pod_uid=None, expected_uid=None):
     meta = secret.metadata
     labels = meta.labels or {}
     refs = meta.owner_references or []
-    if (not meta.uid or labels.get("app") != "ailab-account" or labels.get("username") != username
+    if (not meta.uid or (expected_uid and meta.uid != expected_uid) or labels.get("app") != "ailab-account" or labels.get("username") != username
             or labels.get("ailab.dgu/pod") != pod_name
             or any((meta.annotations or {}).get(k) != v for k, v in annotations.items())
             or (refs and not (len(refs) == 1 and refs[0].kind == "Pod"
@@ -361,7 +359,8 @@ def finish_owned_secret(v1, ns, ctx, pod):
     """Recover the gap between create and ownerReference without replacing a password."""
     name = account_secret_name(ctx["pod_name"])
     secret = v1.read_namespaced_secret(name, ns)
-    check_owned_secret(secret, ctx["pod_name"], ctx["username"], pod_resume.annotations(ctx), pod.metadata.uid)
+    check_owned_secret(secret, ctx["pod_name"], ctx["username"], pod_resume.annotations(ctx),
+                       pod.metadata.uid, ctx.get("created_secret_uid"))
     if not secret.metadata.owner_references:
         v1.patch_namespaced_secret(name, ns, {"metadata": {
             "resourceVersion": secret.metadata.resource_version,
@@ -471,7 +470,7 @@ def cleanup_pod_step(ctx, v1=None, delete_services=False):
     try:
         pod = pod_resume.read_pod(ctx)
         if pod is not None:
-            pod_resume.validate(ctx, pod)
+            pod_resume.validate(ctx, pod, deleting=bool(ctx.get("pod_cleanup_error")))
             if not ctx.get("created_pod_uid"):
                 pod_resume.hold("POD_CLEANUP_OWNERSHIP_UNCONFIRMED", name)
         if not ctx.get("pod_cleanup_error") or pod_resume.allocation_rows(ctx):
@@ -483,15 +482,17 @@ def cleanup_pod_step(ctx, v1=None, delete_services=False):
                 raise
             secret = None
         if secret:
-            check_owned_secret(secret, name, ctx["username"], pod_resume.annotations(ctx), ctx.get("created_pod_uid"))
+            check_owned_secret(secret, name, ctx["username"], pod_resume.annotations(ctx),
+                               ctx.get("created_pod_uid"), ctx.get("created_secret_uid"))
         log_tail = None
         if pod:
             try:
                 log_tail = v1.read_namespaced_pod_log(name, ns, tail_lines=POD_FAILURE_LOG_LINES)
             except Exception:
                 pass
-            v1.delete_namespaced_pod(name, ns, body=client.V1DeleteOptions(
-                preconditions=client.V1Preconditions(uid=pod.metadata.uid)))
+            if not pod.metadata.deletion_timestamp:
+                v1.delete_namespaced_pod(name, ns, body=client.V1DeleteOptions(
+                    preconditions=client.V1Preconditions(uid=pod.metadata.uid)))
             if pod_resume.read_pod(ctx) is not None:
                 _main.wait_for_pod_deleted(v1, name, ns)
             if pod_resume.read_pod(ctx) is not None:
@@ -920,10 +921,21 @@ def step_create_pod_k8s(ctx):
     if managed and pod_resume.recover(ctx):
         return
 
+    secret = None
     if managed:
+        try:
+            secret = v1.read_namespaced_secret(account_secret_name(pod_name), ns)
+        except client.exceptions.ApiException as exc:
+            if exc.status != 404:
+                raise
+            if ctx.get("created_secret_uid"):
+                pod_resume.hold("OWNED_SECRET_MISSING", pod_name)
+        if secret:
+            check_owned_secret(secret, pod_name, username, pod_resume.annotations(ctx),
+                               expected_uid=ctx.get("created_secret_uid"))
         ctx["_checkpoint"]()  # do not send a create from an uncommitted in-memory checkpoint
     try:
-        passwd_hash = login_password_hash(ctx["user_info"])
+        passwd_hash = None if secret else login_password_hash(ctx["user_info"])
     except LoginPasswordMissing as e:
         _main.set_pod_creation_status(request_id, "failed", "로그인 비밀번호 없음")
         if managed:
@@ -943,8 +955,12 @@ def step_create_pod_k8s(ctx):
                   node_name=best_node, resource_type="pod",
                   action=Action.CREATE_POD_K8S, phase=Phase.START)
     try:
-        ensure_account_secret(v1, ns, pod_name, username, passwd_hash,
-                              job_annotations=pod_resume.annotations(ctx) if managed else None)
+        if secret is None:
+            secret = ensure_account_secret(v1, ns, pod_name, username, passwd_hash,
+                                           job_annotations=pod_resume.annotations(ctx) if managed else None)
+        if managed:
+            ctx["created_secret_uid"] = secret.metadata.uid
+            ctx["_checkpoint"]()
         created = v1.create_namespaced_pod(
             namespace=ns,
             body=ctx["pod_spec"]
@@ -955,7 +971,7 @@ def step_create_pod_k8s(ctx):
             finish_owned_secret(v1, ns, ctx, created)
         else:
             own_account_secret(v1, ns, pod_name, created)
-    except _main._StepDegraded:
+    except (_main._StepDegraded, LeaseLost):
         raise
     except client.exceptions.ApiException as e:
         if managed and pod_resume.recover(ctx):
