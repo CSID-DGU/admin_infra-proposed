@@ -40,9 +40,9 @@ def test_lab5_and_lab10_are_never_scheduled():
     assert set(node_exporter_values) == {
         "lab-mgmt", "lab1", "lab3", "lab4", "lab6", "lab7", "lab8", "lab9"
     }
-    assert set(dcgm_values) == {"lab2", "lab3", "lab4", "lab6"}
+    # Config Server resolves a node's GPUs from DCGM metrics, so every LAB GPU node needs the exporter.
+    assert set(dcgm_values) == {f"lab{i}" for i in range(1, 11)}
     assert {"lab5", "lab10"}.isdisjoint(node_exporter_values)
-    assert {"lab5", "lab10"}.isdisjoint(dcgm_values)
 
 
 def test_dcgm_image_and_required_metrics_are_pinned():

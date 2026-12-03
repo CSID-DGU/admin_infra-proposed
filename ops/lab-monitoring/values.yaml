@@ -414,7 +414,7 @@ extraManifests:
                   - matchExpressions:
                       - key: kubernetes.io/hostname
                         operator: In
-                        values: [lab2, lab3, lab4, lab6]
+                        values: [lab1, lab2, lab3, lab4, lab5, lab6, lab7, lab8, lab9, lab10]
           containers:
             - name: exporter
               image: nvcr.io/nvidia/k8s/dcgm-exporter@sha256:0b98c0aceb106d3eac170bbaf21e70da7bc3a5136991fced511ea1f3dd0022e0

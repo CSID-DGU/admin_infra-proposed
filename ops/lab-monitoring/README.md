@@ -17,11 +17,13 @@ operators and the LAB Config Server.  It is not a temporary probe release.
   process is not stopped or replaced.
 - Node exporter is scraped once per minute with a 45-second bound so the
   slower `lab8` collectors remain observable without increasing host load.
-- DCGM exporter allowlist: `lab2`, `lab3`, `lab4`, `lab6`
-- `lab5` and `lab10` are explicitly absent from both allowlists and are not
-  mutated by this release.
-- DCGM image is the digest already cached and previously observed on the four
-  LAB GPU nodes:
+- DCGM exporter allowlist: every LAB GPU node, `lab1`-`lab10`. Config Server
+  finds a node's GPUs from these metrics (`DCGM_FI_DEV_GPU_UTIL{Hostname=...}`),
+  so a GPU node without the exporter cannot receive a Pod ("no GPU of ... on
+  node ...; found: none"). Mixed nodes are reported per model, e.g. `lab5`
+  shows both RTX A6000 and RTX PRO 5000.
+- `lab5` and `lab10` are absent from the node exporter allowlist.
+- DCGM image is pinned by digest:
   `nvcr.io/nvidia/k8s/dcgm-exporter@sha256:0b98c0aceb106d3eac170bbaf21e70da7bc3a5136991fced511ea1f3dd0022e0`
 - DCGM resources are requested at 512 MiB and limited at 1 GiB.  The exporter
   normally uses about 500 MiB on these nodes, so the earlier 512 MiB limit
