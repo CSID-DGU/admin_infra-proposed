@@ -201,9 +201,10 @@ def allocate_nodeports(username, pod_name, node_name, ports):
                 )
 
             _main.app.logger.debug(f"[NODEPORT] used ports count={len(used)}")
+            lo, hi = _main.nodeport_range_for(node_name)
             available = [
-                p for p in range(_main.NODEPORT_MIN, _main.NODEPORT_MAX + 1)
-                if p not in used
+                p for p in range(lo, hi + 1)
+                if p not in used and p not in _main.NODEPORT_RESERVED
             ]
 
             _main.app.logger.debug(f"[NODEPORT] available ports count={len(available)}")
@@ -214,10 +215,10 @@ def allocate_nodeports(username, pod_name, node_name, ports):
             result_ports = []
 
             for idx, port in enumerate(ports):
-                _main.app.logger.debug(f"[NODEPORT] assigning internal_port={port['internal_port']}")
-
                 node_port = available[idx]
-                _main.app.logger.info(f"[NODEPORT] allocated {port['internal_port']} -> {node_port}")
+                # internal_port가 없으면(여유 포트) 컨테이너 안 번호를 외부 번호와 같게 둔다.
+                internal_port = port.get("internal_port") or node_port
+                _main.app.logger.info(f"[NODEPORT] allocated {internal_port} -> {node_port}")
 
                 cur.execute("""
                     INSERT INTO nodeport_allocations
@@ -227,13 +228,13 @@ def allocate_nodeports(username, pod_name, node_name, ports):
                     username,
                     pod_name,
                     node_name,
-                    port["internal_port"],
+                    internal_port,
                     node_port,
                     port.get("usage_purpose", "custom")
                 ))
 
                 result_ports.append({
-                    "internal_port": port["internal_port"],
+                    "internal_port": internal_port,
                     "external_port": node_port,
                     "usage_purpose": port.get("usage_purpose", "custom")
                 })
@@ -1339,8 +1340,13 @@ def build_pod_spec(
     _main.app.logger.debug(f"[POD SPEC] base ports={ports}")
 
     # WAS 추가 포트
-    additional_ports = user_info.get("additional_ports", [])
+    # 여유 포트는 신청 포트가 아니라 Pod를 만들 때마다 새로 받는다. 재생성 입력에 예전 여유 포트가 섞여 와도 버린다 —
+    # 옛 번호를 내부 포트로 이어받으면 새 외부 번호와 어긋난다.
+    additional_ports = [p for p in user_info.get("additional_ports", [])
+                        if p.get("usage_purpose") != _main.SPARE_PORT_PURPOSE]
     ports.extend(additional_ports)
+    ports.extend({"internal_port": None, "usage_purpose": _main.SPARE_PORT_PURPOSE}
+                 for _ in range(_main.SPARE_PORTS_PER_POD))
     _main.app.logger.info(f"[POD SPEC] final ports={ports}")
 
     # additional_ports에 novnc 포트가 포함돼 있으면 entrypoint.sh가 noVNC를 띄우도록 ENABLE_VNC 주입

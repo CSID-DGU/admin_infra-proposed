@@ -202,6 +202,35 @@ SHARED_GID_MAX = int(os.getenv("SHARED_GID_MAX", "0")) or None
 # 사용자 Pod NodePort 대역 — 클러스터 전체에서 공유되므로 스택끼리 같은 순간 같은 포트를 고르지 않게 나눈다.
 NODEPORT_MIN = int(os.getenv("NODEPORT_MIN", "30000"))
 NODEPORT_MAX = int(os.getenv("NODEPORT_MAX", "32767"))
+# 대역 안이지만 사용자 Pod에 주지 않는 포트(쉼표 구분). LAB은 공인 9000번대를 노드로 그대로 넘기므로 노드가 이미 쓰는
+# 9099·9100·9400처럼 호스트·모니터링 포트와 같은 번호를 피한다.
+NODEPORT_RESERVED = frozenset(int(p) for p in os.getenv("NODEPORT_RESERVED", "").replace(" ", "").split(",") if p)
+# Pod마다 SSH·Jupyter·신청 포트 외에 더 여는 여유 포트 수. 여유 포트는 컨테이너 안 번호가 외부 번호와 같아서
+# 사용자가 안에서 그 번호로 서비스를 열면 그대로 밖에서 닿는다. 안내 메일에는 적지 않는다(usage_purpose "spare").
+SPARE_PORTS_PER_POD = int(os.getenv("SPARE_PORTS_PER_POD", "0"))
+# 노드별 대역 "lab1=9000-9099,lab2=9100-9199". LAB 방화벽은 공인 포트를 노드마다 100개씩 그 노드로 넘기므로
+# Pod가 놓인 노드의 대역에서 주어야 그 노드만 살아 있으면 접속된다. 적지 않은 노드는 NODEPORT_MIN~MAX를 쓴다.
+
+
+def _parse_nodeport_ranges(raw):
+    ranges = {}
+    for item in (raw or "").replace(" ", "").split(","):
+        if not item:
+            continue
+        node, span = item.split("=", 1)
+        lo, hi = (int(x) for x in span.split("-", 1))
+        if lo > hi:
+            raise ValueError(f"NODEPORT_NODE_RANGES: {item} has min > max")
+        ranges[node.lower()] = (lo, hi)
+    return ranges
+
+
+NODEPORT_NODE_RANGES = _parse_nodeport_ranges(os.getenv("NODEPORT_NODE_RANGES", ""))
+
+
+def nodeport_range_for(node_name):
+    return NODEPORT_NODE_RANGES.get((node_name or "").lower(), (NODEPORT_MIN, NODEPORT_MAX))
+SPARE_PORT_PURPOSE = "spare"
 # 실행 방식(baseline | noprobe | full). 세 방식은 같은 제어기·같은 단계 함수를 쓰고 이 값 하나로만 갈린다.
 # baseline: 재시도·결과 확인·이어하기 없이 운영과 같은 뒷정리 후 종료 / noprobe: 복구 기능 /
 # full: noprobe + 실제 접근 시험. 이름은 RUN_MODE 가 정본이고 VERIFY_MODE 는 기존 배포 호환용 별칭이다.

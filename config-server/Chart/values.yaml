@@ -101,6 +101,12 @@ accounts:
 nodeport:
   min: 30000
   max: 32767
+  # 대역 안이지만 Pod에 주지 않는 포트
+  reserved: []
+  # Pod마다 더 여는 여유 포트 수(컨테이너 안 번호 = 외부 번호)
+  sparePerPod: 0
+  # 노드별 대역. 예: {lab1: "9000-9099", lab2: "9100-9199"}. 없는 노드는 min~max
+  nodeRanges: {}
 
 verifyMode: noprobe
 faultInjection: false

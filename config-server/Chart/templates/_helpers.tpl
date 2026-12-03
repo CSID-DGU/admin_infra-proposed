@@ -419,6 +419,12 @@ gpu-check-state
   value: {{ .Values.nodeport.min | quote }}
 - name: NODEPORT_MAX
   value: {{ .Values.nodeport.max | quote }}
+- name: NODEPORT_RESERVED
+  value: {{ join "," (.Values.nodeport.reserved | default list) | quote }}
+- name: NODEPORT_NODE_RANGES
+  value: {{ include "containerssh-config-server.nodeportNodeRanges" . | quote }}
+- name: SPARE_PORTS_PER_POD
+  value: {{ .Values.nodeport.sparePerPod | default 0 | quote }}
 - name: IMAGE_HELPER_IMAGE
   value: {{ include "containerssh-config-server.image" . | quote }}
 - name: VERIFY_MODE
@@ -612,4 +618,12 @@ gpu-check-state
 {{- else -}}
 {{- printf "%s:%s" $repository (required "image.tag를 지정해야 합니다" .Values.image.tag) -}}
 {{- end -}}
+{{- end -}}
+
+{{- define "containerssh-config-server.nodeportNodeRanges" -}}
+{{- $items := list -}}
+{{- range $node, $span := (.Values.nodeport.nodeRanges | default dict) -}}
+{{- $items = append $items (printf "%s=%s" $node $span) -}}
+{{- end -}}
+{{- join "," $items -}}
 {{- end -}}
