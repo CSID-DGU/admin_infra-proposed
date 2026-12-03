@@ -686,7 +686,8 @@ def full(env, monkeypatch):
         if "klist" in cmd:
             return e.probe_klist if hasattr(e, "probe_klist") else ("", 0)
         if "nvidia-smi" in cmd:
-            return "1", 0
+            # VERIFY_GPU 출력: 배정값 줄 + `uuid, name`. 가상 환경은 farm2 RTX A5000 1장.
+            return "__ENV=all\nGPU-virtual-0, NVIDIA RTX A5000", 0
         return "", 0
 
     def passwd_names_lines():

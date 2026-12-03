@@ -34,6 +34,12 @@ def test_missing_gpus_compares_one_by_one():
     assert c.missing_gpus([A], "") == [A]
 
 
+def test_extra_gpus_finds_unassigned_visible():
+    assert c.extra_gpus([A], f"{A}\n") == []
+    assert c.extra_gpus([A], f"{A}\n{B}\n") == [B]
+    assert c.extra_gpus([A, B], "Failed to initialize NVML: GPU is lost") == []
+
+
 class FakeLog:
     def __getattr__(self, _):
         return lambda *a, **k: None

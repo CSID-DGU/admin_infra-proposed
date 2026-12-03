@@ -70,6 +70,12 @@ def missing_gpus(assigned, visible_output):
     return [g for g in assigned if g not in visible]
 
 
+def extra_gpus(assigned, visible_output):
+    """배정하지 않았는데 컨테이너 안에서 보이는 GPU. 섞인 노드(LAB5)에서 다른 종류가 붙으면 유실 검사로는 잡히지 않는다."""
+    visible = [line.strip() for line in (visible_output or "").splitlines() if line.strip().startswith(_UUID_PREFIXES)]
+    return [g for g in visible if g not in set(assigned)]
+
+
 def tcp_ssh_alive(host, port=SSH_PORT, timeout=SSH_TIMEOUT_SEC) -> bool:
     """sshd가 배너를 돌려주는지. 인증은 하지 않는다."""
     if not host:
@@ -164,6 +170,10 @@ def check_gpu_pods() -> None:
             try:
                 output = _exec(v1, pod_name, ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"])
                 lost = missing_gpus(assigned, output)
+                extra = extra_gpus(assigned, output)
+                if extra:
+                    kinds.append("gpu_extra")
+                    problems.append(f"GPU 과다 노출: 배정하지 않은 GPU {len(extra)}개가 보임 ({', '.join(extra)})")
                 if lost:
                     gpu_lost = True
                     node_gpu["lost"] += 1
