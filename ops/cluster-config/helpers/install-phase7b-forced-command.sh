@@ -17,6 +17,7 @@ NAS_NETWORK=''
 POD_MOUNT_ROOT=''
 MOUNT_OPTIONS='rw,hard,vers=4.0,sec=krb5,proto=tcp,rsize=131072,wsize=131072,timeo=600,retrans=2,nconnect=1'
 PREFIX="${PHASE7B_INSTALL_ROOT:-}"
+STORAGE_GSS_HELPER_SHA256='f10a58410db9adf851bf028c48977a0a17518328385c6be5d7c89fe3c718cca7'
 
 usage() {
   echo "usage: $0 --role node|directory|storage --account USER --public-key-file FILE [role-specific LAB options]" >&2
@@ -133,6 +134,11 @@ if [[ "$ROLE" == storage ]]; then
   for command in id python3 stat sudo; do
     command -v "$command" >/dev/null 2>&1 || { echo "required storage helper command is absent: $command" >&2; exit 1; }
   done
+  storage_gss_source="$script_dir/delegates/decs-nfs-flush-gss"
+  [[ -f "$storage_gss_source" && ! -L "$storage_gss_source" ]] \
+    || { echo 'storage GSS flush helper source is missing or unsafe' >&2; exit 1; }
+  [[ "$(sha256sum "$storage_gss_source" | awk '{print $1}')" == "$STORAGE_GSS_HELPER_SHA256" ]] \
+    || { echo 'storage GSS flush helper source digest is not canonical' >&2; exit 1; }
 else
   [[ -z "$STORAGE_ROOT" ]] || { echo 'storage root is storage-role only' >&2; exit 1; }
 fi
@@ -207,7 +213,10 @@ fi
 # Complete the no-clobber preflight before the first write.
 if [[ "$ROLE" == storage ]]; then
   config="$PREFIX/etc/provi/phase7b-storage-helper.json"
+  storage_gss_helper="$PREFIX/usr/local/sbin/decs-nfs-flush-gss"
   [[ ! -e "$config" && ! -L "$config" ]] || { echo 'storage helper config already exists' >&2; exit 1; }
+  [[ ! -e "$storage_gss_helper" && ! -L "$storage_gss_helper" ]] \
+    || { echo 'storage GSS flush helper already exists' >&2; exit 1; }
 fi
 if [[ "$ROLE" == node || "$ROLE" == directory ]]; then
   delegate_source="$script_dir/delegates/provi-phase7b-lab-${ROLE/node/node}-admin"
@@ -299,9 +308,12 @@ chmod 0644 "$authorized_keys"
 printf '%s\n' "$managed_line" >> "$authorized_keys"
 
 config_sha='none'
+storage_gss_helper='none'
+storage_gss_helper_sha='none'
 sudoers_sha="$(sha256sum "$sudoers" | awk '{print $1}')"
 if [[ "$ROLE" == storage ]]; then
   config="$PREFIX/etc/provi/phase7b-storage-helper.json"
+  storage_gss_helper="$PREFIX/usr/local/sbin/decs-nfs-flush-gss"
   [[ ! -e "$config" && ! -L "$config" ]] || { echo 'storage helper config already exists' >&2; exit 1; }
   tmp="$(mktemp)"
   printf '{"root":"%s","idmapDomain":"%s"}\n' "$STORAGE_ROOT" "$IDMAP_DOMAIN" > "$tmp"
@@ -309,6 +321,14 @@ if [[ "$ROLE" == storage ]]; then
   CREATED_PATHS+=("$config")
   rm -f "$tmp"
   config_sha="$(sha256sum "$config" | awk '{print $1}')"
+
+  # Publication is deliberately inert: the helper is installed and receipted,
+  # but only the later, allowlisted storage-dispatch request may execute it.
+  install -o root -g root -m 0755 "$storage_gss_source" "$storage_gss_helper"
+  CREATED_PATHS+=("$storage_gss_helper")
+  storage_gss_helper_sha="$(sha256sum "$storage_gss_helper" | awk '{print $1}')"
+  [[ "$storage_gss_helper_sha" == "$STORAGE_GSS_HELPER_SHA256" ]] \
+    || { echo 'installed storage GSS flush helper digest changed' >&2; exit 1; }
 fi
 
 
@@ -372,6 +392,8 @@ tmp="$(mktemp)"
   printf 'authorized_keys=%s\nmarker=%s\npublic_key_sha256=%s\n' "$authorized_keys" "$marker" "$key_sha"
   printf 'sudoers=%s\nsudoers_sha256=%s\n' "$sudoers" "$sudoers_sha"
   printf 'storage_config_sha256=%s\n' "$config_sha"
+  printf 'storage_gss_helper=%s\nstorage_gss_helper_sha256=%s\n' \
+    "$storage_gss_helper" "$storage_gss_helper_sha"
   printf 'delegate_sha256=%s\npod_delegate_sha256=%s\n' "$delegate_sha" "$pod_delegate_sha"
   printf 'helper_env_sha256=%s\npod_config_sha256=%s\n' "$helper_env_sha" "$pod_config_sha"
 } > "$tmp"

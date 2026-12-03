@@ -14,6 +14,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPERS = ROOT / "helpers"
+CANONICAL_STORAGE_GSS_HELPER_SHA256 = (
+    "f10a58410db9adf851bf028c48977a0a17518328385c6be5d7c89fe3c718cca7"
+)
 
 
 def read(name):
@@ -167,6 +170,7 @@ def test_installer_uses_root_owned_forced_sudo_boundary_and_receipted_rollback()
     for key in (
         "dispatcher_sha256", "sudoers_sha256", "delegate_sha256",
         "pod_delegate_sha256", "helper_env_sha256", "pod_config_sha256",
+        "storage_gss_helper_sha256",
     ):
         assert key in install
         assert key in rollback
@@ -196,6 +200,53 @@ def test_installer_uses_root_owned_forced_sudo_boundary_and_receipted_rollback()
     assert "pre-existing .ssh must be root:root 0711" in install
     assert "pre-existing authorized_keys must be root:root 0644 with one link" in install
     assert 'install -o root -g root -m 0644 "$tmp" "$authorized_keys"' in rollback
+
+
+def test_storage_installer_publishes_exact_gss_helper_without_executing_it():
+    install = read("install-phase7b-forced-command.sh")
+    upgrade = read("upgrade-phase7b-storage-gss-helper.sh")
+    helper = HELPERS / "delegates/decs-nfs-flush-gss"
+
+    assert subprocess.run(
+        ["sha256sum", str(helper)], capture_output=True, text=True, check=True
+    ).stdout.split()[0] == CANONICAL_STORAGE_GSS_HELPER_SHA256
+    assert "STORAGE_GSS_HELPER_SHA256='" + CANONICAL_STORAGE_GSS_HELPER_SHA256 + "'" in install
+    assert 'install -o root -g root -m 0755 "$storage_gss_source" "$storage_gss_helper"' in install
+    assert 'CREATED_PATHS+=("$storage_gss_helper")' in install
+    assert 'storage_gss_helper_sha256=%s' in install
+    install_lines = install.splitlines()
+    for index, line in enumerate(install_lines):
+        if line.lstrip().startswith('"$storage_gss_helper"'):
+            assert "printf " in install_lines[index - 1]
+    assert 'helper_execution_performed=no' in upgrade
+    upgrade_lines = upgrade.splitlines()
+    for index, line in enumerate(upgrade_lines):
+        if line.lstrip().startswith('"$helper"'):
+            assert "printf " in upgrade_lines[index - 1]
+    assert 'sudo -n /usr/local/sbin/decs-nfs-flush-gss' not in install + upgrade
+
+
+def test_storage_install_receipts_and_rollback_removes_exact_gss_helper(tmp_path):
+    result, prefix, _ = run_installer_with_disposable_root(tmp_path, "storage")
+
+    assert result.returncode == 0, result.stderr
+    helper = prefix / "usr/local/sbin/decs-nfs-flush-gss"
+    receipt = prefix / "var/lib/provi-phase7b-helper/storage.receipt"
+    assert helper.is_file() and not helper.is_symlink()
+    assert stat.S_IMODE(helper.stat().st_mode) == 0o755
+    assert subprocess.run(
+        ["sha256sum", str(helper)], capture_output=True, text=True, check=True
+    ).stdout.split()[0] == CANONICAL_STORAGE_GSS_HELPER_SHA256
+    receipt_text = receipt.read_text()
+    assert f"storage_gss_helper={helper}\n" in receipt_text
+    assert (
+        "storage_gss_helper_sha256=" + CANONICAL_STORAGE_GSS_HELPER_SHA256 + "\n"
+        in receipt_text
+    )
+
+    rolled_back = run_rollback_with_disposable_root(prefix, "storage")
+    assert rolled_back.returncode == 0, rolled_back.stderr
+    assert not helper.exists()
 
 
 ROLE_ACCOUNTS = {
@@ -349,6 +400,94 @@ def run_rollback_with_disposable_root(prefix, role):
     env["PHASE7B_INSTALL_ROOT"] = str(prefix)
     command = [str(HELPERS / "rollback-phase7b-forced-command.sh"), role]
     return run_phase7b_root_command(command, env)
+
+
+def make_storage_install_legacy_and_run_gss_upgrade(prefix):
+    """Model the deployed pre-helper receipt without changing unrelated bytes."""
+    receipt = prefix / "var/lib/provi-phase7b-helper/storage.receipt"
+    helper = prefix / "usr/local/sbin/decs-nfs-flush-gss"
+    helper.unlink()
+    legacy = "".join(
+        line for line in receipt.read_text().splitlines(keepends=True)
+        if not line.startswith("storage_gss_helper=")
+        and not line.startswith("storage_gss_helper_sha256=")
+    )
+    receipt.write_text(legacy)
+    receipt.chmod(0o600)
+    env = os.environ.copy()
+    env["PHASE7B_INSTALL_ROOT"] = str(prefix)
+    command = [str(HELPERS / "upgrade-phase7b-storage-gss-helper.sh")]
+    return run_phase7b_root_command(command, env)
+
+
+def test_legacy_storage_upgrade_is_no_clobber_receipted_and_rollback_safe(tmp_path):
+    installed, prefix, _ = run_installer_with_disposable_root(tmp_path, "storage")
+    assert installed.returncode == 0, installed.stderr
+
+    upgraded = make_storage_install_legacy_and_run_gss_upgrade(prefix)
+    assert upgraded.returncode == 0, upgraded.stderr
+    assert "PHASE7B_STORAGE_GSS_HELPER_UPGRADE=success" in upgraded.stdout
+    assert "helper_execution_performed=no" in upgraded.stdout
+
+    helper = prefix / "usr/local/sbin/decs-nfs-flush-gss"
+    receipt = prefix / "var/lib/provi-phase7b-helper/storage-gss-helper.receipt"
+    assert helper.is_file() and not helper.is_symlink()
+    assert stat.S_IMODE(helper.stat().st_mode) == 0o755
+    assert receipt.is_file() and not receipt.is_symlink()
+    assert stat.S_IMODE(receipt.stat().st_mode) == 0o400
+    assert subprocess.run(
+        ["sha256sum", str(helper)], capture_output=True, text=True, check=True
+    ).stdout.split()[0] == CANONICAL_STORAGE_GSS_HELPER_SHA256
+    assert "helper_execution_performed=no\n" in receipt.read_text()
+
+    before_helper = helper.read_bytes()
+    before_receipt = receipt.read_bytes()
+    duplicate_env = os.environ.copy()
+    duplicate_env["PHASE7B_INSTALL_ROOT"] = str(prefix)
+    duplicate = run_phase7b_root_command(
+        [str(HELPERS / "upgrade-phase7b-storage-gss-helper.sh")], duplicate_env
+    )
+    assert duplicate.returncode != 0
+    assert helper.read_bytes() == before_helper
+    assert receipt.read_bytes() == before_receipt
+
+    rolled_back = run_rollback_with_disposable_root(prefix, "storage")
+    assert rolled_back.returncode == 0, rolled_back.stderr
+    assert not helper.exists()
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize("changed", ("dispatcher", "config"))
+def test_legacy_storage_upgrade_fails_closed_on_existing_boundary_drift(
+    tmp_path, changed
+):
+    installed, prefix, _ = run_installer_with_disposable_root(tmp_path, "storage")
+    assert installed.returncode == 0, installed.stderr
+    helper = prefix / "usr/local/sbin/decs-nfs-flush-gss"
+    helper.unlink()
+    receipt = prefix / "var/lib/provi-phase7b-helper/storage.receipt"
+    receipt.write_text("".join(
+        line for line in receipt.read_text().splitlines(keepends=True)
+        if not line.startswith("storage_gss_helper=")
+        and not line.startswith("storage_gss_helper_sha256=")
+    ))
+    receipt.chmod(0o600)
+    target = (
+        prefix / "usr/local/sbin/provi-phase7b-storage-dispatch"
+        if changed == "dispatcher"
+        else prefix / "etc/provi/phase7b-storage-helper.json"
+    )
+    target.write_bytes(target.read_bytes() + b"\n")
+
+    env = os.environ.copy()
+    env["PHASE7B_INSTALL_ROOT"] = str(prefix)
+    result = run_phase7b_root_command(
+        [str(HELPERS / "upgrade-phase7b-storage-gss-helper.sh")], env
+    )
+    assert result.returncode != 0
+    assert "changed" in result.stderr
+    assert not helper.exists()
+    assert not (prefix / "var/lib/provi-phase7b-helper/storage-gss-helper.receipt").exists()
 
 
 def assert_non_owner_read_only_authorization_path(account_home, role):
@@ -818,7 +957,11 @@ def test_storage_mutation_refuses_a_symlink_home_target(monkeypatch, tmp_path):
 
 
 def test_install_and_rollback_do_not_touch_runtime_services_mounts_or_containers():
-    combined = read("install-phase7b-forced-command.sh") + read("rollback-phase7b-forced-command.sh")
+    combined = (
+        read("install-phase7b-forced-command.sh")
+        + read("upgrade-phase7b-storage-gss-helper.sh")
+        + read("rollback-phase7b-forced-command.sh")
+    )
     for forbidden in (
         "docker stop", "docker restart", "docker rm", "systemctl restart",
         "systemctl stop", "systemctl start", "\nmount ", "\numount ",
@@ -833,6 +976,7 @@ def test_install_and_rollback_do_not_touch_runtime_services_mounts_or_containers
         "provi-phase7b-node-dispatch",
         "provi-phase7b-directory-dispatch",
         "install-phase7b-forced-command.sh",
+        "upgrade-phase7b-storage-gss-helper.sh",
         "rollback-phase7b-forced-command.sh",
         "delegates/provi-phase7b-lab-node-admin",
         "delegates/provi-phase7b-lab-directory-admin",

@@ -5,6 +5,7 @@ umask 077
 
 ROLE="${1:-}"
 PREFIX="${PHASE7B_INSTALL_ROOT:-}"
+EXPECTED_STORAGE_GSS_HELPER_SHA256='f10a58410db9adf851bf028c48977a0a17518328385c6be5d7c89fe3c718cca7'
 [[ "${EUID}" -eq 0 ]] || { echo 'root is required' >&2; exit 1; }
 [[ "$ROLE" =~ ^(node|directory|storage)$ ]] || { echo "usage: $0 node|directory|storage" >&2; exit 64; }
 [[ -z "$PREFIX" || ( "$PREFIX" == /* && "$PREFIX" != / ) ]] || { echo 'unsafe PHASE7B_INSTALL_ROOT' >&2; exit 1; }
@@ -46,6 +47,49 @@ if [[ "$ROLE" == storage ]]; then
   config="$PREFIX/etc/provi/phase7b-storage-helper.json"
   [[ -f "$config" && ! -L "$config" && "$(sha256sum "$config" | awk '{print $1}')" == "${rec[storage_config_sha256]:-}" ]] \
     || { echo 'storage config changed after installation' >&2; exit 1; }
+  storage_gss_helper="${rec[storage_gss_helper]:-none}"
+  storage_gss_helper_sha="${rec[storage_gss_helper_sha256]:-none}"
+  storage_gss_upgrade_receipt="$PREFIX/var/lib/provi-phase7b-helper/storage-gss-helper.receipt"
+  storage_gss_upgraded=no
+  if [[ "$storage_gss_helper" != none || "$storage_gss_helper_sha" != none ]]; then
+    [[ "$storage_gss_helper" == "$PREFIX/usr/local/sbin/decs-nfs-flush-gss" \
+       && "$storage_gss_helper_sha" == "$EXPECTED_STORAGE_GSS_HELPER_SHA256" \
+       && -f "$storage_gss_helper" && ! -L "$storage_gss_helper" \
+       && "$(stat -c '%U:%G:%a:%h' "$storage_gss_helper")" == 'root:root:755:1' \
+       && "$(sha256sum "$storage_gss_helper" | awk '{print $1}')" == "$storage_gss_helper_sha" ]] \
+      || { echo 'storage GSS flush helper changed after installation' >&2; exit 1; }
+  elif [[ -e "$storage_gss_upgrade_receipt" || -L "$storage_gss_upgrade_receipt" ]]; then
+    [[ -f "$storage_gss_upgrade_receipt" && ! -L "$storage_gss_upgrade_receipt" \
+       && "$(stat -c '%U:%G:%a:%h' "$storage_gss_upgrade_receipt")" == 'root:root:400:1' ]] \
+      || { echo 'storage GSS helper upgrade receipt is unsafe' >&2; exit 1; }
+    declare -A upgrade=()
+    while IFS='=' read -r key value; do
+      [[ "$key" =~ ^[a-z_][a-z0-9_]*$ && ! -v "upgrade[$key]" ]] \
+        || { echo 'storage GSS helper upgrade receipt schema is unsafe' >&2; exit 1; }
+      upgrade["$key"]="$value"
+    done < "$storage_gss_upgrade_receipt"
+    storage_gss_helper="${upgrade[storage_gss_helper]:-}"
+    storage_gss_helper_sha="${upgrade[storage_gss_helper_sha256]:-}"
+    [[ "${upgrade[phase]:-}" == PHASE7B_STORAGE_GSS_HELPER_UPGRADE \
+       && "${upgrade[base_receipt]:-}" == "$receipt" \
+       && "${upgrade[base_receipt_sha256]:-}" == "$(sha256sum "$receipt" | awk '{print $1}')" \
+       && "${upgrade[dispatcher]:-}" == "$dispatcher" \
+       && "${upgrade[dispatcher_sha256]:-}" == "${rec[dispatcher_sha256]:-}" \
+       && "${upgrade[storage_config]:-}" == "$config" \
+       && "${upgrade[storage_config_sha256]:-}" == "${rec[storage_config_sha256]:-}" \
+       && "${upgrade[helper_execution_performed]:-}" == no \
+       && "$storage_gss_helper" == "$PREFIX/usr/local/sbin/decs-nfs-flush-gss" \
+       && "$storage_gss_helper_sha" == "$EXPECTED_STORAGE_GSS_HELPER_SHA256" \
+       && -f "$storage_gss_helper" && ! -L "$storage_gss_helper" \
+       && "$(stat -c '%U:%G:%a:%h' "$storage_gss_helper")" == 'root:root:755:1' \
+       && "$(sha256sum "$storage_gss_helper" | awk '{print $1}')" == "$storage_gss_helper_sha" ]] \
+      || { echo 'storage GSS helper upgrade boundary changed after installation' >&2; exit 1; }
+    storage_gss_upgraded=yes
+  elif [[ -e "$PREFIX/usr/local/sbin/decs-nfs-flush-gss" \
+       || -L "$PREFIX/usr/local/sbin/decs-nfs-flush-gss" ]]; then
+    echo 'unreceipted storage GSS flush helper exists' >&2
+    exit 1
+  fi
 fi
 if [[ "$ROLE" == node || "$ROLE" == directory ]]; then
   delegate="$PREFIX/usr/local/sbin/provi-phase7b-lab-${ROLE/node/node}-admin"
@@ -74,6 +118,19 @@ if [[ "$ROLE" == storage ]]; then
   [[ -f "$config" && ! -L "$config" ]] || { echo 'storage config is absent or unsafe' >&2; exit 1; }
   [[ "$(sha256sum "$config" | awk '{print $1}')" == "${rec[storage_config_sha256]:-}" ]] \
     || { echo 'storage config changed after installation' >&2; exit 1; }
+  if [[ "${rec[storage_gss_helper]:-none}" != none || "${storage_gss_upgraded:-no}" == yes ]]; then
+    if [[ "${rec[storage_gss_helper]:-none}" != none ]]; then
+      storage_gss_helper="${rec[storage_gss_helper]}"
+      storage_gss_helper_sha="${rec[storage_gss_helper_sha256]:-}"
+    fi
+    [[ -f "$storage_gss_helper" && ! -L "$storage_gss_helper" \
+       && "$(sha256sum "$storage_gss_helper" | awk '{print $1}')" == "$storage_gss_helper_sha" ]] \
+      || { echo 'storage GSS flush helper changed after installation' >&2; exit 1; }
+    rm -- "$storage_gss_helper"
+    if [[ "${storage_gss_upgraded:-no}" == yes ]]; then
+      rm -- "$storage_gss_upgrade_receipt"
+    fi
+  fi
   rm -- "$config"
 fi
 if [[ "$ROLE" == node || "$ROLE" == directory ]]; then

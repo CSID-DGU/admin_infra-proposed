@@ -26,7 +26,7 @@ def test_fixed_release_and_internal_federation_endpoint():
     assert VALUES["prometheus"]["ingress"]["enabled"] is False
 
 
-def test_lab5_and_lab10_are_never_scheduled():
+def test_all_lab_workers_receive_node_and_gpu_exporters():
     node_exporter_values = (
         VALUES["prometheus-node-exporter"]["affinity"]["nodeAffinity"]
         ["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]
@@ -37,12 +37,20 @@ def test_lab5_and_lab10_are_never_scheduled():
         ["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
         ["nodeSelectorTerms"][0]["matchExpressions"][0]["values"]
     )
-    assert set(node_exporter_values) == {
-        "lab-mgmt", "lab1", "lab3", "lab4", "lab6", "lab7", "lab8", "lab9"
-    }
+    assert set(node_exporter_values) == {"lab-mgmt", *(f"lab{i}" for i in range(1, 11))}
     # Config Server resolves a node's GPUs from DCGM metrics, so every LAB GPU node needs the exporter.
     assert set(dcgm_values) == {f"lab{i}" for i in range(1, 11)}
-    assert {"lab5", "lab10"}.isdisjoint(node_exporter_values)
+
+
+def test_nfs_client_metrics_do_not_treat_kerberos_stat_denial_as_device_failure():
+    args = VALUES["prometheus-node-exporter"]["extraArgs"]
+    assert "--collector.mountstats" in args
+    assert (
+        "--collector.filesystem.mount-points-exclude="
+        "^/(dev|proc|sys|run/containerd/.+|var/lib/docker/.+|var/lib/kubelet/.+|"
+        "home/[^/]+/share/user-share.*)($|/)"
+    ) in args
+    assert any(arg.startswith("--collector.filesystem.fs-types-exclude=") for arg in args)
 
 
 def test_dcgm_image_and_required_metrics_are_pinned():
