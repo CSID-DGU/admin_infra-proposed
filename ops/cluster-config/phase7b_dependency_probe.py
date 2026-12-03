@@ -9,9 +9,8 @@ text as a shell command; they interpret only the following allowlisted requests:
 * ``lab-storage-v1 probe`` -> ``probe=ok``
 
 ``audit-runtime`` is read-only and its digest covers Docker container identity,
-``decs-lab-nfs-client``, relevant mounts and systemd unit state on the eight
-lifecycle-managed LAB nodes. LAB5/LAB10 are deliberately absent: their separately
-captured operator baseline is verified by the host activator without contacting them.
+``decs-lab-nfs-client``, relevant mounts and systemd unit state on all ten
+lifecycle-managed LAB nodes.
 """
 
 import hashlib
@@ -63,9 +62,12 @@ def main():
     nodes = json.loads(os.environ["INFRA_NODES_JSON"])
     directory_nodes = json.loads(os.environ["INFRA_AD_DC_NODES_JSON"])
     by_name = {node["name"]: node for node in nodes}
-    expected_nodes = {"lab1", "lab2", "lab3", "lab4", "lab6", "lab7", "lab8", "lab9"}
+    expected_nodes = {
+        "lab1", "lab2", "lab3", "lab4", "lab5",
+        "lab6", "lab7", "lab8", "lab9", "lab10",
+    }
     if set(by_name) != expected_nodes or len(nodes) != len(expected_nodes):
-        raise RuntimeError("LAB lifecycle inventory must exclude lab5/lab10 and contain eight nodes")
+        raise RuntimeError("LAB lifecycle inventory must contain exactly the ten canonical nodes")
 
     require_socket("database", os.environ["DB_HOST"], os.environ["DB_PORT"])
     require_socket("log database", os.environ["LOG_DB_HOST"], os.environ["LOG_DB_PORT"])

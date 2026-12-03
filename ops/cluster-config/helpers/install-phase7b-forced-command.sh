@@ -14,6 +14,8 @@ HOME_ROOT_TEMPLATE=''
 NAS_HOST=''
 NAS_EXPORT=''
 NAS_NETWORK=''
+KDC_HOST=''
+KDC_NETWORK=''
 POD_MOUNT_ROOT=''
 MOUNT_OPTIONS='rw,hard,vers=4.0,sec=krb5,proto=tcp,rsize=131072,wsize=131072,timeo=600,retrans=2,nconnect=1'
 PREFIX="${PHASE7B_INSTALL_ROOT:-}"
@@ -56,6 +58,8 @@ while (($#)); do
     --nas-host) NAS_HOST="${2:-}"; shift 2 ;;
     --nas-export) NAS_EXPORT="${2:-}"; shift 2 ;;
     --nas-network) NAS_NETWORK="${2:-}"; shift 2 ;;
+    --kdc-host) KDC_HOST="${2:-}"; shift 2 ;;
+    --kdc-network) KDC_NETWORK="${2:-}"; shift 2 ;;
     --pod-mount-root) POD_MOUNT_ROOT="${2:-}"; shift 2 ;;
     --mount-options) MOUNT_OPTIONS="${2:-}"; shift 2 ;;
     *) usage ;;
@@ -112,8 +116,7 @@ validate_account_home
 if [[ -z "$PREFIX" ]]; then
   short_host="$(hostname -s | tr '[:upper:]' '[:lower:]')"
   case "$ROLE:$short_host" in
-    node:lab1|node:lab2|node:lab3|node:lab4|node:lab6|node:lab7|node:lab8|node:lab9) ;;
-    node:lab5|node:lab10) echo "node helper installation is forbidden on $short_host" >&2; exit 1 ;;
+    node:lab1|node:lab2|node:lab3|node:lab4|node:lab5|node:lab6|node:lab7|node:lab8|node:lab9|node:lab10) ;;
     node:*) echo "unreviewed LAB node identity: $short_host" >&2; exit 1 ;;
     directory:lab-ad1) ;;
     directory:*) echo "LAB directory helper is restricted to lab-ad1" >&2; exit 1 ;;
@@ -149,15 +152,17 @@ if [[ "$ROLE" == node || "$ROLE" == directory ]]; then
 fi
 if [[ "$ROLE" == node ]]; then
   [[ "$HOME_ROOT_TEMPLATE" == '/home/tako{index}/share/user-share' \
-     && "$NAS_HOST" == 100.100.100.100 ]] \
-    || { echo 'Phase 6 measured --home-root-template /home/tako{index}/share/user-share and exact --nas-host are required' >&2; exit 1; }
+     && "$NAS_HOST" == lab-storage.lab.decs.internal ]] \
+    || { echo 'Phase 6 home template and canonical NFS mount FQDN in legacy --nas-host are required' >&2; exit 1; }
   [[ "$NAS_EXPORT" == /294t/dcloud/share/user-share \
      && "$POD_MOUNT_ROOT" =~ ^/run/provi/lab-[A-Za-z0-9_./-]+$ \
      && "$POD_MOUNT_ROOT" != *'/../'* && "$POD_MOUNT_ROOT" != /run/provi/nfs ]] \
-    || { echo 'safe LAB NAS export and pod mount root are required' >&2; exit 1; }
-  [[ "$NAS_NETWORK" =~ ^[0-9a-fA-F:.]+/[0-9]{1,3}$ \
+    || { echo 'safe LAB Storage NFS export and pod mount root are required' >&2; exit 1; }
+  [[ "$NAS_NETWORK" == 100.100.100.0/24 \
+     && "$KDC_HOST" == 192.168.1.197 \
+     && "$KDC_NETWORK" == 192.168.1.197/32 \
      && "$MOUNT_OPTIONS" =~ ^[A-Za-z0-9=,._-]+$ && ",${MOUNT_OPTIONS}," == *,sec=krb5,* ]] \
-    || { echo 'safe NAS network and Kerberos mount options are required' >&2; exit 1; }
+    || { echo 'safe NFS/KDC networks and Kerberos mount options are required' >&2; exit 1; }
   for command in base64 flock getent ip iptables kinit klist mount nc nsenter rpc.gssd \
     ss systemctl systemd-run timeout umount unshare; do
     command -v "$command" >/dev/null 2>&1 || { echo "required node helper command is absent: $command" >&2; exit 1; }
@@ -167,7 +172,7 @@ elif [[ "$ROLE" == directory ]]; then
     command -v "$command" >/dev/null 2>&1 || { echo "required directory helper command is absent: $command" >&2; exit 1; }
   done
 elif [[ "$ROLE" != directory ]]; then
-  [[ -z "$REALM$HOME_ROOT_TEMPLATE$NAS_HOST$NAS_EXPORT$NAS_NETWORK$POD_MOUNT_ROOT" ]] \
+  [[ -z "$REALM$HOME_ROOT_TEMPLATE$NAS_HOST$NAS_EXPORT$NAS_NETWORK$KDC_HOST$KDC_NETWORK$POD_MOUNT_ROOT" ]] \
     || { echo 'node/directory options used for wrong role' >&2; exit 1; }
 fi
 
@@ -374,8 +379,9 @@ if [[ "$ROLE" == node || "$ROLE" == directory ]]; then
     pod_config="$PREFIX/etc/provi/phase7b-lab-pod-nfs.json"
     [[ ! -e "$pod_config" ]] || { echo 'LAB pod NFS config already exists' >&2; exit 1; }
     tmp="$(mktemp)"
-    printf '{"runRoot":"%s","nasHost":"%s","nasExport":"%s","nasNetwork":"%s","mountOptions":"%s"}\n' \
-      "$POD_MOUNT_ROOT" "$NAS_HOST" "$NAS_EXPORT" "$NAS_NETWORK" "$MOUNT_OPTIONS" > "$tmp"
+    printf '{"runRoot":"%s","nasHost":"%s","nasExport":"%s","nasNetwork":"%s","kdcHost":"%s","kdcNetwork":"%s","mountOptions":"%s"}\n' \
+      "$POD_MOUNT_ROOT" "$NAS_HOST" "$NAS_EXPORT" "$NAS_NETWORK" \
+      "$KDC_HOST" "$KDC_NETWORK" "$MOUNT_OPTIONS" > "$tmp"
     install -o root -g root -m 0644 "$tmp" "$pod_config"
     CREATED_PATHS+=("$pod_config")
     rm -f "$tmp"

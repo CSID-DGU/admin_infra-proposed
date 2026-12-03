@@ -191,10 +191,9 @@ def test_phase7b_active_profile_enables_controller_and_both_cronjobs_without_can
     assert "CONFIG_API_CANARY_TOKEN" not in rendered
 
 
-def test_phase7b_all_workers_can_be_reenabled_with_values_only():
+def test_phase7b_current_profile_manages_all_workers():
     rendered = _render(
         "lab-config-server", "fixtures/values-lab-phase7b.yaml",
-        "-f", str(CHART / "fixtures" / "values-lab-phase7b-all-workers.yaml"),
     )
     assert 'name: EXCLUDED_PLACEMENT_NODES\n              value: ""' in rendered
     assert '\\"host\\":\\"198.51.100.15\\",\\"name\\":\\"lab5\\"' in rendered
@@ -258,7 +257,7 @@ def test_lab_gpu_check_cronjob_uses_the_common_environment_contract():
         ("--set", "nas.idmapDomain=FARM"),
         ("--set", "nas.idmapDomain=LAB"),
         ("--set", "cluster.ssh.commandProfile=farm-node-v1"),
-        ("--set", "phase7b.canary.cleanupNode=lab5"),
+        ("--set", "phase7b.canary.cleanupNode=lab11"),
     ],
 )
 def test_phase7b_rejects_partial_writer_states_and_farm_contract_reuse(overrides):
@@ -272,8 +271,22 @@ def test_phase7b_separates_worker_nfs_data_and_storage_management_ssh_endpoints(
     rendered = _render("lab-config-server", "fixtures/values-lab-phase7b.yaml")
     assert 'name: NAS_SSH_HOST\n              value: "192.168.1.20"' in rendered
     assert 'name: NAS_SSH_PORT\n              value: "6953"' in rendered
-    assert 'name: NFS_SERVER\n              value: "100.100.100.100"' in rendered
+    assert (
+        'name: NFS_SERVER\n              value: "lab-storage.lab.decs.internal"'
+        in rendered
+    )
     assert "/volume1/share" not in rendered
+
+
+def test_phase7b_rejects_literal_ip_for_kerberos_nfs_mount_identity():
+    stderr = _render_failure(
+        "lab-config-server",
+        "fixtures/values-lab-phase7b.yaml",
+        "--set-string",
+        "nfs.server=100.100.100.100",
+    )
+    assert "Kerberos SPN" in stderr
+    assert "lab-storage.lab.decs.internal" in stderr
 
 
 def test_phase7b_rejects_unmeasured_nfs_ledger_path_while_using_local_ledger_pvc():

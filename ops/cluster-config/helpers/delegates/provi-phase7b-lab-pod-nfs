@@ -2,14 +2,14 @@
 """/usr/local/sbin/provi-phase7b-lab-pod-nfs — LAB 노드에서 Pod 하나에 독립 NFS client 를 만들어 주고 지운다. root 로만 실행한다.
 
 왜 필요한가
-  노드가 NAS 를 한 번 마운트한 것을 그 노드의 Pod 가 모두 함께 쓰면, 한 Pod 의 대량 쓰기가 같은 TCP 연결을 쓰는
+  노드가 NFS/Storage 서버를 한 번 마운트한 것을 그 노드의 Pod 가 모두 함께 쓰면, 한 Pod 의 대량 쓰기가 같은 TCP 연결을 쓰는
   다른 Pod 의 요청을 밀어낸다. 리눅스의 NFS client 는 네트워크 네임스페이스(netns)마다 따로 생기므로, Pod 마다
-  netns 를 하나 만들고 그 안에서 NAS 를 마운트하면 Pod 마다 NFS client 와 TCP 연결이 따로 생긴다.
+  netns 를 하나 만들고 그 안에서 Storage 서버를 마운트하면 Pod 마다 NFS client 와 TCP 연결이 따로 생긴다.
 
 명령
   attach --namespace NS --pod POD --user USER --uid UID
-      Pod 전용 netns 를 만들고 그 안에서 NAS 를 마운트한다. 이미 만들어져 있으면 그대로 성공한다.
-      출력: nfs_state=ready path=/run/provi/nfs/<NS>/<POD> slot=<번호> reused=<0|1>
+      Pod 전용 netns 를 만들고 그 안에서 Storage 서버를 마운트한다. 이미 만들어져 있으면 그대로 성공한다.
+      출력: nfs_state=ready path=/run/provi/lab-nfs/mounts/<NS>/<POD> slot=<번호> reused=<0|1>
   detach --namespace NS --pod POD [--min-age 초]
       마운트를 해제하고 netns 등을 지운다. 아직 쓰는 프로세스나 TCP 연결이 있으면 아무것도 지우지 않는다.
       --min-age 를 주면 마지막 attach 뒤 그 시간이 지나지 않은 것은 지우지 않는다. Pod 가 없는 것을 골라 지우는
@@ -18,14 +18,14 @@
   list
       이 노드에 만들어져 있는 것을 한 줄에 하나씩 출력한다.
   reconnect --namespace NS --pod POD
-      이 Pod 의 NFS client 가 NAS 와 맺은 TCP 연결만 끊는다. 마운트·netns·rpc.gssd 는 그대로 두므로 Pod 는 계속
+      이 Pod 의 NFS client 가 Storage 서버와 맺은 TCP 연결만 끊는다. 마운트·netns·rpc.gssd 는 그대로 두므로 Pod 는 계속
       떠 있고 열어 둔 파일도 그대로다. 연결이 끊기면 커널이 스스로 다시 연결하고, 응답을 받지 못한 요청을 모두
       다시 보낸다. NFS 요청이 응답을 기다리며 멈췄는데 커널이 다시 보내지 않을 때 쓴다 — NFSv4 는 TCP 연결이
       살아 있는 동안 요청을 다시 보내지 않는다(예: Ubuntu 커널 버그 #2173036, 요청을 보낸 뒤 응답이 오기 전에
       Kerberos 인증 정보가 만료되면 커널이 응답을 버리고 끝없이 기다린다).
       출력: nfs_state=reconnected closed=<끊은 연결 수> sec=<다시 연결되기까지 걸린 초>
             nfs_state=reconnecting closed=<끊은 연결 수> waited=<기다린 초>   (종료 코드 75)
-      reconnecting 은 기다리는 동안 다시 연결되지 않았다는 뜻이다. NAS 에 닿지 않거나, 보낼 요청이 없어 아직
+      reconnecting 은 기다리는 동안 다시 연결되지 않았다는 뜻이다. Storage 서버에 닿지 않거나, 보낼 요청이 없어 아직
       연결하지 않은 것이다. 커널은 요청이 생기면 다시 연결하므로 더 할 일은 없다.
 
 종료 코드
@@ -35,12 +35,12 @@
 Pod 하나에 만드는 것(번호 NNN 은 노드 안에서 0~255 중 하나)
   netns provi-nNNN, 가상 네트워크 장치 pvhNNN(노드 쪽)·pvpNNN(netns 쪽), 주소 169.254.252.0/22 안의 /30 한 묶음,
   방화벽 체인 PROVI-NNNN(nat)·PROVI-FNNN(filter), rpc_pipefs /run/provi/pipefs/nNNN,
-  systemd 유닛 provi-pod-gssd-NNN(rpc.gssd), 마운트 /run/provi/nfs/<NS>/<POD>, 기록 /var/lib/provi-phase7b-lab-pod-nfs/<NS>/<POD>.json
+  systemd 유닛 provi-pod-gssd-NNN(rpc.gssd), 마운트 /run/provi/lab-nfs/mounts/<NS>/<POD>, 기록 /var/lib/provi-phase7b-lab-pod-nfs/<NS>/<POD>.json
 
 지울 때의 조건(2026-11-10 farm7 시험에서 정함)
-  NAS 가 응답하지 않는 동안 netns 를 먼저 지우면 NFS client 가 네트워크 없이 남아 복구할 수 없다. netns 를 남겨
-  두면 NAS 가 돌아왔을 때 스스로 복구된다. 그래서 (1) 이 마운트를 잡은 프로세스가 없고 (2) 마운트 해제가 정상으로
-  끝나고 (3) netns 에서 NAS 로 가는 TCP 연결이 없을 때만 지운다. 강제 해제(umount -f, -l)는 쓰지 않는다.
+  Storage 서버가 응답하지 않는 동안 netns 를 먼저 지우면 NFS client 가 네트워크 없이 남아 복구할 수 없다. netns 를 남겨
+  두면 Storage 서버가 돌아왔을 때 스스로 복구된다. 그래서 (1) 이 마운트를 잡은 프로세스가 없고 (2) 마운트 해제가 정상으로
+  끝나고 (3) netns 에서 NFS 서버로 가는 TCP 연결이 없을 때만 지운다. 강제 해제(umount -f, -l)는 쓰지 않는다.
   rpc.gssd 는 마지막까지 살려 둔다 — 먼저 끄면 남은 요청이 인증을 기다리며 멈춘다.
 
 재부팅
@@ -55,6 +55,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -70,16 +71,27 @@ def load_lab_config():
         raise SystemExit("unsafe LAB pod NFS config metadata")
     with open(CONFIG_FILE, encoding="utf-8") as handle:
         data = json.load(handle)
-    required = {"runRoot", "nasHost", "nasExport", "nasNetwork", "mountOptions"}
+    required = {
+        "runRoot", "nasHost", "nasExport", "nasNetwork",
+        "kdcHost", "kdcNetwork", "mountOptions",
+    }
     if set(data) != required:
         raise SystemExit("invalid LAB pod NFS config keys")
     if not data["runRoot"].startswith("/run/provi/lab-") or data["runRoot"] == "/run/provi/nfs":
         raise SystemExit("unsafe LAB pod NFS run root")
     if not data["nasExport"].startswith("/294t/"):
-        raise SystemExit("unsafe LAB NAS export")
+        raise SystemExit("unsafe LAB Storage NFS export")
     ipaddress.ip_network(data["nasNetwork"])
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", data["nasHost"]):
-        raise SystemExit("unsafe LAB NAS host")
+    ipaddress.ip_network(data["kdcNetwork"])
+    # The source hostname is a Kerberos identity, not just a routable address.
+    # rpc.gssd requests nfs/<source-host>, so a literal IP would request an SPN
+    # that does not exist even when the same server is reachable at that IP.
+    if data["nasHost"] != "lab-storage.lab.decs.internal":
+        raise SystemExit("LAB NFS mount host must match the canonical Kerberos SPN")
+    if data["nasNetwork"] != "100.100.100.0/24":
+        raise SystemExit("unsafe LAB NFS network")
+    if data["kdcHost"] != "192.168.1.197" or data["kdcNetwork"] != "192.168.1.197/32":
+        raise SystemExit("unsafe LAB KDC endpoint")
     if "sec=krb5" not in data["mountOptions"].split(","):
         raise SystemExit("LAB mount options must require sec=krb5")
     return data
@@ -100,13 +112,17 @@ SLOTS = 256
 
 NAS_HOST = LAB_CONFIG["nasHost"]
 NAS_EXPORT = LAB_CONFIG["nasExport"]
-# netns 에서 노드를 거쳐 나가게 할 대역. NAS 와 Kerberos 서버(AD)가 모두 이 대역에 있다.
+# netns 에서 노드를 거쳐 NFS 서버로 나가게 할 전용 storage 대역.
 NAS_NET = LAB_CONFIG["nasNetwork"]
+KDC_HOST = LAB_CONFIG["kdcHost"]
+# KDC는 management 대역에 있으므로 storage 대역과 합치지 않는다. /32 경로와
+# 별도의 SNAT/FORWARD 규칙만 열어 rpc.gssd의 service-ticket 요청을 허용한다.
+KDC_NET = LAB_CONFIG["kdcNetwork"]
 NFS_PORT = "2049"
-# FARM 의 Synology NAS 는 NFSv4.1 + Kerberos 조합이 되지 않아 4.0 으로 고정한다. nconnect 는 1 이어야 한다 —
+# Storage 서버는 NFSv4.1 + Kerberos 조합이 되지 않아 4.0 으로 고정한다. nconnect 는 1 이어야 한다 —
 # 연결이 여러 개면 한 연결이 늦어질 때 다른 연결의 요청이 앞서가 Kerberos 일련번호 범위를 벗어난다.
 MOUNT_OPTS = LAB_CONFIG["mountOptions"]
-# 연결 하나로 동시에 보내는 요청 수의 상한. NAS 는 Kerberos 일련번호가 최근 128개 범위 안인 요청만 받으므로 그보다
+# 연결 하나로 동시에 보내는 요청 수의 상한. Storage 서버는 Kerberos 일련번호가 최근 128개 범위 안인 요청만 받으므로 그보다
 # 작게 둔다(2026-11-09 farm7 실측: 64 로 두어도 100GiB 쓰기 속도 손실 없음). 이 값은 노드 전체 설정이고 마운트할
 # 때 한 번 읽히므로, 마운트 직전에 바꾸고 직후에 되돌린다.
 SLOT_SYSCTL = "sunrpc.tcp_max_slot_table_entries"
@@ -137,6 +153,12 @@ class Busy(Exception):
 
 class Failed(Exception):
     """만들기·지우기가 실패함."""
+
+
+def keep_veth_unmanaged(system, interface):
+    """NetworkManager가 설치된 노드에서만 임시 veth를 관리 대상에서 뺀다."""
+    if shutil.which("nmcli") is not None:
+        system.run(["nmcli", "device", "set", interface, "managed", "no"], check=False)
 
 
 class System:
@@ -272,7 +294,7 @@ def mount_path(namespace, pod):
 
 
 def identifier(node, namespace, pod):
-    """NAS 가 이 NFS client 를 다른 client 와 구분하는 이름. 같은 노드의 다른 netns 와 겹치면 NAS 가 둘을 같은
+    """Storage 서버가 이 NFS client 를 다른 client 와 구분하는 이름. 같은 노드의 다른 netns 와 겹치면 서버가 둘을 같은
     client 로 다뤄 상태가 섞인다. 네임스페이스와 Pod 이름으로 만든 해시를 앞에 두어, 뒤가 잘려도 겹치지 않게 한다."""
     digest = hashlib.sha1(f"{namespace}/{pod}".encode()).hexdigest()[:10]
     return f"provi-{node}-{digest}-{pod}"[:IDENTIFIER_MAX]
@@ -357,7 +379,7 @@ class Tool:
         return self.sys.exists(f"{NETNS_DIR}/{netns}")
 
     def sockets(self, record):
-        """netns 에서 NAS 의 NFS 포트로 가는 TCP 연결 수. 다시 연결하려는 중(SYN-SENT)인 것도 센다 — 그 NFS client 가
+        """netns 에서 Storage 서버의 NFS 포트로 가는 TCP 연결 수. 다시 연결하려는 중(SYN-SENT)인 것도 센다 — 그 NFS client 가
         아직 살아 있다는 뜻이다. rpc.gssd 가 Kerberos 서버와 맺는 연결은 세지 않는다."""
         if not self.netns_exists(record["netns"]):
             return 0
@@ -386,6 +408,11 @@ class Tool:
 
     def reusable(self, record):
         """이미 만들어진 것을 그대로 써도 되는가. 마운트와 netns 가 살아 있으면 된다. rpc.gssd 가 꺼져 있으면 다시 띄운다."""
+        # A mount created by the old literal-IP/KDC-unreachable contract must
+        # never be adopted after this fix.  It has a different service
+        # principal identity even if its netns and mount still exist.
+        if record.get("nfs_host") != NAS_HOST or record.get("kdc_host") != KDC_HOST:
+            return False
         if not (self.host_mounted(record) and self.netns_exists(record["netns"])):
             return False
         if not self.gssd_active(record["gssd_unit"]):
@@ -394,17 +421,21 @@ class Tool:
                 self.start_gssd(record)
         return True
 
-    def uplink(self):
-        """NAS 로 나가는 노드의 네트워크 장치 이름과 그 장치의 주소. 노드마다 다르다(eno2 또는 eno1np0)."""
-        nas_ip = self.sys.resolve(NAS_HOST)
-        if ipaddress.ip_address(nas_ip) not in ipaddress.ip_network(NAS_NET):
-            raise Failed(f"{NAS_HOST} 의 주소 {nas_ip} 가 {NAS_NET} 밖이다")
-        _, out, _ = self.sys.run(["ip", "-o", "route", "get", nas_ip])
+    def endpoint_route(self, host, network, label):
+        """endpoint로 나가는 host 장치·source 주소를 읽는다.
+
+        NFS와 KDC는 서로 다른 물리 대역에 있으므로 각각 실측한다. 한 대역의
+        uplink/source를 다른 대역의 SNAT에 재사용하지 않는다.
+        """
+        endpoint_ip = self.sys.resolve(host)
+        if ipaddress.ip_address(endpoint_ip) not in ipaddress.ip_network(network):
+            raise Failed(f"{label} {host} 의 주소 {endpoint_ip} 가 {network} 밖이다")
+        _, out, _ = self.sys.run(["ip", "-o", "route", "get", endpoint_ip])
         dev = re.search(r"\bdev (\S+)", out)
         src = re.search(r"\bsrc (\S+)", out)
         if not dev or not src:
-            raise Failed(f"NAS 로 가는 경로를 읽지 못함: {out.strip()[:200]}")
-        return nas_ip, dev.group(1), src.group(1)
+            raise Failed(f"{label}로 가는 경로를 읽지 못함: {out.strip()[:200]}")
+        return endpoint_ip, dev.group(1), src.group(1)
 
     def free_slot(self, taken):
         """기록에 없고, 같은 이름·주소를 쓰는 것이 노드에 없는 가장 작은 번호."""
@@ -449,13 +480,16 @@ class Tool:
         ccache = f"/run/user/{uid}/{CCACHE_NAME}"
         if sysd.run(["klist", "-s", "-c", ccache], check=False)[0] != 0:
             raise Failed(f"{user} 의 Kerberos 티켓이 없음({ccache}) — deploy 를 먼저 해야 한다")
-        nas_ip, uplink_if, node_ip = self.uplink()
+        nas_ip, uplink_if, node_ip = self.endpoint_route(NAS_HOST, NAS_NET, "NFS")
+        kdc_ip, kdc_uplink_if, kdc_node_ip = self.endpoint_route(KDC_HOST, KDC_NET, "KDC")
         slot = self.free_slot({r["slot"] for r in self.all_records()})
         n = names(slot)
         record = {
             "namespace": namespace, "pod": pod, "user": user, "uid": uid, "slot": slot, **n,
             "path": mount_path(namespace, pod), "identifier": identifier(node, namespace, pod),
             "nas_ip": nas_ip, "uplink_if": uplink_if, "node_ip": node_ip,
+            "nfs_host": NAS_HOST, "kdc_host": KDC_HOST,
+            "kdc_ip": kdc_ip, "kdc_uplink_if": kdc_uplink_if, "kdc_node_ip": kdc_node_ip,
             "boot_id": sysd.boot_id(), "created_at": int(sysd.now()), "attached_at": int(sysd.now()),
             "phase": "creating",
         }
@@ -494,7 +528,7 @@ class Tool:
 
         # 3) netns 와 노드를 잇는 가상 네트워크 장치 한 쌍. 새 netns 에는 장치가 없어 이것이 유일한 통로다.
         sysd.run(["ip", "link", "add", host_if, "type", "veth", "peer", "name", peer_if])
-        sysd.run(["nmcli", "device", "set", host_if, "managed", "no"], check=False)   # NetworkManager 가 건드리지 않게
+        keep_veth_unmanaged(sysd, host_if)
         sysd.run(["ip", "link", "set", "dev", host_if, "alias", f"provi:{r['namespace']}/{r['pod']}"])
         sysd.run(["ip", "link", "set", peer_if, "netns", netns])
         sysd.run(["ip", "addr", "add", f"{host_addr}/30", "dev", host_if])
@@ -503,21 +537,28 @@ class Tool:
         sysd.run(in_netns(netns, "ip", "link", "set", "lo", "up"))
         sysd.run(in_netns(netns, "ip", "link", "set", peer_if, "up"))
         sysd.run(in_netns(netns, "ip", "route", "add", NAS_NET, "via", host_addr))
+        if KDC_NET != NAS_NET:
+            sysd.run(in_netns(netns, "ip", "route", "add", KDC_NET, "via", host_addr))
 
-        # 4) 방화벽. NAS 는 노드 주소만 알므로 netns 에서 나가는 주소를 노드 주소로 바꾼다(SNAT). 전달 기본 정책이
-        #    차단(DROP)인 노드가 있어 허용 규칙을 항상 넣는다.
+        # 4) 방화벽. NFS/Storage 서버와 KDC는 노드 주소만 알므로 netns 에서 나가는
+        #    주소를 각 uplink의 노드 주소로 바꾼다(SNAT). 전달 기본 정책이
+        #    차단(DROP)인 노드가 있어 두 목적지를 명시적으로 허용한다.
         ipt = ["iptables", "-w"]
         sysd.run(ipt + ["-t", "nat", "-N", r["nat_chain"]])
         sysd.run(ipt + ["-t", "nat", "-A", r["nat_chain"], "-s", f"{peer_addr}/32", "-d", NAS_NET, "-o", r["uplink_if"],
                         "-j", "SNAT", "--to-source", r["node_ip"]])
+        sysd.run(ipt + ["-t", "nat", "-A", r["nat_chain"], "-s", f"{peer_addr}/32", "-d", KDC_NET, "-o", r["kdc_uplink_if"],
+                        "-j", "SNAT", "--to-source", r["kdc_node_ip"]])
         sysd.run(ipt + ["-t", "nat", "-I", "POSTROUTING", "1", "-s", f"{peer_addr}/32", "-j", r["nat_chain"]])
         sysd.run(ipt + ["-N", r["fwd_chain"]])
         sysd.run(ipt + ["-A", r["fwd_chain"], "-i", host_if, "-s", f"{peer_addr}/32", "-d", NAS_NET, "-j", "ACCEPT"])
+        sysd.run(ipt + ["-A", r["fwd_chain"], "-i", host_if, "-s", f"{peer_addr}/32", "-d", KDC_NET, "-j", "ACCEPT"])
         sysd.run(ipt + ["-A", r["fwd_chain"], "-o", host_if, "-d", f"{peer_addr}/32", "-m", "conntrack",
                         "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
         sysd.run(ipt + ["-I", "FORWARD", "1", "-i", host_if, "-j", r["fwd_chain"]])
         sysd.run(ipt + ["-I", "FORWARD", "1", "-o", host_if, "-j", r["fwd_chain"]])
         sysd.run(in_netns(netns, "ping", "-c1", "-W2", r["nas_ip"]))
+        sysd.run(in_netns(netns, "nc", "-z", "-w", "3", r["kdc_ip"], "88"))
 
         # 5) 이 netns 전용 rpc_pipefs 와 rpc.gssd. 커널의 NFS client 는 Kerberos 인증을 rpc.gssd 에 맡기는데, 노드의
         #    rpc.gssd 는 다른 netns 의 요청을 받지 못한다. 사용자 티켓은 노드에 배포된 /run/user/<uid> 의 것을 쓴다.
@@ -529,7 +570,12 @@ class Tool:
         before = before.strip()
         sysd.run(["sysctl", "-q", "-w", f"{SLOT_SYSCTL}={SLOT_LIMIT}"])
         try:
-            sysd.run(in_netns(netns, "mount", "-t", "nfs4", "-o", MOUNT_OPTS, f"{NAS_HOST}:{NAS_EXPORT}", r["path"]),
+            # Keep the source hostname for rpc.gssd's nfs/<FQDN> SPN, while
+            # addr= uses the already validated storage IP and needs no DNS
+            # lookup from the deliberately route-minimal netns.
+            mount_options = f"{MOUNT_OPTS},addr={r['nas_ip']}"
+            sysd.run(in_netns(netns, "mount", "-t", "nfs4", "-o", mount_options,
+                              f"{NAS_HOST}:{NAS_EXPORT}", r["path"]),
                      timeout=MOUNT_TIMEOUT)
         finally:
             sysd.run(["sysctl", "-q", "-w", f"{SLOT_SYSCTL}={before}"], check=False)
@@ -539,7 +585,7 @@ class Tool:
             raise Failed(f"마운트가 {r['peer_addr']} 주소로 보이지 않음: {r['path']}")
         count = self.sockets(r)
         if count != 1:
-            raise Failed(f"netns 에서 NAS 로 가는 TCP 연결이 1개가 아님: {count}")
+            raise Failed(f"netns 에서 NFS 서버로 가는 TCP 연결이 1개가 아님: {count}")
 
     # ---- 지우기 ----
     def detach(self, namespace, pod, min_age=0):
@@ -624,17 +670,33 @@ class Tool:
             left.append(f"디렉터리 {r['path']}")
         if self.gssd_active(r["gssd_unit"]):
             left.append(f"유닛 {r['gssd_unit']}")
+        # Every attach owns unique chain names.  Deletion above is deliberately
+        # idempotent (all commands use check=False), but that must not turn an
+        # iptables error into apparent success: once the record is removed no
+        # later reconcile can identify and retry these jumps/chains.  Inspect
+        # the complete table after cleanup and retain the record on either an
+        # inspection failure or any exact chain-name reference.
+        for table, chain in (("filter", r["fwd_chain"]), ("nat", r["nat_chain"])):
+            argv = ["iptables", "-w"]
+            if table != "filter":
+                argv += ["-t", table]
+            rc, output, error = self.sys.run(argv + ["-S"], check=False)
+            if rc != 0:
+                left.append(f"iptables-{table}-inspection-rc={rc}({error.strip()[:80]})")
+                continue
+            if re.search(rf"(?<!\S){re.escape(chain)}(?!\S)", output):
+                left.append(f"iptables-{table} {chain}")
         return left
 
     # ---- 다시 연결 ----
     def established(self, record):
-        """netns 에서 NAS 의 NFS 포트로 맺어져 있는 TCP 연결의 이쪽 포트 번호들."""
+        """netns 에서 Storage 서버의 NFS 포트로 맺어져 있는 TCP 연결의 이쪽 포트 번호들."""
         _, out, _ = self.sys.run(in_netns(record["netns"], "ss", "-Htn", "state", "established",
                                           "dst", f"{record['nas_ip']}:{NFS_PORT}"), check=False)
         return re.findall(rf"{re.escape(record['peer_addr'])}:(\d+)\s", out)
 
     def connects(self, record):
-        """이 마운트가 지금까지 NAS 에 TCP 연결을 맺은 횟수(커널의 마운트 통계). 마운트가 노드에 보이지 않으면 None.
+        """이 마운트가 지금까지 Storage 서버에 TCP 연결을 맺은 횟수(커널의 마운트 통계). 마운트가 노드에 보이지 않으면 None.
         다시 연결할 때 커널이 같은 포트 번호를 다시 쓰므로, 다시 연결됐는지는 포트 번호가 아니라 이 횟수로 안다."""
         inside = False
         for line in self.sys.mountstats().splitlines():
@@ -652,7 +714,7 @@ class Tool:
             if not record or not self.netns_exists(record["netns"]):
                 raise Failed(f"{namespace}/{pod} 의 NFS client 가 이 노드에 없음")
             closed, count = len(self.established(record)), self.connects(record)
-            # 연결만 끊는다. 이 netns 에서 NAS 의 NFS 포트로 가는 연결은 이 Pod 의 NFS client 것뿐이다.
+            # 연결만 끊는다. 이 netns 에서 Storage 서버의 NFS 포트로 가는 연결은 이 Pod 의 NFS client 것뿐이다.
             self.sys.run(in_netns(record["netns"], "ss", "-HKtn", "state", "established",
                                   "dst", f"{record['nas_ip']}:{NFS_PORT}"))
         finally:

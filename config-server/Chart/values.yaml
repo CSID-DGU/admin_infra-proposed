@@ -119,8 +119,8 @@ api:
   canaryTokenKey: token
 
 phase7b:
-  # LAB5/LAB10은 기존 Docker 실습 워크로드 때문에 Config Server lifecycle helper
-  # 대상에서 영구 제외한다. 활성화기는 별도 root-owned read-only baseline만 검증한다.
+  # 일시적으로 helper inventory에서 제외할 canonical LAB worker다. LAB chart는
+  # helper inventory와 이 목록이 canonical worker 열 개를 정확히 분할하도록 검증한다.
   excludedNodes: []
   canary:
     # Secret 값이 아닌 운영 식별자다. 실제 password/token은 Kubernetes Secret에서만 받는다.

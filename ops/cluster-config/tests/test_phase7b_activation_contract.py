@@ -21,10 +21,12 @@ def test_phase7b_entrypoints_have_valid_local_syntax():
 
 def test_deploy_exposes_one_lab_only_activation_action_and_profile_digest():
     source = DEPLOY.read_text()
+    activation = ACTIVATE.read_text()
     assert "deploy.sh --target lab --action activate" in source
     assert "activate is LAB-only" in source
     assert "--profile-sha256" in source
-    assert "--excluded-baseline-sha256" in source
+    assert "--excluded-baseline-sha256" not in source
+    assert "--excluded-baseline-sha256" not in activation
     assert 'exec bash "$ACTIVATOR"' in source
     assert "activate-lab.sh" in source
 
@@ -77,6 +79,7 @@ def test_canary_password_is_random_but_always_utf8_decodable():
 
 def test_activation_requires_external_secret_and_known_hosts_contract_without_creating_it():
     source = ACTIVATE.read_text()
+    probe = PROBE.read_text()
     for name, key in (
         ("lab-config-server-infra-ssh", "id_ed25519"),
         ("lab-config-server-infra-ad-ssh", "id_ed25519"),
@@ -88,11 +91,15 @@ def test_activation_requires_external_secret_and_known_hosts_contract_without_cr
     assert "provi.dgu.ac.kr/phase7b-ready" in source
     assert "ssh-keygen -l" in source
     assert "StrictHostKeyChecking=no" not in source
+    assert '"BatchMode=yes"' in probe
+    assert '"StrictHostKeyChecking=yes"' in probe
+    assert '"UserKnownHostsFile=/etc/ssh-known-hosts/known_hosts"' in probe
+    assert "StrictHostKeyChecking=no" not in probe
     assert "kubectl create secret" not in source
     assert "kubectl delete secret" not in source
 
 
-def test_managed_lab_nodes_are_audited_and_lab5_lab10_receive_no_helper_calls():
+def test_all_ten_managed_lab_nodes_are_audited_through_the_helper():
     activation = ACTIVATE.read_text()
     probe = PROBE.read_text()
     canary = CANARY.read_text()
@@ -100,18 +107,24 @@ def test_managed_lab_nodes_are_audited_and_lab5_lab10_receive_no_helper_calls():
     assert "runtime-after-canary.txt" in activation
     assert "runtime-final.txt" in activation
     assert "cmp -s" in activation
-    assert 'expected_nodes = {"lab1", "lab2", "lab3", "lab4", "lab6", "lab7", "lab8", "lab9"}' in probe
+    expected_block = probe[
+        probe.index("expected_nodes = {"):probe.index("\n    if set(by_name)")
+    ]
+    assert set(re.findall(r'"(lab(?:[1-9]|10))"', expected_block)) == {
+        f"lab{index}" for index in range(1, 11)
+    }
+    assert "exactly the ten canonical nodes" in probe
     assert "for name in sorted(by_name" in probe
     assert '"lab-node-v1", "audit-runtime"' in probe
-    assert "-eq 8" in activation
+    assert "^lab([1-9]|10)_runtime_sha256=" in activation
+    assert "-eq 10" in activation
     assert "MANAGED_LAB_PROTECTED_RUNTIME_PRESERVED=yes" in activation
-    assert "EXCLUDED_NODE_BASELINE_DIGEST_PRESERVED=yes" in activation
-    assert 'CLEANUP_NODE in {"lab5", "lab10"}' in canary
+    assert "EXCLUDED_NODE_BASELINE_DIGEST_PRESERVED" not in activation
+    assert 'CLEANUP_NODE in {"lab5", "lab10"}' not in canary
     assert "PHASE7B_CANARY_CLEANUP_NODE=lab1" not in activation
     assert "PHASE7B_CANARY_USERNAME=lab-canary-phase7b" not in activation
-    assert "lab5-lab10-runtime-baseline" in activation
-    assert "--excluded-baseline-sha256" in activation
-    assert activation.count('sha256sum "$EXCLUDED_BASELINE"') >= 2
+    assert "lab5-lab10-runtime-baseline" not in activation
+    assert "EXCLUDED_BASELINE" not in activation
 
 
 def test_activation_keeps_the_ledger_on_the_phase7a_pvc_without_an_unmeasured_nfs_path():

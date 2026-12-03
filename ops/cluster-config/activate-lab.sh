@@ -10,8 +10,7 @@ fail() { printf '[ERROR] %s\n' "$*" >&2; exit 1; }
 usage() {
   cat <<'EOF'
 Usage: activate-lab.sh --image-tag <40-hex-source-sha> \
-  --image-digest <sha256:64-hex> --profile-sha256 <64-hex> \
-  --excluded-baseline-sha256 <64-hex>
+  --image-digest <sha256:64-hex> --profile-sha256 <64-hex>
 
 The reviewed runtime profile must already exist at:
   /etc/provi/lab-config-server/phase7b-values.yaml (root:svmanager 0640)
@@ -24,13 +23,11 @@ EOF
 IMAGE_TAG=
 IMAGE_DIGEST=
 PROFILE_SHA256=
-EXCLUDED_BASELINE_SHA256=
 while (($#)); do
   case "$1" in
     --image-tag) (($# >= 2)) || fail '--image-tag requires a value'; IMAGE_TAG=$2; shift 2 ;;
     --image-digest) (($# >= 2)) || fail '--image-digest requires a value'; IMAGE_DIGEST=$2; shift 2 ;;
     --profile-sha256) (($# >= 2)) || fail '--profile-sha256 requires a value'; PROFILE_SHA256=$2; shift 2 ;;
-    --excluded-baseline-sha256) (($# >= 2)) || fail '--excluded-baseline-sha256 requires a value'; EXCLUDED_BASELINE_SHA256=$2; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) fail "unsupported argument: $1" ;;
   esac
@@ -38,7 +35,6 @@ done
 [[ "$IMAGE_TAG" =~ ^[0-9a-f]{40}$ ]] || fail 'invalid image tag'
 [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'invalid image digest'
 [[ "$PROFILE_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail 'invalid profile SHA-256'
-[[ "$EXCLUDED_BASELINE_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail 'invalid excluded-node baseline SHA-256'
 
 for command in awk base64 chmod cmp date flock getent git grep helm hostname id install jq kubectl \
   ln mkdir mktemp python3 rm rmdir sha256sum sort ssh-keygen stat tee wc; do
@@ -51,7 +47,6 @@ CHART="$REPO_ROOT/config-server/Chart"
 CANARY="$SCRIPT_DIR/phase7b_canary.py"
 PROBE="$SCRIPT_DIR/phase7b_dependency_probe.py"
 PROFILE=/etc/provi/lab-config-server/phase7b-values.yaml
-EXCLUDED_BASELINE=/etc/provi/lab-config-server/lab5-lab10-runtime-baseline
 KUBECONFIG_EXPECTED=/etc/kubernetes/ci-deployer.conf
 NAMESPACE=ailab-operation
 RELEASE=lab-config-server
@@ -74,12 +69,6 @@ SVMANAGER_EXPLICIT_MEMBERS=${SVMANAGER_GROUP_RECORD##*:}
 [[ -f "$PROFILE" && ! -L "$PROFILE" ]] || fail 'reviewed Phase 7-B runtime profile is absent or symlinked'
 [[ $(stat -Lc '%U:%G:%a' "$PROFILE") == root:svmanager:640 ]] || fail 'unexpected runtime profile metadata'
 [[ $(sha256sum "$PROFILE" | awk '{print $1}') == "$PROFILE_SHA256" ]] || fail 'runtime profile digest mismatch'
-[[ -f "$EXCLUDED_BASELINE" && ! -L "$EXCLUDED_BASELINE" ]] || fail 'LAB5/LAB10 operator baseline is absent or symlinked'
-[[ $(stat -Lc '%U:%G:%a' "$EXCLUDED_BASELINE") == root:svmanager:640 ]] || fail 'unexpected excluded-node baseline metadata'
-[[ $(sha256sum "$EXCLUDED_BASELINE" | awk '{print $1}') == "$EXCLUDED_BASELINE_SHA256" ]] || fail 'excluded-node baseline digest mismatch'
-grep -Eq '^lab5_runtime_sha256=[0-9a-f]{64}$' "$EXCLUDED_BASELINE" || fail 'LAB5 baseline is invalid'
-grep -Eq '^lab10_runtime_sha256=[0-9a-f]{64}$' "$EXCLUDED_BASELINE" || fail 'LAB10 baseline is invalid'
-[[ $(grep -Ec '^lab(5|10)_runtime_sha256=[0-9a-f]{64}$' "$EXCLUDED_BASELINE") -eq 2 ]] || fail 'excluded-node baseline must contain exactly LAB5/LAB10'
 exec 9>/run/lock/provi-phase7b-lab-activation.lock
 flock -n 9 || fail 'another LAB Phase 7-B activation is already running on lab-mgmt'
 for file in "$CHART/Chart.yaml" "$CANARY" "$PROBE"; do
@@ -186,9 +175,9 @@ prepare_evidence_destination() {
     || fail 'could not reserve the no-clobber Phase 7-B evidence destination'
   validate_evidence_directory \
     || fail 'reserved Phase 7-B evidence destination has unsafe metadata'
-  printf 'prepared_at=%s\nhost=lab-mgmt\nuser=svmanager\nevidence_id=%s\nsource_sha=%s\nimage_digest=%s\nprofile_sha256=%s\nexcluded_baseline_sha256=%s\n' \
+  printf 'prepared_at=%s\nhost=lab-mgmt\nuser=svmanager\nevidence_id=%s\nsource_sha=%s\nimage_digest=%s\nprofile_sha256=%s\n' \
     "$EVIDENCE_STARTED_AT" "$EVIDENCE_ID" "$IMAGE_TAG" "$IMAGE_DIGEST" \
-    "$PROFILE_SHA256" "$EXCLUDED_BASELINE_SHA256" >"$WORK_DIR/evidence-preflight.txt"
+    "$PROFILE_SHA256" >"$WORK_DIR/evidence-preflight.txt"
   publish_evidence_file "$WORK_DIR/evidence-preflight.txt" "$EVIDENCE_DIR/evidence-preflight.txt" \
     || fail 'could not publish the no-clobber Phase 7-B evidence preflight marker'
   EVIDENCE_PREPARED=yes
@@ -216,9 +205,9 @@ persist_evidence() {
   else
     evidence_files=("${success_files[@]}" "${failure_optional_files[@]}")
   fi
-  printf 'result=%s\nrecorded_at=%s\nhost=lab-mgmt\nuser=svmanager\nnamespace=%s\nrelease=%s\nsource_sha=%s\nimage_digest=%s\nprofile_sha256=%s\nexcluded_baseline_sha256=%s\nprevious_revision=%s\nfinal_revision=%s\nchange_started=%s\ncanary_dispatched=%s\ncanary_cleanup_confirmed=%s\nactive_attempted=%s\nrecovery_action=%s\nrecovery_status=%s\nrecovery_target_revision=%s\nrecovery_observed_revision=%s\nrecovery_helm_status=%s\nrecovery_writer_zero_verified=%s\n' \
+  printf 'result=%s\nrecorded_at=%s\nhost=lab-mgmt\nuser=svmanager\nnamespace=%s\nrelease=%s\nsource_sha=%s\nimage_digest=%s\nprofile_sha256=%s\nprevious_revision=%s\nfinal_revision=%s\nchange_started=%s\ncanary_dispatched=%s\ncanary_cleanup_confirmed=%s\nactive_attempted=%s\nrecovery_action=%s\nrecovery_status=%s\nrecovery_target_revision=%s\nrecovery_observed_revision=%s\nrecovery_helm_status=%s\nrecovery_writer_zero_verified=%s\n' \
     "$result" "$(date --iso-8601=seconds)" "$NAMESPACE" "$RELEASE" "$IMAGE_TAG" \
-    "$IMAGE_DIGEST" "$PROFILE_SHA256" "$EXCLUDED_BASELINE_SHA256" \
+    "$IMAGE_DIGEST" "$PROFILE_SHA256" \
     "${PREVIOUS_REVISION:-unavailable}" "${FINAL_REVISION:-unavailable}" "$CHANGE_STARTED" \
     "$CANARY_DISPATCHED" "$CANARY_CLEANUP_CONFIRMED" "$ACTIVE_ATTEMPTED" \
     "$RECOVERY_ACTION" "$RECOVERY_STATUS" "$RECOVERY_TARGET_REVISION" \
@@ -573,9 +562,9 @@ revalidate_phase7a_source_state \
 CHANGE_STARTED=yes
 apply_stage writer-zero
 run_dependency_probe "$WORK_DIR/probe-before.txt"
-grep -E '^lab(1|2|3|4|6|7|8|9)_runtime_sha256=' "$WORK_DIR/probe-before.txt" | LC_ALL=C sort \
+grep -E '^lab([1-9]|10)_runtime_sha256=' "$WORK_DIR/probe-before.txt" | LC_ALL=C sort \
   >"$WORK_DIR/runtime-before.txt"
-[[ $(wc -l <"$WORK_DIR/runtime-before.txt") -eq 8 ]] || fail 'missing lifecycle-managed LAB runtime audit baseline'
+[[ $(wc -l <"$WORK_DIR/runtime-before.txt") -eq 10 ]] || fail 'missing canonical LAB runtime audit baseline'
 
 printf '%s\n' '[2/6] Proving no unfinished Config Server operation exists...'
 UNFINISHED=$(unfinished_operation_count)
@@ -595,7 +584,7 @@ CANARY_CLEANUP_CONFIRMED=yes
 
 printf '%s\n' '[4/6] Rechecking protected LAB Docker/mount/systemd digests before commit...'
 run_dependency_probe "$WORK_DIR/probe-after-canary.txt"
-grep -E '^lab(1|2|3|4|6|7|8|9)_runtime_sha256=' "$WORK_DIR/probe-after-canary.txt" | LC_ALL=C sort \
+grep -E '^lab([1-9]|10)_runtime_sha256=' "$WORK_DIR/probe-after-canary.txt" | LC_ALL=C sort \
   >"$WORK_DIR/runtime-after-canary.txt"
 cmp -s "$WORK_DIR/runtime-before.txt" "$WORK_DIR/runtime-after-canary.txt" \
   || fail 'a LAB node Docker, decs-lab-nfs-client, mount, or systemd state changed'
@@ -608,17 +597,13 @@ apply_stage active
 
 printf '%s\n' '[6/6] Running final dependency, workload, and protected-runtime checks...'
 run_dependency_probe "$WORK_DIR/probe-final.txt"
-grep -E '^lab(1|2|3|4|6|7|8|9)_runtime_sha256=' "$WORK_DIR/probe-final.txt" | LC_ALL=C sort \
+grep -E '^lab([1-9]|10)_runtime_sha256=' "$WORK_DIR/probe-final.txt" | LC_ALL=C sort \
   >"$WORK_DIR/runtime-final.txt"
 cmp -s "$WORK_DIR/runtime-before.txt" "$WORK_DIR/runtime-final.txt" \
   || fail 'a LAB node protected runtime state changed after activation'
 snapshot_protected_pods >"$WORK_DIR/protected-after.tsv"
 cmp -s "$WORK_DIR/protected-before.tsv" "$WORK_DIR/protected-after.tsv" \
   || fail 'a pre-existing non-Config LAB Pod changed during activation'
-[[ $(stat -Lc '%U:%G:%a' "$EXCLUDED_BASELINE") == root:svmanager:640 ]] \
-  || fail 'LAB5/LAB10 operator baseline metadata changed during activation'
-[[ $(sha256sum "$EXCLUDED_BASELINE" | awk '{print $1}') == "$EXCLUDED_BASELINE_SHA256" ]] \
-  || fail 'LAB5/LAB10 operator baseline changed during activation'
 [[ $(kubectl --request-timeout=20s get --raw=/readyz) == ok ]] \
   || fail 'LAB API is not ready after activation'
 kubectl get nodes -o json | jq -e '
@@ -668,12 +653,10 @@ printf '%s\n' '[SUCCESS] LAB Config Server Phase 7-B full activation completed.'
 printf 'SOURCE_SHA=%s\n' "$IMAGE_TAG"
 printf 'IMAGE_DIGEST=%s\n' "$IMAGE_DIGEST"
 printf 'PROFILE_SHA256=%s\n' "$PROFILE_SHA256"
-printf 'EXCLUDED_BASELINE_SHA256=%s\n' "$EXCLUDED_BASELINE_SHA256"
 printf 'EVIDENCE_DIR=%s\n' "$EVIDENCE_DIR"
 printf 'EVIDENCE_MANIFEST_SHA256=%s\n' "$EVIDENCE_MANIFEST_SHA256"
 printf 'EVIDENCE_RESULT_SHA256=%s\n' "$EVIDENCE_RESULT_SHA256"
 printf '%s\n' 'CANARY_TRANSACTION_COUNT=1'
 printf '%s\n' 'MANAGED_LAB_PROTECTED_RUNTIME_PRESERVED=yes'
-printf '%s\n' 'EXCLUDED_NODE_BASELINE_DIGEST_PRESERVED=yes'
 printf '%s\n' 'PREEXISTING_LAB_PODS_PRESERVED=yes'
 printf '%s\n' 'EXISTING_DOCKER_CONTAINER_MUTATION_PERFORMED=no'

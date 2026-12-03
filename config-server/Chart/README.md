@@ -24,7 +24,7 @@ API-only 계약을 모두 만족하지 않으면 `helm template`과 `helm upgrad
 
 - `api.readOnly=true`, controller와 두 CronJob 비활성화
 - NFS 주소·경로와 Kerberos client 설정을 비우고 `krb5.kdcHosts`는 빈 list로 유지
-- NAS SSH 주소·포트·key path를 비우고 NAS/노드/AD SSH 사용자를
+- Storage SSH 주소·포트·key path를 비우고 Storage/노드/AD SSH 사용자를
   `disabled-until-phase7b`로 잠금
 - 노드/AD SSH key path와 사용자 홈 mount template을 비우고 `cluster.adSsh.nodes`는
   빈 list로 유지
@@ -35,6 +35,11 @@ API-only 계약을 모두 만족하지 않으면 `helm template`과 `helm upgrad
 Phase 7-B에서도 LAB 원장은 Phase 7-A의 `lab-config-ledger` PVC를 유지한다.
 따라서 `nfs.kubeSharePath`는 비워 두며, `nfs.server`와 `nfs.userSharePath`는
 worker-side 사용자 NFS lifecycle에만 사용한다.
+LAB의 `nfs.server`는 연결 IP가 아니라 Kerberos 서비스 identity를 결정하는 mount
+source이므로 반드시 `lab-storage.lab.decs.internal`이어야 한다. literal
+`100.100.100.100`을 쓰면 rpc.gssd가 존재하지 않는 `nfs/100.100.100.100` SPN을
+요청하므로 chart가 렌더 단계에서 거절한다. worker helper는 검증된
+`addr=100.100.100.100`으로 실제 연결 주소만 별도로 고정한다.
 
 Storage/Kerberos/NFS와 lifecycle 쓰기 경로를 한 번에 검증하는 Phase 7-B 변경에서만 latch를
 `true`로 전환한다. latch만 먼저 열거나 의존성 하나만 미리 여는 중간 상태는 운영 배포 절차로

@@ -15,8 +15,7 @@ die() { echo "phase7b-node-dispatch: $*" >&2; exit 64; }
 
 node_name="$(/bin/hostname -s | /usr/bin/tr '[:upper:]' '[:lower:]')"
 case "$node_name" in
-  lab1|lab2|lab3|lab4|lab6|lab7|lab8|lab9) ;;
-  lab5|lab10) die "lifecycle/helper access is forbidden on excluded node $node_name" ;;
+  lab1|lab2|lab3|lab4|lab5|lab6|lab7|lab8|lab9|lab10) ;;
   *) die "unreviewed LAB node identity: $node_name" ;;
 esac
 

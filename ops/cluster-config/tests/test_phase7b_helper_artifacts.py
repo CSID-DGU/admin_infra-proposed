@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import json
 import os
 import shlex
 import shutil
@@ -32,10 +33,61 @@ def load_storage_dispatch():
     return module
 
 
-def test_node_dispatch_is_lab_only_and_excludes_lab5_lab10_before_actions():
+def load_pod_nfs(tmp_path):
+    config = tmp_path / "phase7b-lab-pod-nfs.json"
+    config.write_text(json.dumps({
+        "runRoot": "/run/provi/lab-test",
+        "nasHost": "lab-storage.lab.decs.internal",
+        "nasExport": "/294t/dcloud/share/user-share",
+        "nasNetwork": "100.100.100.0/24",
+        "kdcHost": "192.168.1.197",
+        "kdcNetwork": "192.168.1.197/32",
+        "mountOptions": "vers=4.0,sec=krb5",
+    }))
+    config.chmod(0o644)
+    source = read("delegates/provi-phase7b-lab-pod-nfs").replace(
+        'CONFIG_FILE = "/etc/provi/phase7b-lab-pod-nfs.json"',
+        f"CONFIG_FILE = {str(config)!r}",
+        1,
+    )
+    source = source.replace("st.st_uid != 0 or", "st.st_uid != os.getuid() or", 1)
+    path = tmp_path / "provi-phase7b-lab-pod-nfs.py"
+    path.write_text(source)
+    loader = importlib.machinery.SourceFileLoader("phase7b_lab_pod_nfs", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def test_pod_nfs_skips_nmcli_when_networkmanager_is_absent(monkeypatch, tmp_path):
+    module = load_pod_nfs(tmp_path)
+    calls = []
+    system = SimpleNamespace(run=lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr(module.shutil, "which", lambda command: None)
+
+    module.keep_veth_unmanaged(system, "pvh001")
+
+    assert calls == []
+
+
+def test_pod_nfs_keeps_existing_nmcli_call_when_present(monkeypatch, tmp_path):
+    module = load_pod_nfs(tmp_path)
+    calls = []
+    system = SimpleNamespace(run=lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr(module.shutil, "which", lambda command: "/usr/bin/nmcli")
+
+    module.keep_veth_unmanaged(system, "pvh001")
+
+    assert calls == [
+        ((["nmcli", "device", "set", "pvh001", "managed", "no"],), {"check": False})
+    ]
+
+
+def test_node_dispatch_is_lab_only_and_allows_all_ten_workers_before_actions():
     source = read("provi-phase7b-node-dispatch")
-    assert "lab1|lab2|lab3|lab4|lab6|lab7|lab8|lab9" in source
-    assert "lab5|lab10" in source
+    assert "lab1|lab2|lab3|lab4|lab5|lab6|lab7|lab8|lab9|lab10" in source
+    assert "excluded node" not in source
     assert source.index('case "$node_name"') < source.index('case "$action"')
     assert "lab-node-v1" in source
     assert "nc -z -w 3 192.168.1.197 88" in source
@@ -82,6 +134,15 @@ def test_lab_delegates_are_bundled_and_parameterized_not_farm_hardcoded():
     assert 'LAB_CONFIG["nasHost"]' in pod_nfs
     assert 'LAB_CONFIG["nasExport"]' in pod_nfs
     assert 'LAB_CONFIG["nasNetwork"]' in pod_nfs
+    assert 'LAB_CONFIG["kdcHost"]' in pod_nfs
+    assert 'LAB_CONFIG["kdcNetwork"]' in pod_nfs
+    assert 'data["nasHost"] != "lab-storage.lab.decs.internal"' in pod_nfs
+    assert 'data["kdcHost"] != "192.168.1.197"' in pod_nfs
+    assert 'f"{NAS_HOST}:{NAS_EXPORT}"' in pod_nfs
+    assert 'mount_options = f"{MOUNT_OPTS},addr={r[\'nas_ip\']}"' in pod_nfs
+    assert '"ip", "route", "add", KDC_NET' in pod_nfs
+    assert '"-d", KDC_NET, "-o", r["kdc_uplink_if"]' in pod_nfs
+    assert '"-d", KDC_NET, "-j", "ACCEPT"' in pod_nfs
     executable = "\n".join(
         line for text in (node, directory, pod_nfs) for line in text.splitlines()
         if line.strip() and not line.lstrip().startswith("#")
@@ -174,7 +235,8 @@ def test_installer_uses_root_owned_forced_sudo_boundary_and_receipted_rollback()
     ):
         assert key in install
         assert key in rollback
-    assert "node:lab5|node:lab10" in install
+    assert "node:lab1|node:lab2|node:lab3|node:lab4|node:lab5|node:lab6|node:lab7|node:lab8|node:lab9|node:lab10" in install
+    assert "node helper installation is forbidden" not in install
     assert "directory:lab-ad1" in install
     assert "directory:lab2" not in install
     assert "visudo -cf" in install
@@ -279,6 +341,9 @@ def run_installer_with_disposable_root(
     config_root_state="absent",
     fail_target=None,
     signal_target=None,
+    node_nfs_host="lab-storage.lab.decs.internal",
+    node_kdc_host="192.168.1.197",
+    node_kdc_network="192.168.1.197/32",
 ):
     account = ROLE_ACCOUNTS[role]
     prefix = prefix or (tmp_path / "install-root")
@@ -386,9 +451,11 @@ def run_installer_with_disposable_root(
             "--realm", "LAB.DECS.INTERNAL",
             "--idmap-domain", "lab",
             "--home-root-template", "/home/tako{index}/share/user-share",
-            "--nas-host", "100.100.100.100",
+            "--nas-host", node_nfs_host,
             "--nas-export", "/294t/dcloud/share/user-share",
             "--nas-network", "100.100.100.0/24",
+            "--kdc-host", node_kdc_host,
+            "--kdc-network", node_kdc_network,
             "--pod-mount-root", "/run/provi/lab-nfs",
         ]
     result = run_phase7b_root_command(command, env)
@@ -400,6 +467,49 @@ def run_rollback_with_disposable_root(prefix, role):
     env["PHASE7B_INSTALL_ROOT"] = str(prefix)
     command = [str(HELPERS / "rollback-phase7b-forced-command.sh"), role]
     return run_phase7b_root_command(command, env)
+
+
+def test_node_installer_binds_fqdn_mount_identity_and_separate_kdc_route(tmp_path):
+    result, prefix, _ = run_installer_with_disposable_root(tmp_path, "node")
+
+    assert result.returncode == 0, result.stderr
+    config = json.loads(
+        (prefix / "etc/provi/phase7b-lab-pod-nfs.json").read_text()
+    )
+    assert config == {
+        "runRoot": "/run/provi/lab-nfs",
+        # These three legacy schema names are retained for installed-helper
+        # compatibility; the value is the NFS/Storage server identity.
+        "nasHost": "lab-storage.lab.decs.internal",
+        "nasExport": "/294t/dcloud/share/user-share",
+        "nasNetwork": "100.100.100.0/24",
+        "kdcHost": "192.168.1.197",
+        "kdcNetwork": "192.168.1.197/32",
+        "mountOptions": (
+            "rw,hard,vers=4.0,sec=krb5,proto=tcp,rsize=131072,"
+            "wsize=131072,timeo=600,retrans=2,nconnect=1"
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_error"),
+    [
+        ({"node_nfs_host": "100.100.100.100"}, "canonical NFS mount FQDN"),
+        ({"node_kdc_host": "192.168.1.196"}, "safe NFS/KDC networks"),
+        ({"node_kdc_network": "192.168.1.0/24"}, "safe NFS/KDC networks"),
+    ],
+)
+def test_node_installer_rejects_literal_mount_identity_or_broad_kdc_route(
+    tmp_path, overrides, expected_error
+):
+    result, prefix, _ = run_installer_with_disposable_root(
+        tmp_path, "node", **overrides
+    )
+
+    assert result.returncode != 0
+    assert expected_error in result.stderr
+    assert not (prefix / "etc/provi/phase7b-lab-pod-nfs.json").exists()
 
 
 def make_storage_install_legacy_and_run_gss_upgrade(prefix):
@@ -861,8 +971,11 @@ def test_exact_lab_storage_and_idmap_contract_is_consistent():
     for text in (install, storage, readme):
         assert "/294t/dcloud/share/user-share" in text
         assert "lab" in text
-    assert "100.100.100.100" in install
+    assert "lab-storage.lab.decs.internal" in install
+    assert "lab-storage.lab.decs.internal" in readme
     assert "100.100.100.100" in readme
+    assert "192.168.1.197/32" in install
+    assert "192.168.1.197/32" in readme
     assert "/294t/lab/users" not in readme
     assert "--idmap-domain LAB" not in readme
     assert 'root != Path("/294t/dcloud/share/user-share")' in storage
@@ -1014,11 +1127,12 @@ def test_home_preparation_dispatch_limits_profile_root_and_arguments(monkeypatch
     assert calls == [args]
 
 
-def test_lab_node_dispatch_validates_both_ids_before_calling_delegate(tmp_path):
+@pytest.mark.parametrize("node_name", ["lab1", "lab5", "lab10"])
+def test_lab_node_dispatch_validates_both_ids_before_calling_delegate(node_name, tmp_path):
     delegate = tmp_path / "delegate"
     delegate.write_text('#!/bin/bash\nprintf "%s" "$SSH_ORIGINAL_COMMAND"\n')
     delegate.chmod(0o755)
-    script = read("provi-phase7b-node-dispatch").replace("/bin/hostname -s", "printf lab4").replace(
+    script = read("provi-phase7b-node-dispatch").replace("/bin/hostname -s", f"printf {node_name}").replace(
         "/usr/local/sbin/provi-phase7b-lab-node-admin", str(delegate))
     def call(args):
         return subprocess.run(["bash", "-c", script], env={**os.environ,"SSH_ORIGINAL_COMMAND":"lab-node-v1 "+args}, capture_output=True, text=True)
@@ -1029,6 +1143,20 @@ def test_lab_node_dispatch_validates_both_ids_before_calling_delegate(tmp_path):
     for args in ("deploy alice 21006 0", "deploy alice 21006 65534", "check-identity alice 21006 11000",
                  "deploy alice 10104", "deploy alice 010104", "deploy alice 10104 21005", "deploy alice 21006 21005 extra"):
         assert call(args).returncode != 0
+
+
+def test_lab_node_dispatch_rejects_noncanonical_worker_before_action():
+    script = read("provi-phase7b-node-dispatch").replace(
+        "/bin/hostname -s", "printf lab11"
+    )
+    result = subprocess.run(
+        ["bash", "-c", script],
+        env={**os.environ, "SSH_ORIGINAL_COMMAND": "lab-node-v1 probe"},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 64
+    assert "unreviewed LAB node identity: lab11" in result.stderr
 
 
 @pytest.mark.parametrize("case,ok", [("matching", True), ("uidctl_pair", True), ("foreign_uid_group", False), ("missing", False), ("changed_gid", False),

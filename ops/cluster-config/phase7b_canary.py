@@ -3,7 +3,7 @@
 이 파일은 canary revision의 Config Server API Pod 안에서 stdin으로 실행된다. 실제
 token/password를 출력하지 않고, 예약된 계정 하나를 생성 실패(USER_CONFIG_NOT_FOUND)
 지점까지 보낸 뒤 동일 계정의 Kerberos keytab과 Pod 전용 NFS attach/readiness/detach
-경로를 한 번 통과하고 LAB 전용 cleanup node로 회수한다. lab5/lab10은 호출하지 않는다.
+경로를 한 번 통과하고 LAB 전용 cleanup node로 회수한다.
 """
 
 import base64
@@ -22,9 +22,6 @@ RID = int(os.environ["PHASE7B_CANARY_REQUEST_ID"])
 
 if not NAME.startswith("lab-canary-"):
     raise SystemExit("reserved LAB canary username is required")
-if CLEANUP_NODE in {"lab5", "lab10"}:
-    raise SystemExit("lab5/lab10 cannot be used by the activation canary")
-
 api = requests.Session()
 api.headers.update({
     "X-Internal-Token": os.environ["CONFIG_API_TOKEN"],
