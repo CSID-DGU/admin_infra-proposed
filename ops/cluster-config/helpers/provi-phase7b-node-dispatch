@@ -28,7 +28,7 @@ case "$action" in
   probe)
     [[ -x "$DELEGATE" ]] || die 'delegate is absent'
     command -v nc >/dev/null 2>&1 || die 'nc is required for the read-only dependency probe'
-    nc -z -w 3 100.100.100.102 88 >/dev/null 2>&1 || die 'worker to KDC path is unreachable'
+    nc -z -w 3 192.168.1.197 88 >/dev/null 2>&1 || die 'worker to KDC path is unreachable'
     nc -z -w 3 100.100.100.100 2049 >/dev/null 2>&1 || die 'worker to NFS path is unreachable'
     printf 'probe=ok kdc=reachable nfs=reachable\n'
     exit 0

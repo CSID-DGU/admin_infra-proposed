@@ -198,7 +198,8 @@ persist_evidence() {
   local result=$1 file digest
   local -a success_files=(
     release-before.txt release-final.txt secret-contract.tsv
-    storage-known-host-fingerprint.txt protected-before.tsv protected-after.tsv
+    directory-known-host-fingerprint.txt storage-known-host-fingerprint.txt
+    protected-before.tsv protected-after.tsv
     runtime-before.txt runtime-after-canary.txt runtime-final.txt
     probe-before.txt probe-after-canary.txt probe-final.txt canary-result.txt
   )
@@ -384,6 +385,25 @@ kubectl -n "$NAMESPACE" get secret lab-config-server-ssh-known-hosts -o jsonpath
   | base64 -d >"$WORK_DIR/known_hosts"
 [[ -s "$WORK_DIR/known_hosts" ]] || fail 'known_hosts is empty'
 ssh-keygen -l -f "$WORK_DIR/known_hosts" >/dev/null || fail 'known_hosts contains no valid public key'
+
+validate_exact_known_host() {
+  local label=$1 host=$2 port=$3 expected_fingerprint=$4 evidence_file=$5
+  local lookup=$host matched="$WORK_DIR/${label}-known-hosts"
+  local host_field key_type key_data extra fingerprint
+  [[ "$port" == 22 ]] || lookup="[$host]:$port"
+  ssh-keygen -F "$lookup" -f "$WORK_DIR/known_hosts" | awk '!/^#/ {print}' >"$matched"
+  [[ $(wc -l <"$matched") -eq 1 ]] \
+    || fail "$label endpoint must match exactly one known_hosts line"
+  read -r host_field key_type key_data extra <"$matched"
+  [[ -n "$host_field" && "$key_type" == ssh-ed25519 && -n "$key_data" && -z "${extra:-}" ]] \
+    || fail "$label endpoint must have exactly one unannotated ssh-ed25519 key"
+  fingerprint=$(ssh-keygen -l -E sha256 -f "$matched" | awk 'NR == 1 {print $2}')
+  [[ "$fingerprint" == "$expected_fingerprint" ]] \
+    || fail "$label known_hosts ED25519 fingerprint does not match the reviewed binding"
+  printf 'endpoint=%s:%s\nkey_type=ED25519\nfingerprint=%s\n' \
+    "$host" "$port" "$fingerprint" >"$evidence_file"
+}
+
 helm template "$RELEASE" "$CHART" -n "$NAMESPACE" -f "$PROFILE" \
   --set-string "image.tag=$IMAGE_TAG" --set-string "image.digest=$IMAGE_DIGEST" \
   --set api.readOnly=true --set api.canaryOnly=false --set controller.enabled=false \
@@ -393,17 +413,22 @@ helm template "$RELEASE" "$CHART" -n "$NAMESPACE" -f "$PROFILE" \
   | kubectl create --dry-run=client -f - -o json >"$WORK_DIR/contract.json"
 STORAGE_HOST=$(jq -r '.data.storageHost' "$WORK_DIR/contract.json")
 STORAGE_PORT=$(jq -r '.data.storagePort' "$WORK_DIR/contract.json")
+DIRECTORY_USER=$(jq -r '.data.directoryUser' "$WORK_DIR/contract.json")
+DIRECTORY_NAME=$(jq -r '.data.directoryName' "$WORK_DIR/contract.json")
+DIRECTORY_HOST=$(jq -r '.data.directoryHost' "$WORK_DIR/contract.json")
+DIRECTORY_PORT=$(jq -r '.data.directoryPort' "$WORK_DIR/contract.json")
+[[ "$DIRECTORY_USER" == lab-directory-helper && "$DIRECTORY_NAME" == lab-ad1 \
+  && "$DIRECTORY_HOST" == 192.168.1.197 && "$DIRECTORY_PORT" == 22 ]] \
+  || fail 'unexpected LAB directory SSH endpoint'
+validate_exact_known_host directory "$DIRECTORY_HOST" "$DIRECTORY_PORT" \
+  'SHA256:5HJgoxV8ky7/JRombtK3fla+QXlfzS2AA6a4fo9u6jY' \
+  "$WORK_DIR/directory-known-host-fingerprint.txt"
+printf 'name=%s\nuser=%s\n' "$DIRECTORY_NAME" "$DIRECTORY_USER" \
+  >>"$WORK_DIR/directory-known-host-fingerprint.txt"
 [[ "$STORAGE_HOST" == 192.168.1.20 && "$STORAGE_PORT" == 6953 ]] || fail 'unexpected LAB Storage management SSH endpoint'
-KNOWN_HOST_LOOKUP=$STORAGE_HOST
-[[ "$STORAGE_PORT" == 22 ]] || KNOWN_HOST_LOOKUP="[$STORAGE_HOST]:$STORAGE_PORT"
-ssh-keygen -F "$KNOWN_HOST_LOOKUP" -f "$WORK_DIR/known_hosts" | awk '!/^#/ {print}' >"$WORK_DIR/storage-known-hosts"
-[[ -s "$WORK_DIR/storage-known-hosts" ]] || fail 'Storage endpoint is absent from known_hosts'
-mapfile -t STORAGE_FINGERPRINTS < <(ssh-keygen -l -E sha256 -f "$WORK_DIR/storage-known-hosts" | awk '$4 == "(ED25519)" {print $2}' | sort -u)
-[[ ${#STORAGE_FINGERPRINTS[@]} -eq 1 && ${STORAGE_FINGERPRINTS[0]} == 'SHA256:GX1HNVCCsmWDzMwqzTytn/odmctgfbTyOc5aKhAJfyM' ]] \
-  || fail 'Storage known_hosts ED25519 fingerprint does not match the physical-console binding'
-printf 'endpoint=%s:%s\nkey_type=ED25519\nfingerprint=%s\n' \
-  "$STORAGE_HOST" "$STORAGE_PORT" "${STORAGE_FINGERPRINTS[0]}" \
-  >"$WORK_DIR/storage-known-host-fingerprint.txt"
+validate_exact_known_host storage "$STORAGE_HOST" "$STORAGE_PORT" \
+  'SHA256:GX1HNVCCsmWDzMwqzTytn/odmctgfbTyOc5aKhAJfyM' \
+  "$WORK_DIR/storage-known-host-fingerprint.txt"
 
 stage_args() {
   local stage=$1

@@ -60,7 +60,7 @@ groupname = os.environ['DECS_AD_GROUPNAME']
 gid_value = os.environ['DECS_AD_GROUP_GID']
 nis_domain = os.environ['DECS_AD_NIS_DOMAIN']
 lp = LoadParm(); lp.load_default()
-samdb = SamDB(url='/var/lib/samba/private/sam.ldb', session_info=system_session(), lp=lp)
+samdb = SamDB(url=lp.private_path('sam.ldb'), session_info=system_session(), lp=lp)
 result = samdb.search(expression=f'(&(sAMAccountName={groupname})(objectClass=group))',
                       attrs=['distinguishedName', 'gidNumber'])
 if not result:
@@ -91,7 +91,7 @@ from samba.samdb import SamDB
 groupname = os.environ['DECS_AD_GROUPNAME']
 gid_value = os.environ['DECS_AD_GROUP_GID']
 lp = LoadParm(); lp.load_default()
-samdb = SamDB(url='/var/lib/samba/private/sam.ldb', session_info=system_session(), lp=lp)
+samdb = SamDB(url=lp.private_path('sam.ldb'), session_info=system_session(), lp=lp)
 result = samdb.search(expression=f'(&(objectClass=group)(gidNumber={gid_value}))',
                       attrs=['sAMAccountName'])
 others = sorted(str(r['sAMAccountName'][0], 'utf-8') for r in result
@@ -146,7 +146,7 @@ from samba.samdb import SamDB
 name, uid, gid, group = sys.argv[1:]
 lp = LoadParm()
 lp.load_default()
-db = SamDB(url='/var/lib/samba/private/sam.ldb', session_info=system_session(), lp=lp)
+db = SamDB(url=lp.private_path('sam.ldb'), session_info=system_session(), lp=lp)
 
 def attr(row, field):
     return [bytes(value).decode() for value in row.get(field, [])]
@@ -251,7 +251,7 @@ gid_value = os.environ['DECS_KRB_GID']
 nis_domain = os.environ['DECS_KRB_NIS_DOMAIN']
 home = f'/home/{username}'
 lp = LoadParm(); lp.load_default()
-samdb = SamDB(url='/var/lib/samba/private/sam.ldb', session_info=system_session(), lp=lp)
+samdb = SamDB(url=lp.private_path('sam.ldb'), session_info=system_session(), lp=lp)
 result = samdb.search(expression=f'(sAMAccountName={username})', attrs=['distinguishedName'])
 if not result:
     raise SystemExit(f'AD user not found: {username}')
@@ -272,7 +272,95 @@ PY
     ;;
   delete)
     USERNAME="$ARG1"
-    samba-tool user delete "$USERNAME" >/dev/null 2>&1 || true
+    delete_state="$(DECS_AD_USERNAME="$USERNAME" python3 - <<'PY'
+import os
+import ldb
+from samba.auth import system_session
+from samba.param import LoadParm
+from samba.samdb import SamDB
+
+username = os.environ['DECS_AD_USERNAME']
+lp = LoadParm(); lp.load_default()
+samdb = SamDB(url=lp.private_path('sam.ldb'), session_info=system_session(), lp=lp)
+
+def attr(row, field):
+    return [bytes(value).decode('utf-8') for value in row.get(field, [])]
+
+samdb.transaction_start()
+try:
+    result = samdb.search(
+        base=samdb.domain_dn(),
+        scope=ldb.SCOPE_SUBTREE,
+        expression=f'(&(objectClass=user)(sAMAccountName={username}))',
+        attrs=['sAMAccountName', 'sAMAccountType', 'objectClass', 'uidNumber',
+               'gidNumber', 'userAccountControl', 'adminCount', 'servicePrincipalName',
+               'unixHomeDirectory', 'loginShell', 'msSFU30Name', 'msSFU30NisDomain'])
+    if not result:
+        state = 'absent'
+    else:
+        if len(result) != 1 or attr(result[0], 'sAMAccountName') != [username]:
+            raise SystemExit('refusing ambiguous AD identity deletion')
+        row = result[0]
+        account_type = attr(row, 'sAMAccountType')
+        object_classes = {value.casefold() for value in attr(row, 'objectClass')}
+        uac_values = attr(row, 'userAccountControl')
+        uid_values = attr(row, 'uidNumber')
+        gid_values = attr(row, 'gidNumber')
+        if account_type != ['805306368'] or 'computer' in object_classes:
+            raise SystemExit('refusing machine or domain-controller account deletion')
+        if len(uac_values) != 1 or not uac_values[0].isdigit():
+            raise SystemExit('refusing account with invalid control flags')
+        flags = int(uac_values[0])
+        if not flags & 0x200 or flags & (0x800 | 0x1000 | 0x2000):
+            raise SystemExit('refusing machine or domain-controller account deletion')
+        if flags & 0x2:
+            raise SystemExit('refusing disabled account deletion')
+        if attr(row, 'adminCount') == ['1']:
+            raise SystemExit('refusing protected account deletion')
+        if attr(row, 'servicePrincipalName'):
+            raise SystemExit('refusing service account deletion')
+        if (len(uid_values) != 1 or not uid_values[0].isdigit()
+                or len(gid_values) != 1 or not gid_values[0].isdigit()
+                or int(uid_values[0]) < 20000 or int(gid_values[0]) < 20000):
+            raise SystemExit('refusing legacy or unmanaged Unix identity deletion')
+        if (attr(row, 'unixHomeDirectory') != [f'/home/{username}']
+                or attr(row, 'loginShell') != ['/bin/bash']
+                or attr(row, 'msSFU30Name') != [username]
+                or attr(row, 'msSFU30NisDomain') != ['lab']):
+            raise SystemExit('refusing identity without Config Server managed markers')
+        private_group = f'{username}_gid'
+        groups = samdb.search(
+            base=samdb.domain_dn(),
+            scope=ldb.SCOPE_SUBTREE,
+            expression=(f'(&(objectClass=group)(|(sAMAccountName={private_group})'
+                        f'(gidNumber={gid_values[0]})))'),
+            attrs=['sAMAccountName', 'gidNumber', 'msSFU30Name',
+                   'msSFU30NisDomain', 'member', 'adminCount'])
+        if len(groups) != 1:
+            raise SystemExit('refusing identity without unique managed private group')
+        group = groups[0]
+        if (attr(group, 'sAMAccountName') != [private_group]
+                or attr(group, 'gidNumber') != gid_values
+                or attr(group, 'msSFU30Name') != [private_group]
+                or attr(group, 'msSFU30NisDomain') != ['lab']
+                or attr(group, 'adminCount') == ['1']):
+            raise SystemExit('refusing identity with mismatched managed private group')
+        member_dns = {value.casefold() for value in attr(group, 'member')}
+        if member_dns != {str(row.dn).casefold()}:
+            raise SystemExit('refusing identity without exact private-group membership')
+        samdb.delete(row.dn)
+        state = 'deleted'
+except BaseException:
+    samdb.transaction_cancel()
+    raise
+else:
+    samdb.transaction_commit()
+
+print(state)
+PY
+)"
+    [[ "$delete_state" == deleted || "$delete_state" == absent ]] \
+      || { echo "unexpected AD delete state" >&2; exit 1; }
     echo "decs_ad_identity_deleted username=${USERNAME}"
     ;;
   group-create)

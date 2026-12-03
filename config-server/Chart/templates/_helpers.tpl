@@ -133,8 +133,11 @@ Phase 7-B latch를 연 뒤에도 임의의 혼합 상태를 허용하지 않는�
 {{- if not (and (eq .Values.cluster.ssh.commandProfile "lab-node-v1") (eq .Values.cluster.adSsh.commandProfile "lab-directory-v1") (eq .Values.nas.ssh.commandProfile "lab-storage-v1")) -}}
 {{- fail "LAB Phase 7-B helper profile은 lab-node-v1/lab-directory-v1/lab-storage-v1이어야 합니다" -}}
 {{- end -}}
-{{- if or (eq (trim .Values.cluster.ssh.user) "") (eq .Values.cluster.ssh.user "disabled-until-phase7b") (eq (trim .Values.cluster.adSsh.user) "") (eq .Values.cluster.adSsh.user "disabled-until-phase7b") -}}
-{{- fail "LAB Phase 7-B는 전용 node/directory SSH 사용자가 필요합니다" -}}
+{{- if or (eq (trim .Values.cluster.ssh.user) "") (eq .Values.cluster.ssh.user "disabled-until-phase7b") -}}
+{{- fail "LAB Phase 7-B는 전용 node SSH 사용자가 필요합니다" -}}
+{{- end -}}
+{{- if ne .Values.cluster.adSsh.user "lab-directory-helper" -}}
+{{- fail "LAB Phase 7-B directory SSH 사용자는 lab-directory-helper여야 합니다" -}}
 {{- end -}}
 {{- if or (ne .Values.cluster.ssh.keyPath "/etc/infra-ssh/id_ed25519") (ne .Values.cluster.adSsh.keyPath "/etc/infra-ad-ssh/id_ed25519") -}}
 {{- fail "LAB Phase 7-B node/directory keyPath는 전용 Secret mount 경로여야 합니다" -}}
@@ -142,8 +145,18 @@ Phase 7-B latch를 연 뒤에도 임의의 혼합 상태를 허용하지 않는�
 {{- if or (ne .Values.cluster.ssh.secretName "lab-config-server-infra-ssh") (ne .Values.cluster.adSsh.secretName "lab-config-server-infra-ad-ssh") -}}
 {{- fail "LAB Phase 7-B node/directory SSH Secret 이름이 전용 계약과 다릅니다" -}}
 {{- end -}}
-{{- if or (eq (len .Values.cluster.ssh.nodes) 0) (eq (len .Values.cluster.adSsh.nodes) 0) -}}
-{{- fail "LAB Phase 7-B는 node와 directory helper 대상이 모두 필요합니다" -}}
+{{- if not (kindIs "slice" .Values.cluster.adSsh.nodes) -}}
+{{- fail "LAB Phase 7-B directory helper 대상은 list여야 합니다" -}}
+{{- end -}}
+{{- if eq (len .Values.cluster.ssh.nodes) 0 -}}
+{{- fail "LAB Phase 7-B는 node helper 대상이 필요합니다" -}}
+{{- end -}}
+{{- if ne (len .Values.cluster.adSsh.nodes) 1 -}}
+{{- fail "LAB Phase 7-B directory helper 대상은 정확히 하나여야 합니다" -}}
+{{- end -}}
+{{- $directoryNode := index .Values.cluster.adSsh.nodes 0 -}}
+{{- if or (ne $directoryNode.name "lab-ad1") (ne $directoryNode.host "192.168.1.197") (ne (toString $directoryNode.port) "22") -}}
+{{- fail "LAB Phase 7-B directory helper endpoint는 lab-ad1/192.168.1.197:22여야 합니다" -}}
 {{- end -}}
 {{- $labNodeNames := list -}}
 {{- range .Values.cluster.ssh.nodes -}}
@@ -185,8 +198,8 @@ Phase 7-B latch를 연 뒤에도 임의의 혼합 상태를 허용하지 않는�
 {{- if or (eq (trim .Values.krb5.realm) "") (eq (len .Values.krb5.kdcHosts) 0) (eq (trim .Values.krb5.adminServer) "") (eq (trim .Values.krb5.domain) "") -}}
 {{- fail "LAB Phase 7-B는 명시적인 LAB Kerberos realm/KDC/admin/domain이 필요합니다" -}}
 {{- end -}}
-{{- if or (ne .Values.krb5.realm "LAB.DECS.INTERNAL") (ne (len .Values.krb5.kdcHosts) 1) (ne (index .Values.krb5.kdcHosts 0) "100.100.100.102") (ne .Values.krb5.adminServer "100.100.100.102") (ne .Values.krb5.domain "lab.decs.internal") -}}
-{{- fail "LAB Phase 7-B Kerberos profile은 LAB.DECS.INTERNAL과 worker-side KDC 100.100.100.102여야 합니다" -}}
+{{- if or (ne .Values.krb5.realm "LAB.DECS.INTERNAL") (ne (len .Values.krb5.kdcHosts) 1) (ne (index .Values.krb5.kdcHosts 0) "192.168.1.197") (ne .Values.krb5.adminServer "192.168.1.197") (ne .Values.krb5.domain "lab.decs.internal") -}}
+{{- fail "LAB Phase 7-B Kerberos profile은 LAB.DECS.INTERNAL과 canonical KDC/admin 192.168.1.197이어야 합니다" -}}
 {{- end -}}
 {{- if or (eq .Values.infra.adminBeInternalUrl "http://127.0.0.1:9") (eq .Values.monitoring.prometheusUrl "http://127.0.0.1:9") -}}
 {{- fail "LAB Phase 7-B는 실제 Admin BE callback과 Prometheus endpoint가 필요합니다" -}}

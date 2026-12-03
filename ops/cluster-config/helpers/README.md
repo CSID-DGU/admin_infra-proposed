@@ -9,6 +9,8 @@ dispatcher는 `SSH_ORIGINAL_COMMAND`의 프로필과 현재 Config Server가 실
   `provi-phase7b-lab-node-admin`과 `provi-phase7b-lab-pod-nfs`만 호출한다.
 - `provi-phase7b-directory-dispatch`: `lab-directory-v1`; 설치기에 포함된 LAB 전용
   `provi-phase7b-lab-directory-admin`의 계정·그룹 명령 중 현재 호출 집합만 전달한다.
+  Config Server 정본은 `lab-directory-helper@192.168.1.197:22` 단일 endpoint이며,
+  이 endpoint는 LAB2 worker helper `192.168.1.12:8082`와 별개다.
 - `provi-phase7b-storage-dispatch`: `lab-storage-v1`; Config Server의 홈 조회·생성·
   권한 설정·GSS flush·크기 조회·삭제·id 그룹 조회만 셸 평가 없이 실행한다.
   root mutation은 storage root를 구성요소별 `O_NOFOLLOW`로 연 directory fd에
