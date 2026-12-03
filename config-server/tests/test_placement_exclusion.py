@@ -198,7 +198,9 @@ def test_chart_shared_runtime_env_carries_excluded_nodes():
     assert '- name: EXCLUDED_PLACEMENT_NODES\n  value: {{ join "," .Values.phase7b.excludedNodes | quote }}' in source
 
 
-def test_current_lab_profile_temporarily_excludes_lab5_and_lab10():
+def test_current_lab_profile_manages_all_ten_workers():
     values = Path(main.__file__).parent / "Chart" / "fixtures" / "values-lab-phase7b.yaml"
     source = values.read_text(encoding="utf-8")
-    assert "excludedNodes: [lab5, lab10]" in source
+    assert "excludedNodes: []" in source
+    for index in range(1, 11):
+        assert f"name: lab{index}," in source

@@ -1,5 +1,5 @@
-# 저장공간·Docker 정리가 끝난 뒤 코드 변경 없이 LAB5/LAB10을 재편입하는
-# Helm overlay의 계약 시험 전용 값이다. TEST-NET 주소만 사용한다.
+# 열 개 LAB worker inventory를 명시적으로 다시 적용하는 Helm values merge
+# 회귀 시험 전용 값이다. TEST-NET 주소만 사용한다.
 cluster:
   ssh:
     nodes:

@@ -10,8 +10,7 @@ Usage:
     --image-digest <sha256:64-char-registry-digest>
   deploy.sh --target lab --action activate --image-tag <40-char-source-sha> \
     --image-digest <sha256:64-char-registry-digest> \
-    --profile-sha256 <64-char-runtime-profile-digest> \
-    --excluded-baseline-sha256 <64-char-LAB5-LAB10-baseline-digest>
+    --profile-sha256 <64-char-runtime-profile-digest>
 
 This command only probes or upgrades an existing Config Server Helm release with the
 exact chart and digest-pinned image from one protected source commit.
@@ -31,7 +30,6 @@ ACTION=
 IMAGE_TAG=
 IMAGE_DIGEST=
 PROFILE_SHA256=
-EXCLUDED_BASELINE_SHA256=
 while (($#)); do
   case "$1" in
     --target)
@@ -59,11 +57,6 @@ while (($#)); do
       PROFILE_SHA256=$2
       shift 2
       ;;
-    --excluded-baseline-sha256)
-      (($# >= 2)) || fail '--excluded-baseline-sha256 requires a value'
-      EXCLUDED_BASELINE_SHA256=$2
-      shift 2
-      ;;
     -h|--help)
       usage
       exit 0
@@ -83,14 +76,12 @@ case "$ACTION" in
     [[ -z "$IMAGE_TAG" ]] || fail 'probe must not receive --image-tag'
     [[ -z "$IMAGE_DIGEST" ]] || fail 'probe must not receive --image-digest'
     [[ -z "$PROFILE_SHA256" ]] || fail 'probe must not receive --profile-sha256'
-    [[ -z "$EXCLUDED_BASELINE_SHA256" ]] || fail 'probe must not receive --excluded-baseline-sha256'
     ;;
   upgrade)
     [[ "$IMAGE_TAG" =~ ^[0-9a-f]{40}$ ]] || fail 'upgrade requires a lowercase 40-character source SHA image tag'
     [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] \
       || fail 'upgrade requires a sha256 registry image digest'
     [[ -z "$PROFILE_SHA256" ]] || fail 'upgrade must not receive --profile-sha256'
-    [[ -z "$EXCLUDED_BASELINE_SHA256" ]] || fail 'upgrade must not receive --excluded-baseline-sha256'
     ;;
   activate)
     [[ "$TARGET" == lab ]] || fail 'activate is LAB-only'
@@ -99,8 +90,6 @@ case "$ACTION" in
       || fail 'activate requires a sha256 registry image digest'
     [[ "$PROFILE_SHA256" =~ ^[0-9a-f]{64}$ ]] \
       || fail 'activate requires the reviewed runtime profile SHA-256'
-    [[ "$EXCLUDED_BASELINE_SHA256" =~ ^[0-9a-f]{64}$ ]] \
-      || fail 'activate requires the reviewed LAB5/LAB10 baseline SHA-256'
     ;;
   *) fail '--action must be probe, upgrade, or activate' ;;
 esac
@@ -176,8 +165,7 @@ if [[ "$ACTION" == activate ]]; then
   exec bash "$ACTIVATOR" \
     --image-tag "$IMAGE_TAG" \
     --image-digest "$IMAGE_DIGEST" \
-    --profile-sha256 "$PROFILE_SHA256" \
-    --excluded-baseline-sha256 "$EXCLUDED_BASELINE_SHA256"
+    --profile-sha256 "$PROFILE_SHA256"
 fi
 
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/provi-cluster-config.XXXXXXXX")

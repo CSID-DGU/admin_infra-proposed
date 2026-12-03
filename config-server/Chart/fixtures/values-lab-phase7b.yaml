@@ -16,10 +16,12 @@ cluster:
       - {name: lab2, host: 198.51.100.12, port: 8082}
       - {name: lab3, host: 198.51.100.13, port: 8083}
       - {name: lab4, host: 198.51.100.14, port: 8084}
+      - {name: lab5, host: 198.51.100.15, port: 8085}
       - {name: lab6, host: 198.51.100.16, port: 8086}
       - {name: lab7, host: 198.51.100.17, port: 8087}
       - {name: lab8, host: 198.51.100.18, port: 8088}
       - {name: lab9, host: 198.51.100.19, port: 8089}
+      - {name: lab10, host: 198.51.100.20, port: 8090}
   adSsh:
     user: lab-directory-helper
     keyPath: /etc/infra-ad-ssh/id_ed25519
@@ -32,7 +34,7 @@ image:
 service:
   nodePort: 30082
 nfs:
-  server: 100.100.100.100
+  server: lab-storage.lab.decs.internal
   userSharePath: /294t/dcloud/share/user-share
   # Phase 7-A에서 만든 lab-config-ledger PVC를 계속 사용한다. 실측되지 않은
   # LAB NFS ledger 경로를 만들어 넣지 않는다.
@@ -63,7 +65,7 @@ api:
   canarySecretName: lab-config-server-phase7b-canary-gate
   canaryTokenKey: token
 phase7b:
-  excludedNodes: [lab5, lab10]
+  excludedNodes: []
   canary:
     username: lab-canary-phase7b
     cleanupNode: lab1

@@ -4,9 +4,9 @@
 dispatcher는 `SSH_ORIGINAL_COMMAND`의 프로필과 현재 Config Server가 실제로 보내는
 명령 문법만 허용한다.
 
-- `provi-phase7b-node-dispatch`: `lab-node-v1`; LAB1–4, LAB6–9만 허용한다.
-  LAB5/LAB10에서는 `probe`를 포함한 모든 호출을 거부한다. 설치기에 포함된 LAB 전용
-  `provi-phase7b-lab-node-admin`과 `provi-phase7b-lab-pod-nfs`만 호출한다.
+- `provi-phase7b-node-dispatch`: `lab-node-v1`; canonical worker LAB1–LAB10만
+  허용한다. 설치기에 포함된 LAB 전용 `provi-phase7b-lab-node-admin`과
+  `provi-phase7b-lab-pod-nfs`만 호출한다.
 - `provi-phase7b-directory-dispatch`: `lab-directory-v1`; 설치기에 포함된 LAB 전용
   `provi-phase7b-lab-directory-admin`의 계정·그룹 명령 중 현재 호출 집합만 전달한다.
   Config Server 정본은 `lab-directory-helper@192.168.1.197:22` 단일 endpoint이며,
@@ -17,7 +17,7 @@ dispatcher는 `SSH_ORIGINAL_COMMAND`의 프로필과 현재 Config Server가 실
   상대적으로 수행하므로 검사 뒤 pathname/symlink 교체로 root 밖을 건드릴 수 없다.
   LAB storage 설치기는 함께 검토된 `decs-nfs-flush-gss`의 정확한 SHA-256을
   확인해 root:root 0755로 배포하고 영수증에 고정한다. 설치 과정에서는 이 파일을
-  실행하지 않으며, 재조정이 NAS winbind 반영을 확인한 후의 허용된
+  실행하지 않으며, 재조정이 Storage 서버의 winbind 반영을 확인한 후의 허용된
   dispatcher 요청만 전역 GSS cache flush를 실행할 수 있다.
 
 설치기는 계정을 만들거나 기존 delegate를 인수하지 않는다. 각 역할의 전용 계정은
@@ -40,16 +40,26 @@ dispatcher는 `SSH_ORIGINAL_COMMAND`의 프로필과 현재 Config Server가 실
 forced-command나 root 권한 경계를 우회할 수 없다.
 
 역할별 설치 입력은 아래 계약을 따른다. LAB idmap short domain은 대문자 `LAB`가 아닌
-정확히 소문자 `lab`이고, storage user root와 node NFS export는 모두
-`/294t/dcloud/share/user-share`, NFS data host는 `100.100.100.100`이다.
+정확히 소문자 `lab`이고, Storage user root와 node NFS export는 모두
+`/294t/dcloud/share/user-share`다. Kerberos NFS mount source는 서비스 SPN과 같은
+`lab-storage.lab.decs.internal`이어야 한다. 실제 NFS 연결은 이 이름이 가리키는
+`100.100.100.100`으로 나가며, KDC `192.168.1.197`은 별도 management 대역이므로
+Pod netns에 `/32` route와 독립 SNAT/FORWARD 경계를 만든다. 두 대역을 하나로
+간주하거나 mount source를 literal IP로 바꾸면 안 된다.
+기존 설치 인터페이스와 영수증 호환 때문에 옵션/JSON의 `--nas-*`, `nasHost`,
+`nasExport`, `nasNetwork` legacy schema token은 유지하지만, 이 값들이 가리키는
+대상은 위 Storage/NFS 서버다.
 
 ```bash
 sudo ./install-phase7b-forced-command.sh \
   --role node --account lab-node-helper --public-key-file /root/lab-node-helper.pub \
   --realm '<REVIEWED_LAB_REALM>' --idmap-domain lab \
   --home-root-template '/home/tako{index}/share/user-share' \
-  --nas-host 100.100.100.100 --nas-export /294t/dcloud/share/user-share \
-  --nas-network '<REVIEWED_LAB_NFS_CIDR>' --pod-mount-root /run/provi/lab-nfs
+  --nas-host lab-storage.lab.decs.internal \
+  --nas-export /294t/dcloud/share/user-share \
+  --nas-network 100.100.100.0/24 \
+  --kdc-host 192.168.1.197 --kdc-network 192.168.1.197/32 \
+  --pod-mount-root /run/provi/lab-nfs
 
 sudo ./install-phase7b-forced-command.sh \
   --role directory --account lab-directory-helper --public-key-file /root/lab-directory-helper.pub \

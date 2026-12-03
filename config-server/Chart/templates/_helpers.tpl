@@ -106,8 +106,8 @@ Phase 7-B latch를 연 뒤에도 임의의 혼합 상태를 허용하지 않는�
 {{- if or (eq (trim .Values.nfs.server) "") (eq (trim .Values.nfs.userSharePath) "") -}}
 {{- fail "LAB Phase 7-B는 LAB 전용 nfs.server와 nfs.userSharePath가 필요합니다" -}}
 {{- end -}}
-{{- if ne .Values.nfs.server "100.100.100.100" -}}
-{{- fail "LAB Phase 7-B worker-side NFS endpoint는 검토된 100.100.100.100이어야 합니다" -}}
+{{- if ne .Values.nfs.server "lab-storage.lab.decs.internal" -}}
+{{- fail "LAB Phase 7-B worker-side NFS mount endpoint는 Kerberos SPN과 일치하는 lab-storage.lab.decs.internal이어야 합니다" -}}
 {{- end -}}
 {{- if or (ne .Values.nas.ssh.host "192.168.1.20") (ne (toString .Values.nas.ssh.port) "6953") -}}
 {{- fail "LAB Phase 7-B Storage management SSH endpoint는 검토된 192.168.1.20:6953이어야 합니다" -}}

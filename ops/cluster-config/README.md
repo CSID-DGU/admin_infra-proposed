@@ -23,8 +23,7 @@ bash ops/cluster-config/deploy.sh --target lab --action upgrade \
 bash ops/cluster-config/deploy.sh --target lab --action activate \
   --image-tag 0123456789abcdef0123456789abcdef01234567 \
   --image-digest sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-  --profile-sha256 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
-  --excluded-baseline-sha256 cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+  --profile-sha256 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 ```
 
 FARM 명령은 `farm-mgmt`의 `svmanager`, LAB 명령은 `lab-mgmt`의 `svmanager`에서만 실행된다. 두 호스트 모두
@@ -35,7 +34,7 @@ LAB은 Phase 7-B 전 API bootstrap 계약을 강제한다. `api.readOnly=true`�
 활성화를 닫고 `/health.read_only=true`를 확인한다. 렌더링한 kind/name 목록도 API Deployment,
 Service, ServiceAccount, 읽기 전용 RBAC와 Kerberos 빈 ConfigMap으로 제한한다.
 `lab-config-ledger`·`lab-config-image-store` PVC를 사용하고,
-LAB 전용 MySQL·Redis가 Ready인지를 확인하며, controller와 GPU/Kerberos CronJob, NFS, Kerberos, NAS, AD SSH,
+LAB 전용 MySQL·Redis가 Ready인지를 확인하며, controller와 GPU/Kerberos CronJob, NFS, Kerberos, Storage SSH, AD SSH,
 사용자 홈 경로와 Admin BE callback은 비활성 상태여야 한다.
 이 조건 중 하나라도 달라지면 probe와 upgrade 모두 중단한다.
 같은 계약은 Helm chart의 `lab.lifecycleDependenciesReady=false` latch에도 결속되어 있다.
@@ -56,19 +55,19 @@ writer 하나만 열린 혼합 values는 렌더 단계에서 거절된다. Phase
 3. `active`: canary가 완전히 회수된 뒤 canary gate를 제거하고 controller 1개와 두 CronJob을
    함께 활성화한다.
 
-LAB1~4와 LAB6~9에만 `lab-node-v1 audit-runtime` 읽기 전용 helper 요청을 보낸다. helper 응답의 digest는
+LAB1~LAB10 모두에 `lab-node-v1 audit-runtime` 읽기 전용 helper 요청을 보낸다. helper 응답의 digest는
 Docker container identity, `decs-lab-nfs-client`, 관련 mount와 systemd unit 상태를 포함해야 하며,
-전환 전후 어느 관리 대상 노드의 digest라도 다르면 중단한다. LAB5/LAB10은 Config Server endpoint
-inventory와 helper 설치/호출에서 완전히 제외한다. 두 노드는 운영자가 별도로 수집한 root-owned read-only
-baseline의 digest만 activation 전에 검증하므로 기존 Docker workload, `decs-lab-nfs-client`, mount,
-systemd state를 Config Server가 건드리지 않는다. activation 경로에는 `docker`, `systemctl`, `mount`, `umount`,
-재부팅 또는 node drain 명령이 없으며 기존 LAB 비-Config Pod의 UID/node/restart count도 보존한다.
+전환 전후 어느 canonical worker의 digest라도 다르면 중단한다. activation 경로에는 `docker`,
+`systemctl`, `mount`, `umount`, 재부팅 또는 node drain 명령이 없으며 기존 LAB 비-Config Pod의
+UID/node/restart count도 보존한다.
 
 FARM의 `nas.farm`, `FARM\\user`, `/run/provi/nfs` 계약은 LAB에 재사용하지 않는다. LAB values는
 각각 `lab-node-v1`, `lab-directory-v1`, `lab-storage-v1` forced-command profile, LAB 전용
-idmap domain, `/run/provi/lab-*` mount root를 명시해야 한다. NFS data endpoint는 worker 전용
-`100.100.100.100`, Storage management SSH는 Config Pod가 도달 가능한 `192.168.1.20:6953`으로
-분리한다. 실측된 user storage root는 `/294t/dcloud/share/user-share`, NAS idmap short
+idmap domain, `/run/provi/lab-*` mount root를 명시해야 한다. Kerberos NFS mount endpoint는
+서비스 SPN과 같은 `lab-storage.lab.decs.internal`로 고정하고, 연결 주소/worker reachability
+probe는 `100.100.100.100:2049`를 사용한다. Storage management SSH는 Config Pod가 도달 가능한
+`192.168.1.20:6953`으로 분리한다. 실측된 user storage root는
+`/294t/dcloud/share/user-share`, Storage idmap short
 domain은 lowercase `lab`이다. `/volume1/share`, `/294t/lab/users`와 FARM endpoint는 거절한다.
 Config Server 원장은 Phase 7-A의 `lab-config-ledger` PVC를 계속 사용하므로
 `nfs.kubeSharePath`는 비워 둔다. 관리 노드의 사용자 홈 mount 경로는 Phase 6에서 실측한
@@ -79,9 +78,12 @@ Config Server 원장은 Phase 7-A의 `lab-config-ledger` PVC를 계속 사용하
 Config Server의 directory helper와 Kerberos KDC/admin 정본은 복원된 `lab-ad1`
 `192.168.1.197` 하나다. directory SSH는 `lab-directory-helper@192.168.1.197:22`만
 허용하고, `known_hosts`의 ED25519 fingerprint가 복원 시 확인한
-`SHA256:5HJgoxV8ky7/JRombtK3fla+QXlfzS2AA6a4fo9u6jY`와 일치해야 한다. 여덟 managed
+`SHA256:5HJgoxV8ky7/JRombtK3fla+QXlfzS2AA6a4fo9u6jY`와 일치해야 한다. 열 개 managed
 worker의 `lab-node-v1 probe`도 KDC `192.168.1.197:88`과 NFS
-`100.100.100.100:2049` 도달성을 검증한다. `192.168.1.12:8082`는 LAB2 worker helper
+`100.100.100.100:2049` 도달성을 검증한다. 독립 Pod NFS client는 여기에 더해 netns 안에
+KDC `192.168.1.197/32`용 route와 별도 SNAT/FORWARD를 만들고, mount에는
+`lab-storage.lab.decs.internal` source와 검증된 `addr=100.100.100.100`을 함께 사용한다.
+`192.168.1.12:8082`는 LAB2 worker helper
 inventory에만 남으며 directory/KDC endpoint로 재사용하지 않는다.
 
 ### 배포 전에 운영자가 별도로 제공할 입력
@@ -93,10 +95,6 @@ inventory에만 남으며 directory/KDC endpoint로 재사용하지 않는다.
   - endpoint/사용자/PVC/Secret 이름만 포함
   - GitHub workflow에는 비밀값이 아닌 SHA-256만 repository variable
     `LAB_PHASE7B_PROFILE_SHA256`로 전달
-- LAB-MGMT의 `/etc/provi/lab-config-server/lab5-lab10-runtime-baseline`
-  - metadata: `root:svmanager:0640`
-  - LAB5/LAB10에서 운영자가 별도로 수집한 두 read-only digest만 포함
-  - SHA-256은 repository variable `LAB_PHASE7B_EXCLUDED_BASELINE_SHA256`로 전달
 - `provi.dgu.ac.kr/phase7b-ready=true` annotation과 정확한 key를 가진 Kubernetes Secret
   - `lab-config-server-infra-ssh/id_ed25519`
   - `lab-config-server-infra-ad-ssh/id_ed25519`
@@ -114,11 +112,11 @@ inventory에만 남으며 directory/KDC endpoint로 재사용하지 않는다.
     `group-addmember`, `group-removemember` exact allowlist
   - `lab-storage-v1`: `probe`와 Config Server의 home stat/create/chown/chmod/delete,
     idmap group 조회, GSS flush, home-size exact allowlist
-  - LAB5/LAB10에는 node helper를 설치하지 않는다. 설치/rollback은 기존
+  - LAB1~LAB10 모두 node helper를 설치한다. 설치/rollback은 기존
     `decs-lab-nfs-client`, Docker container, mount, systemd unit을 변경하지 않는다.
 
 따라서 GitHub repository **Secret 추가는 필요 없다**. `admin_infra`의 LAB workflow에는
-`activate` choice, image build 조건(`upgrade || activate`), 위 두 repository variable 전달만 별도 PR로
+`activate` choice, image build 조건(`upgrade || activate`), 위 repository variable 전달만 별도 PR로
 추가해야 한다. 이 저장소 변경은 해당 workflow를 임의로 수정하거나 실제 배포를 시작하지 않는다.
 
 외부 포트 전달 구간도 클러스터별로 분리한다. FARM 사용자 Service는 `30000~30079`, LAB 사용자
