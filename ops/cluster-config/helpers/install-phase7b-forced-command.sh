@@ -114,8 +114,8 @@ if [[ -z "$PREFIX" ]]; then
     node:lab1|node:lab2|node:lab3|node:lab4|node:lab6|node:lab7|node:lab8|node:lab9) ;;
     node:lab5|node:lab10) echo "node helper installation is forbidden on $short_host" >&2; exit 1 ;;
     node:*) echo "unreviewed LAB node identity: $short_host" >&2; exit 1 ;;
-    directory:lab2) ;;
-    directory:*) echo "LAB directory helper is restricted to lab2" >&2; exit 1 ;;
+    directory:lab-ad1) ;;
+    directory:*) echo "LAB directory helper is restricted to lab-ad1" >&2; exit 1 ;;
     storage:*) ;;
   esac
 fi
@@ -172,7 +172,11 @@ ssh_dir="$account_home/.ssh"
 authorized_keys="$ssh_dir/authorized_keys"
 marker="provi-phase7b-${ROLE}"
 forced_path="/usr/local/sbin/provi-phase7b-${ROLE}-dispatch"
-managed_line="restrict,command=\"sudo -n ${forced_path}\" ${key_type} ${key_body} ${marker}"
+if [[ "$ROLE" == directory ]]; then
+  managed_line="restrict,from=\"10.240.0.0/16\",command=\"sudo -n ${forced_path}\" ${key_type} ${key_body} ${marker}"
+else
+  managed_line="restrict,command=\"sudo -n ${forced_path}\" ${key_type} ${key_body} ${marker}"
+fi
 sudoers="$PREFIX/etc/sudoers.d/provi-phase7b-${ROLE}-${ACCOUNT}"
 config_root="$PREFIX/etc/provi"
 

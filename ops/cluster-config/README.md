@@ -76,9 +76,13 @@ Config Server 원장은 Phase 7-A의 `lab-config-ledger` PVC를 계속 사용하
 `known_hosts`는 optional이 아니며
 `[192.168.1.20]:6953`의 ED25519 key가 물리 콘솔 확인 fingerprint
 `SHA256:GX1HNVCCsmWDzMwqzTytn/odmctgfbTyOc5aKhAJfyM`과 일치해야 한다.
-Config Pod/LAB-MGMT는 worker-side KDC/NFS 주소로 직접 접속하지 않는다. 대신 여덟 managed worker의
-`lab-node-v1 probe`가 각 worker에서 KDC `100.100.100.102:88`과 NFS
-`100.100.100.100:2049` 도달성을 검증한다. 관리망에 KDC/NFS를 새로 노출하지 않는다.
+Config Server의 directory helper와 Kerberos KDC/admin 정본은 복원된 `lab-ad1`
+`192.168.1.197` 하나다. directory SSH는 `lab-directory-helper@192.168.1.197:22`만
+허용하고, `known_hosts`의 ED25519 fingerprint가 복원 시 확인한
+`SHA256:5HJgoxV8ky7/JRombtK3fla+QXlfzS2AA6a4fo9u6jY`와 일치해야 한다. 여덟 managed
+worker의 `lab-node-v1 probe`도 KDC `192.168.1.197:88`과 NFS
+`100.100.100.100:2049` 도달성을 검증한다. `192.168.1.12:8082`는 LAB2 worker helper
+inventory에만 남으며 directory/KDC endpoint로 재사용하지 않는다.
 
 ### 배포 전에 운영자가 별도로 제공할 입력
 

@@ -6,6 +6,10 @@ metadata:
   labels:
     {{- include "containerssh-config-server.labels" . | nindent 4 }}
 data:
+  directoryUser: {{ .Values.cluster.adSsh.user | quote }}
+  directoryName: {{ (index .Values.cluster.adSsh.nodes 0).name | quote }}
+  directoryHost: {{ (index .Values.cluster.adSsh.nodes 0).host | quote }}
+  directoryPort: {{ (index .Values.cluster.adSsh.nodes 0).port | quote }}
   storageHost: {{ .Values.nas.ssh.host | quote }}
   storagePort: {{ .Values.nas.ssh.port | quote }}
   canaryUsername: {{ .Values.phase7b.canary.username | quote }}

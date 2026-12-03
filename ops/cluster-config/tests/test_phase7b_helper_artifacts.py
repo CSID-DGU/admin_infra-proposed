@@ -35,7 +35,7 @@ def test_node_dispatch_is_lab_only_and_excludes_lab5_lab10_before_actions():
     assert "lab5|lab10" in source
     assert source.index('case "$node_name"') < source.index('case "$action"')
     assert "lab-node-v1" in source
-    assert "nc -z -w 3 100.100.100.102 88" in source
+    assert "nc -z -w 3 192.168.1.197 88" in source
     assert "nc -z -w 3 100.100.100.100 2049" in source
     assert "probe=ok kdc=reachable nfs=reachable" in source
     for action in (
@@ -156,6 +156,10 @@ def test_installer_uses_root_owned_forced_sudo_boundary_and_receipted_rollback()
     install = read("install-phase7b-forced-command.sh")
     rollback = read("rollback-phase7b-forced-command.sh")
     assert 'managed_line="restrict,command=\\"sudo -n ${forced_path}\\"' in install
+    assert (
+        'managed_line="restrict,from=\\"10.240.0.0/16\\",'
+        'command=\\"sudo -n ${forced_path}\\"' in install
+    )
     assert "NOPASSWD: %s" in install
     assert 'env_keep += "SSH_ORIGINAL_COMMAND"' in install
     assert "install -o root -g root -m 0440" in install
@@ -167,7 +171,8 @@ def test_installer_uses_root_owned_forced_sudo_boundary_and_receipted_rollback()
         assert key in install
         assert key in rollback
     assert "node:lab5|node:lab10" in install
-    assert "directory:lab2" in install
+    assert "directory:lab-ad1" in install
+    assert "directory:lab2" not in install
     assert "visudo -cf" in install
     assert 'phase7b-lab-${ROLE}.env' in install
     assert "cleanup_failed_install" in install
@@ -361,6 +366,24 @@ def assert_non_owner_read_only_authorization_path(account_home, role):
     assert key_mode & stat.S_IROTH
     assert not key_mode & (stat.S_IWGRP | stat.S_IWOTH)
     assert f"provi-phase7b-{role}" in authorized_keys.read_text()
+
+
+@pytest.mark.parametrize("role", ("node", "directory", "storage"))
+def test_only_directory_authorized_key_is_restricted_to_config_pod_cidr(tmp_path, role):
+    result, _, account_home = run_installer_with_disposable_root(tmp_path, role)
+
+    assert result.returncode == 0, result.stderr
+    managed_line = (account_home / ".ssh/authorized_keys").read_text().strip()
+    if role == "directory":
+        assert managed_line.startswith(
+            'restrict,from="10.240.0.0/16",command="sudo -n '
+            '/usr/local/sbin/provi-phase7b-directory-dispatch" '
+        )
+    else:
+        assert managed_line.startswith(
+            f'restrict,command="sudo -n /usr/local/sbin/provi-phase7b-{role}-dispatch" '
+        )
+        assert 'from=' not in managed_line
 
 
 @pytest.mark.parametrize("role", ("node", "directory", "storage"))
@@ -561,6 +584,13 @@ def test_helper_dependencies_are_required_only_by_the_actions_that_use_them():
     assert "cannot parse 'winbind use default domain'" in idmap_block
     assert "cannot read 'winbind use default domain'" in idmap_block
     assert "install" not in idmap_block
+
+
+def test_directory_helper_resolves_samdb_from_loaded_samba_private_dir():
+    directory = read("delegates/provi-phase7b-lab-directory-admin")
+
+    assert "/var/lib/samba/private/sam.ldb" not in directory
+    assert directory.count("lp.private_path('sam.ldb')") == 5
 
 
 def run_idmap_group_sync(tmp_path, *, smb_conf, testparm_output=None, testparm_rc=0):
@@ -871,11 +901,18 @@ def test_directory_legacy_reader_checks_unique_unix_identity_before_export(case,
     package.mkdir()
     (package / "__init__.py").write_text("")
     (package / "auth.py").write_text("def system_session(): return None\n")
-    (package / "param.py").write_text("class LoadParm:\n    def load_default(self): pass\n")
+    (package / "param.py").write_text(
+        "class LoadParm:\n"
+        "    def load_default(self): pass\n"
+        "    def private_path(self, name):\n"
+        "        assert name == 'sam.ldb'\n"
+        "        return '/test/active-private/sam.ldb'\n"
+    )
     (package / "samdb.py").write_text(textwrap.dedent("""
         import os
         class SamDB:
-            def __init__(self, **kwargs): pass
+            def __init__(self, **kwargs):
+                assert kwargs['url'] == '/test/active-private/sam.ldb'
             def search(self, expression, attrs):
                 case = os.environ['TEST_CASE']
                 if 'objectClass=user' in expression:
@@ -917,6 +954,131 @@ def test_directory_legacy_reader_checks_unique_unix_identity_before_export(case,
     for command in ("prepare alice 10104 10103", "create alice 10104 10103", "group-create aliceg 10103"):
         assert call(command).returncode != 0
     assert (log.read_text().splitlines() if log.exists() else []) == (["domain exportkeytab"] if ok or case == "replaced_after_export" else [])
+
+
+@pytest.mark.parametrize(
+    ("case", "allowed", "error"),
+    [
+        ("managed", True, None),
+        ("absent", True, None),
+        ("protected", False, "protected account"),
+        ("service", False, "service account"),
+        ("disabled", False, "disabled account"),
+        ("machine", False, "machine or domain-controller"),
+        ("dc", False, "machine or domain-controller"),
+        ("legacy", False, "legacy or unmanaged Unix identity"),
+        ("missing_uid", False, "legacy or unmanaged Unix identity"),
+        ("missing_marker", False, "managed markers"),
+        ("no_private_group", False, "unique managed private group"),
+    ],
+)
+def test_directory_delete_only_removes_ordinary_managed_users(
+    case, allowed, error, tmp_path
+):
+    helper = read("delegates/provi-phase7b-lab-directory-admin")
+    config = tmp_path / "config"
+    config.write_text("LAB_KRB5_REALM=LAB.TEST\nLAB_NIS_DOMAIN=lab\n")
+    helper = helper.replace(
+        "CONFIG=/etc/provi/phase7b-lab-directory.env", f"CONFIG={config}"
+    ).replace('$(stat -c \'%U:%G:%a:%h\' "$CONFIG")', "root:root:644:1")
+    package = tmp_path / "samba"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "auth.py").write_text("def system_session(): return None\n")
+    (package / "param.py").write_text(
+        "class LoadParm:\n"
+        "    def load_default(self): pass\n"
+        "    def private_path(self, name):\n"
+        "        assert name == 'sam.ldb'\n"
+        "        return '/test/active-private/sam.ldb'\n"
+    )
+    (tmp_path / "ldb.py").write_text("SCOPE_SUBTREE = 2\n")
+    (package / "samdb.py").write_text(textwrap.dedent("""
+        import os
+
+        class Row(dict):
+            dn = 'CN=alice,DC=lab,DC=test'
+
+        class SamDB:
+            def __init__(self, **kwargs):
+                assert kwargs['url'] == '/test/active-private/sam.ldb'
+                self.log = os.environ['DELETE_LOG']
+            def _record(self, value):
+                with open(self.log, 'a') as stream:
+                    stream.write(value + '\\n')
+            def transaction_start(self): self._record('start')
+            def transaction_commit(self): self._record('commit')
+            def transaction_cancel(self): self._record('cancel')
+            def domain_dn(self): return 'DC=lab,DC=test'
+            def search(self, **kwargs):
+                assert kwargs['base'] == 'DC=lab,DC=test'
+                assert kwargs['scope'] == 2
+                case = os.environ['TEST_CASE']
+                expression = kwargs['expression']
+                if expression == '(&(objectClass=user)(sAMAccountName=alice))':
+                    if case == 'absent':
+                        return []
+                    row = Row(
+                        sAMAccountName=[b'alice'], sAMAccountType=[b'805306368'],
+                        objectClass=[b'top', b'person', b'organizationalPerson', b'user'],
+                        uidNumber=[b'21001'], gidNumber=[b'21001'],
+                        userAccountControl=[b'512'], unixHomeDirectory=[b'/home/alice'],
+                        loginShell=[b'/bin/bash'], msSFU30Name=[b'alice'],
+                        msSFU30NisDomain=[b'lab'])
+                    if case == 'protected': row['adminCount'] = [b'1']
+                    if case == 'service': row['servicePrincipalName'] = [b'HTTP/lab.test']
+                    if case == 'disabled': row['userAccountControl'] = [b'514']
+                    if case == 'machine':
+                        row['sAMAccountType'] = [b'805306369']
+                        row['objectClass'].append(b'computer')
+                        row['userAccountControl'] = [b'4096']
+                    if case == 'dc':
+                        row['sAMAccountType'] = [b'805306369']
+                        row['objectClass'].append(b'computer')
+                        row['userAccountControl'] = [b'8192']
+                    if case == 'legacy':
+                        row['uidNumber'], row['gidNumber'] = [b'10104'], [b'10103']
+                    if case == 'missing_uid': row.pop('uidNumber')
+                    if case == 'missing_marker': row.pop('msSFU30Name')
+                    return [row]
+                assert expression == ('(&(objectClass=group)(|(sAMAccountName=alice_gid)'
+                                      '(gidNumber=21001)))')
+                if case == 'no_private_group':
+                    return []
+                return [Row(
+                    sAMAccountName=[b'alice_gid'], gidNumber=[b'21001'],
+                    msSFU30Name=[b'alice_gid'], msSFU30NisDomain=[b'lab'],
+                    member=[b'CN=alice,DC=lab,DC=test'])]
+            def delete(self, dn):
+                assert dn == 'CN=alice,DC=lab,DC=test'
+                self._record('delete')
+    """))
+    log = tmp_path / "delete-log"
+    result = subprocess.run(
+        ["bash", "-c", helper],
+        env={
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "TEST_CASE": case,
+            "DELETE_LOG": str(log),
+            "SSH_ORIGINAL_COMMAND": "delete alice",
+        },
+        text=True,
+        capture_output=True,
+    )
+    calls = log.read_text().splitlines()
+    if allowed:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "decs_ad_identity_deleted username=alice\n"
+        assert calls == (
+            ["start", "commit"]
+            if case == "absent"
+            else ["start", "delete", "commit"]
+        )
+    else:
+        assert result.returncode != 0
+        assert error in result.stderr
+        assert calls == ["start", "cancel"]
 
 
 @pytest.mark.parametrize("case,ready", [("matching", True), ("uid_reverse", False), ("group", False),

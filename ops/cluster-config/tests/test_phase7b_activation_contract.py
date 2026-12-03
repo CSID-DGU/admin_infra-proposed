@@ -122,6 +122,15 @@ def test_activation_keeps_the_ledger_on_the_phase7a_pvc_without_an_unmeasured_nf
 
 def test_activation_binds_storage_management_host_key_and_keeps_endpoints_separate():
     source = ACTIVATE.read_text()
+    assert "DIRECTORY_USER" in source
+    assert "lab-directory-helper" in source
+    assert "DIRECTORY_NAME" in source
+    assert "lab-ad1" in source
+    assert "192.168.1.197" in source
+    assert "SHA256:5HJgoxV8ky7/JRombtK3fla+QXlfzS2AA6a4fo9u6jY" in source
+    assert "directory-known-host-fingerprint.txt" in source
+    assert '[[ $(wc -l <"$matched") -eq 1 ]]' in source
+    assert '"$key_type" == ssh-ed25519' in source
     assert "192.168.1.20" in source
     assert "6953" in source
     assert "SHA256:GX1HNVCCsmWDzMwqzTytn/odmctgfbTyOc5aKhAJfyM" in source
@@ -130,6 +139,66 @@ def test_activation_binds_storage_management_host_key_and_keeps_endpoints_separa
     probe = PROBE.read_text()
     assert 'require_socket("Kerberos KDC"' not in probe
     assert 'r"probe=ok kdc=reachable nfs=reachable"' in probe
+
+
+def test_activation_known_host_gate_accepts_one_ed25519_and_rejects_foreign_keys(tmp_path):
+    source = ACTIVATE.read_text()
+    start = source.index("validate_exact_known_host() {")
+    end = source.index("\n}\n\nhelm template", start) + 2
+    validator = source[start:end]
+
+    key = tmp_path / "reviewed"
+    subprocess.run(
+        ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+        check=True,
+    )
+    _, key_data, *_ = (tmp_path / "reviewed.pub").read_text().split()
+    fingerprint = subprocess.run(
+        ["ssh-keygen", "-l", "-E", "sha256", "-f", str(key) + ".pub"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()[1]
+    host = "192.0.2.197"
+    expected_line = f"{host} ssh-ed25519 {key_data}\n"
+    known_hosts = tmp_path / "known_hosts"
+    evidence = tmp_path / "evidence"
+    script = (
+        "set -Eeuo pipefail\n"
+        "fail() { printf '%s\\n' \"$*\" >&2; exit 1; }\n"
+        + validator
+        + "\nWORK_DIR=$1\n"
+          "validate_exact_known_host directory \"$2\" 22 \"$3\" \"$4\"\n"
+    )
+
+    def run(lines, expected=fingerprint):
+        known_hosts.write_text(lines)
+        evidence.unlink(missing_ok=True)
+        return subprocess.run(
+            ["bash", "-c", script, "_", str(tmp_path), host, expected, str(evidence)],
+            capture_output=True,
+            text=True,
+        )
+
+    accepted = run(expected_line)
+    assert accepted.returncode == 0, accepted.stderr
+    assert "key_type=ED25519" in evidence.read_text()
+    assert f"fingerprint={fingerprint}" in evidence.read_text()
+
+    extra_foreign = run(expected_line + f"{host} ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7\n")
+    assert extra_foreign.returncode != 0
+    assert "exactly one known_hosts line" in extra_foreign.stderr
+    assert not evidence.exists()
+
+    foreign_only = run(f"{host} ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7\n")
+    assert foreign_only.returncode != 0
+    assert "exactly one unannotated ssh-ed25519 key" in foreign_only.stderr
+    assert not evidence.exists()
+
+    wrong_fingerprint = run(expected_line, "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    assert wrong_fingerprint.returncode != 0
+    assert "fingerprint does not match" in wrong_fingerprint.stderr
+    assert not evidence.exists()
 
 
 def test_activation_uses_equal_reset_value_semantics_and_checks_live_cronjobs():
@@ -184,6 +253,7 @@ def test_activation_evidence_publication_is_no_clobber_and_preserves_safe_audits
         "release-final.txt",
         "recovery.txt",
         "secret-contract.tsv",
+        "directory-known-host-fingerprint.txt",
         "storage-known-host-fingerprint.txt",
         "protected-before.tsv",
         "protected-after.tsv",

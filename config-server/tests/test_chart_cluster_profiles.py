@@ -126,6 +126,10 @@ def test_phase7b_writer_zero_profile_is_full_but_has_no_writer():
     assert "claimName: lab-config-ledger" in rendered
     assert 'name: INFRA_SSH_COMMAND_PROFILE\n              value: "lab-node-v1"' in rendered
     assert 'name: INFRA_AD_SSH_COMMAND_PROFILE\n              value: "lab-directory-v1"' in rendered
+    assert 'name: INFRA_AD_SSH_USER\n              value: "lab-directory-helper"' in rendered
+    assert '\\"host\\":\\"192.168.1.197\\",\\"name\\":\\"lab-ad1\\",\\"port\\":22' in rendered
+    assert "kdc = 192.168.1.197" in rendered
+    assert "admin_server = 192.168.1.197" in rendered
     assert 'name: NAS_SSH_COMMAND_PROFILE\n              value: "lab-storage-v1"' in rendered
     assert "optional: false" in rendered
     assert "name: lab-config-server-controller" not in rendered
@@ -133,6 +137,27 @@ def test_phase7b_writer_zero_profile_is_full_but_has_no_writer():
     assert "name: lab-config-server-krb5-reconcile" not in rendered
     assert "nas.farm" not in rendered
     assert "FARM\\\\" not in rendered
+
+
+@pytest.mark.parametrize(
+    "override_args",
+    [
+        ("--set-string", "cluster.adSsh.user=legacy-directory-helper"),
+        ("--set-json", "cluster.adSsh.nodes=[]"),
+        ("--set-string", "cluster.adSsh.nodes[1].name=lab-ad2"),
+        ("--set-string", "cluster.adSsh.nodes[0].name=lab-directory-legacy"),
+        ("--set-string", "cluster.adSsh.nodes[0].host=192.168.1.12"),
+        ("--set-string", "cluster.adSsh.nodes[0].port=8082"),
+        ("--set-json", 'krb5.kdcHosts=["192.168.1.197","192.168.1.12"]'),
+        ("--set-string", "krb5.kdcHosts[0]=100.100.100.102"),
+        ("--set-string", "krb5.adminServer=100.100.100.102"),
+    ],
+)
+def test_phase7b_fixture_rejects_noncanonical_directory_and_kdc(override_args):
+    stderr = _render_failure(
+        "lab-config-server", "fixtures/values-lab-phase7b.yaml", *override_args
+    )
+    assert "LAB Phase 7-B" in stderr
 
 
 def test_phase7b_canary_profile_has_one_controller_and_a_separate_gate_secret():
@@ -438,7 +463,10 @@ def test_phase7a_upgrade_bridge_rejects_each_uncleared_placeholder(omitted):
         ("--set-string", "cluster.adSsh.keyPath=/etc/infra-ad-ssh/id_ed25519"),
         ("--set-string", "cluster.adSsh.nodes="),
         ("--set-json", "cluster.adSsh.nodes={}"),
-        ("--set-string", "cluster.adSsh.nodes[0].name=lab-ad1"),
+        ("--set-string", "cluster.adSsh.nodes[0].name=lab-directory-legacy"),
+        ("--set-string", "cluster.adSsh.nodes[0].host=192.168.1.12"),
+        ("--set-string", "cluster.adSsh.nodes[0].port=8082"),
+        ("--set-string", "cluster.adSsh.nodes[1].name=lab-ad2"),
         ("--set-string", "infra.adminBeInternalUrl=http://admin-prod"),
         ("--set-string", "monitoring.prometheusUrl=http://prometheus:9090"),
         ("--set-string", "kubeShare.claimName="),
@@ -652,10 +680,22 @@ def test_lab_release_uses_only_its_explicit_kdc_and_domain_settings():
         "fixtures/values-lab-phase7b.yaml",
         "--set", "krb5.kdcHost=192.0.2.10",
     )
-    assert "kdc = 100.100.100.102" in rendered
+    assert "kdc = 192.168.1.197" in rendered
     assert "default_realm = LAB.DECS.INTERNAL" in rendered
     assert "192.0.2.10" not in rendered
     assert ".ailab.dgu" not in rendered
+
+
+def test_phase7b_contract_exposes_only_the_canonical_directory_tuple():
+    rendered = _render(
+        "lab-config", "fixtures/values-lab-phase7b.yaml",
+        "--show-only", "templates/phase7b-contract.yaml",
+    )
+    assert 'directoryUser: "lab-directory-helper"' in rendered
+    assert 'directoryName: "lab-ad1"' in rendered
+    assert 'directoryHost: "192.168.1.197"' in rendered
+    assert 'directoryPort: "22"' in rendered
+    assert "192.168.1.12" not in rendered
 
 
 def test_lab_release_can_use_an_independent_persistent_ledger_without_farm_nfs():
