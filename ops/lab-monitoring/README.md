@@ -31,6 +31,9 @@ operators and the LAB Config Server.  It is not a temporary probe release.
   so a GPU node without the exporter cannot receive a Pod ("no GPU of ... on
   node ...; found: none"). Mixed nodes are reported per model, e.g. `lab5`
   shows both RTX A6000 and RTX PRO 5000.
+- GPU process exporter scrape targets: every LAB GPU node, `lab1`-`lab10`,
+  on the host-only exporter endpoint `:30072`. This separate source provides
+  per-process and per-container metrics that DCGM does not expose.
 - DCGM image is pinned by digest:
   `nvcr.io/nvidia/k8s/dcgm-exporter@sha256:0b98c0aceb106d3eac170bbaf21e70da7bc3a5136991fced511ea1f3dd0022e0`
 - DCGM resources are requested at 512 MiB and limited at 1 GiB.  The exporter

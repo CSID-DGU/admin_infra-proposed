@@ -42,6 +42,25 @@ def test_all_lab_workers_receive_node_and_gpu_exporters():
     assert set(dcgm_values) == {f"lab{i}" for i in range(1, 11)}
 
 
+def test_all_lab_gpu_process_exporters_are_scraped_directly():
+    configs = VALUES["prometheus"]["prometheusSpec"]["additionalScrapeConfigs"]
+    assert len(configs) == 1
+    config = configs[0]
+    assert config["job_name"] == "gpu-user-exporter"
+    assert config["scrape_interval"] == "30s"
+    assert config["scrape_timeout"] == "10s"
+    actual = {
+        (entry["targets"][0], entry["labels"]["server_id"])
+        for entry in config["static_configs"]
+    }
+    expected = {
+        (f"192.168.1.{node}:30072", f"LAB{index}")
+        for index, node in enumerate([11, 12, 13, 14, 15, 16, 17, 18, 19, 110], start=1)
+    }
+    assert actual == expected
+    assert all(entry["labels"]["cluster"] == "lab" for entry in config["static_configs"])
+
+
 def test_nfs_client_metrics_do_not_treat_kerberos_stat_denial_as_device_failure():
     args = VALUES["prometheus-node-exporter"]["extraArgs"]
     assert "--collector.mountstats" in args

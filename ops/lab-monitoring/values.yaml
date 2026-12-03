@@ -255,7 +255,31 @@ prometheus:
     remoteWrite: []
     additionalRemoteRead: []
     additionalRemoteWrite: []
-    additionalScrapeConfigs: []
+    additionalScrapeConfigs:
+      - job_name: gpu-user-exporter
+        scrape_interval: 30s
+        scrape_timeout: 10s
+        static_configs:
+          - targets: [192.168.1.11:30072]
+            labels: {cluster: lab, server_id: LAB1}
+          - targets: [192.168.1.12:30072]
+            labels: {cluster: lab, server_id: LAB2}
+          - targets: [192.168.1.13:30072]
+            labels: {cluster: lab, server_id: LAB3}
+          - targets: [192.168.1.14:30072]
+            labels: {cluster: lab, server_id: LAB4}
+          - targets: [192.168.1.15:30072]
+            labels: {cluster: lab, server_id: LAB5}
+          - targets: [192.168.1.16:30072]
+            labels: {cluster: lab, server_id: LAB6}
+          - targets: [192.168.1.17:30072]
+            labels: {cluster: lab, server_id: LAB7}
+          - targets: [192.168.1.18:30072]
+            labels: {cluster: lab, server_id: LAB8}
+          - targets: [192.168.1.19:30072]
+            labels: {cluster: lab, server_id: LAB9}
+          - targets: [192.168.1.110:30072]
+            labels: {cluster: lab, server_id: LAB10}
     serviceMonitorSelectorNilUsesHelmValues: true
     serviceMonitorNamespaceSelector:
       matchLabels:
