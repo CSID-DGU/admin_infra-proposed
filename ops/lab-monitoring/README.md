@@ -12,17 +12,25 @@ operators and the LAB Config Server.  It is not a temporary probe release.
   `http://lab-monitoring-prometheus.lab-monitoring.svc.cluster.local:9090`
 - Internal federation endpoint: `192.168.1.198:30084`; no public ingress
 - Central components and retained local volumes: `lab-mgmt` only
-- Node exporter allowlist: `lab-mgmt`, `lab1`, `lab3`, `lab4`, `lab6`-`lab9`.
-  `lab2` is excluded because its pre-existing host process owns TCP/9100; that
-  process is not stopped or replaced.
+- Node exporter allowlist: `lab-mgmt` and every LAB worker, `lab1`-`lab10`.
+  The workers were rebuilt and read-only verification on 2026-12-03 confirmed
+  that `lab2`, `lab5`, and `lab10` no longer have a pre-existing TCP/9100
+  listener, so the former exclusion is no longer valid.
 - Node exporter is scraped once per minute with a 45-second bound so the
   slower `lab8` collectors remain observable without increasing host load.
+- Node exporter enables the host `mountstats` collector for NFS-client
+  telemetry.  Per-user `sec=krb5` mounts under
+  `/home/<user>/share/user-share` are excluded only from the filesystem
+  collector because its unprivileged process cannot `stat(2)` those paths and
+  would otherwise emit a false `node_filesystem_device_error=1`.
+- `node_nfs_connections_total` is an NFS *server* (`nfsd`) metric and is
+  expected to remain zero on these client-only workers; NFS client health is
+  evaluated from mountstats and the Config Server's mount lifecycle checks.
 - DCGM exporter allowlist: every LAB GPU node, `lab1`-`lab10`. Config Server
   finds a node's GPUs from these metrics (`DCGM_FI_DEV_GPU_UTIL{Hostname=...}`),
   so a GPU node without the exporter cannot receive a Pod ("no GPU of ... on
   node ...; found: none"). Mixed nodes are reported per model, e.g. `lab5`
   shows both RTX A6000 and RTX PRO 5000.
-- `lab5` and `lab10` are absent from the node exporter allowlist.
 - DCGM image is pinned by digest:
   `nvcr.io/nvidia/k8s/dcgm-exporter@sha256:0b98c0aceb106d3eac170bbaf21e70da7bc3a5136991fced511ea1f3dd0022e0`
 - DCGM resources are requested at 512 MiB and limited at 1 GiB.  The exporter

@@ -136,6 +136,13 @@ nodeExporter:
 prometheus-node-exporter:
   nodeSelector:
     kubernetes.io/os: linux
+  # sec=krb5 user mounts cannot be stat(2)'d by node-exporter's unprivileged
+  # uid, so the filesystem collector would report a false device_error.  The
+  # mountstats collector reads the host kernel's NFS client state instead.
+  extraArgs:
+    - --collector.mountstats
+    - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run/containerd/.+|var/lib/docker/.+|var/lib/kubelet/.+|home/[^/]+/share/user-share.*)($|/)
+    - --collector.filesystem.fs-types-exclude=^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs|erofs)$
   tolerations:
     - key: node-role.kubernetes.io/control-plane
       operator: Exists
@@ -150,12 +157,15 @@ prometheus-node-exporter:
                 values:
                   - lab-mgmt
                   - lab1
+                  - lab2
                   - lab3
                   - lab4
+                  - lab5
                   - lab6
                   - lab7
                   - lab8
                   - lab9
+                  - lab10
   resources:
     requests: {cpu: 15m, memory: 24Mi}
     limits: {cpu: 150m, memory: 96Mi}

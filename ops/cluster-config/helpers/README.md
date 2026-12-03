@@ -15,6 +15,10 @@ dispatcher는 `SSH_ORIGINAL_COMMAND`의 프로필과 현재 Config Server가 실
   권한 설정·GSS flush·크기 조회·삭제·id 그룹 조회만 셸 평가 없이 실행한다.
   root mutation은 storage root를 구성요소별 `O_NOFOLLOW`로 연 directory fd에
   상대적으로 수행하므로 검사 뒤 pathname/symlink 교체로 root 밖을 건드릴 수 없다.
+  LAB storage 설치기는 함께 검토된 `decs-nfs-flush-gss`의 정확한 SHA-256을
+  확인해 root:root 0755로 배포하고 영수증에 고정한다. 설치 과정에서는 이 파일을
+  실행하지 않으며, 재조정이 NAS winbind 반영을 확인한 후의 허용된
+  dispatcher 요청만 전역 GSS cache flush를 실행할 수 있다.
 
 설치기는 계정을 만들거나 기존 delegate를 인수하지 않는다. 각 역할의 전용 계정은
 설치 전 외부 입력으로 준비되어 있어야 하며 다음 계약을 모두 만족하지 않으면 설치가
@@ -56,7 +60,16 @@ sudo ./install-phase7b-forced-command.sh \
   --storage-root /294t/dcloud/share/user-share --idmap-domain lab
 ```
 
-롤백은 설치 영수증, dispatcher 해시, storage 설정 해시, 관리된 키 줄 수가 모두
+이미 storage 영수증이 있지만 이전 설치 계약이라 `decs-nfs-flush-gss`만 없는
+LAB storage 서버에서는 전체 설치기를 재실행하지 않는다. 대신 기존 storage 영수증·
+dispatcher·config 해시가 정확할 때만 helper 파일 하나를 no-clobber로 공개하는
+다음 전용 업그레이드를 사용한다. 이 명령도 GSS cache를 flush하지 않는다.
+
+```bash
+sudo ./upgrade-phase7b-storage-gss-helper.sh
+```
+
+롤백은 설치 영수증, dispatcher 해시, storage 설정·GSS helper 해시, 관리된 키 줄 수가 모두
 일치할 때만 실행된다. 관리된 키 줄을 제거한 뒤에도 `.ssh`는 `0711`, 빈 또는 기존
 `authorized_keys`는 `0644`로 유지해 같은 입력의 재설치가 권한 변경 없이 가능하다.
 
