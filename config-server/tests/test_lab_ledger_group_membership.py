@@ -17,9 +17,9 @@ def _env(username, primary, gid, gid_list=()):
 def test_lab_adds_ledger_groups_listing_the_user(env, monkeypatch):
     monkeypatch.setattr(main, "CLUSTER_ID", "LAB")
     _seed(["seungwoo77_gid:x:10069:seungwoo77", "vlm_jua:x:10077:seungwoo77,jua97",
-           "medical_VLA:x:10081:bongdong2,msko021220"])
+           "medical_vla:x:10081:bongdong2,msko021220"])
     assert _env("seungwoo77", "seungwoo77_gid", 10069) == "seungwoo77_gid:10069,vlm_jua:10077"
-    assert _env("msko021220", "msko021220_gid", 10066) == "msko021220_gid:10066,medical_VLA:10081"
+    assert _env("msko021220", "msko021220_gid", 10066) == "msko021220_gid:10066,medical_vla:10081"
     # 멤버가 아니면 넣지 않는다
     assert _env("zio", "zio_gid", 10002) == "zio_gid:10002"
 

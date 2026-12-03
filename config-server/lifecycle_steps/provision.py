@@ -1674,7 +1674,7 @@ def _build_user_groups_env(
     """DECS_SUPPLEMENTAL_GROUPS env var 값 생성: 'primary:gid,supp1:gid1,...' 형태.
 
     LAB 은 admin_be 가 그룹을 보내지 않는다(그룹 기능은 FARM 전용). 대신 옛 LAB 공유 그룹(AD 에 있는
-    vlm_jua·medical_VLA 같은 그룹)을 원장 group 파일에 멤버와 함께 적어 두면, 원장에서 이 사용자가 멤버로
+    vlm_jua·medical_vla 같은 그룹)을 원장 group 파일에 멤버와 함께 적어 두면, 원장에서 이 사용자가 멤버로
     적힌 그룹도 넣는다. NFS(sec=krb5) 권한은 이미 AD 그룹으로 판단되지만, Pod 안 /etc/group 에 없으면
     id·ls·chgrp·newgrp 에서 그룹 이름을 쓸 수 없다."""
     entries = [f"{primary_group_name}:{primary_gid}"]
