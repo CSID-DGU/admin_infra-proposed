@@ -21,7 +21,7 @@ def test_master_uses_one_fixed_external_scrape_config_secret():
     assert set(SECRET["stringData"]) == {ref["key"]}
 
 
-def test_federation_is_allowlisted_to_two_metrics_and_two_fixed_endpoints():
+def test_federation_is_allowlisted_to_admin_metrics_and_two_fixed_endpoints():
     jobs = yaml.safe_load(SECRET["stringData"]["additional-scrape-configs.yaml"])
     assert [job["job_name"] for job in jobs] == [
         "federate-farm-admin-metrics",
@@ -40,9 +40,28 @@ def test_federation_is_allowlisted_to_two_metrics_and_two_fixed_endpoints():
         assert job["scrape_interval"] == "30s"
         assert job["scrape_timeout"] == "10s"
         assert job["metrics_path"] == "/federate"
-        assert job["params"]["match[]"] == [
-            '{__name__=~"DCGM_FI_DEV_GPU_UTIL|cluster_monitor_container_running"}'
-        ]
+    assert jobs[0]["params"]["match[]"] == [
+        '{__name__=~"DCGM_FI_DEV_GPU_UTIL|cluster_monitor_container_running"}'
+    ]
+    assert jobs[1]["params"]["match[]"] == [
+        '{__name__=~"DCGM_FI_DEV_GPU_UTIL|DCGM_FI_DEV_FB_USED|DCGM_FI_DEV_FB_FREE|cluster_monitor_container_running|gpu_process_metrics_up|gpu_process_memory_used_bytes|gpu_process_elapsed_seconds|kube_pod_container_info|container_memory_working_set_bytes"}'
+    ]
+
+
+def test_lab_federation_covers_the_admin_gpu_screen_contract():
+    jobs = yaml.safe_load(SECRET["stringData"]["additional-scrape-configs.yaml"])
+    selector = jobs[1]["params"]["match[]"][0]
+    required = {
+        "DCGM_FI_DEV_GPU_UTIL",
+        "DCGM_FI_DEV_FB_USED",
+        "DCGM_FI_DEV_FB_FREE",
+        "gpu_process_metrics_up",
+        "gpu_process_memory_used_bytes",
+        "gpu_process_elapsed_seconds",
+        "kube_pod_container_info",
+        "container_memory_working_set_bytes",
+    }
+    assert all(metric in selector for metric in required)
 
 
 def test_farm_endpoint_is_local_and_master_only():
