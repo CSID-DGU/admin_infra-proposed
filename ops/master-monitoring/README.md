@@ -25,10 +25,12 @@ remote kubeconfig, bearer token, `remote_write`, `remote_read`, or external
 scrape endpoint.
 
 After ACTIVE cutover, `values-federated.yaml` may be layered over this base.
-It references the fixed `federation-scrape-config-secret.yaml` and copies only
-`DCGM_FI_DEV_GPU_UTIL` and `cluster_monitor_container_running` from the
-private FARM/LAB NodePorts. The source Prometheus instances remain authoritative
-and no remote Kubernetes credential is introduced.
+It references the fixed `federation-scrape-config-secret.yaml`. FARM remains
+limited to `DCGM_FI_DEV_GPU_UTIL` and `cluster_monitor_container_running`.
+LAB additionally copies the framebuffer, raw GPU-process, Pod/container
+identity, and Pod-memory series consumed by the existing Admin GPU screen.
+The source Prometheus instances remain authoritative and no remote Kubernetes
+credential is introduced.
 
 ## Data-safety prerequisites
 
