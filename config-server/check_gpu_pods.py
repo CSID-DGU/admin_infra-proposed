@@ -402,7 +402,7 @@ def _check_disk_usage(v1, state, now) -> None:
     """사용자 Pod 의 로컬 디스크(홈 밖) 사용량이 한도의 DISK_WARN_RATIO·DISK_CRIT_RATIO 를 넘으면 알린다.
 
     사용자에게는 admin_be 를 거쳐 Slack DM·메일로, 컨테이너 안에서는 열린 터미널(wall)과 로그인 안내로 알린다.
-    긴급 단계는 관리자 채널에도 알린다. 같은 Pod·같은 단계는 DISK_NOTICE_INTERVAL_SEC 에 한 번, 단계가 올라가면
+    관리자 채널에는 보내지 않는다(사용자가 정리할 일이다). 같은 Pod·같은 단계는 DISK_NOTICE_INTERVAL_SEC 에 한 번, 단계가 올라가면
     바로 다시 알린다. 사용량이 경고 아래로 내려가면 기록과 컨테이너 안의 안내를 지운다. Pod 는 건드리지 않는다."""
     token = _read_stats_token()
     if not token:
@@ -444,10 +444,8 @@ def _check_disk_usage(v1, state, now) -> None:
         app.logger.warning(f"[DISK CHECK] {level}: pod={pod_name} user={username} node={pod.spec.node_name} "
                            f"used={pod_disk.gib(used)}GiB limit={pod_disk.gib(limit)}GiB")
         dirs = _largest_dirs(v1, pod_name) if time.time() - now < DISK_DU_DEADLINE_SEC else []
-        sent = _notify_user_disk(pod, level, used, limit, dirs)
+        _notify_user_disk(pod, level, used, limit, dirs)
         _show_disk_warning(v1, pod_name, pod_disk.terminal_message(username, used, limit, dirs, level))
-        if level == "CRITICAL":
-            _notify_admin_disk(pod, used, limit, dirs, sent)
         state.record_disk_notice(pod_name, level, now)
         state.save()  # 중간에 제한 시간으로 끊겨도 보낸 알림이 다시 나가지 않게 알릴 때마다 남긴다
 
@@ -498,21 +496,6 @@ def _notify_user_disk(pod, level, used, limit, dirs) -> bool:
     except Exception as e:
         app.logger.error(f"[DISK CHECK] 사용자 안내 요청 실패: pod={pod.metadata.name} request={request_id} — {e}")
         return False
-
-
-def _notify_admin_disk(pod, used, limit, dirs, user_notified) -> bool:
-    top = "\n".join(f"▶   {d['path']} {pod_disk.gib(d['bytes'])}GB" for d in dirs) or "▶   (확인 못 함)"
-    message = (
-        ":rotating_light: *Pod 로컬 디스크 한도 임박*\n"
-        f"▶ pod: {pod.metadata.name}\n"
-        f"▶ 사용자: {pod.metadata.labels.get('username')}\n"
-        f"▶ 노드: {pod.spec.node_name}\n"
-        f"▶ 홈 밖 사용량: {pod_disk.gib(used)}GB / 한도 {pod_disk.gib(limit)}GB ({round(100 * used / limit)}%)\n"
-        "▶ 많이 쓰는 폴더:\n" + top + "\n"
-        f"▶ 사용자 안내(DM·메일): {'보냄' if user_notified else '보내지 못함'}\n"
-        "▶ 한도를 넘으면 kubelet 이 Pod 를 멈추고 홈 밖 데이터를 지웁니다. Pod 는 자동으로 건드리지 않습니다."
-    )
-    return _send_slack(message, f"disk pod={pod.metadata.name}")
 
 
 def _notify_home_failures(pending, records, total, failed_count) -> bool:

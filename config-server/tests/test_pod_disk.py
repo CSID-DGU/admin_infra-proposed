@@ -116,14 +116,14 @@ def test_warning_goes_to_user_and_terminal_once_per_interval(env, monkeypatch):
     _run(v1, 1000)
     assert env.user_posts == [("ailab-u-1", "WARNING", [{"path": "/var/tmp/big", "bytes": 39 * GIB}])]
     assert any("wall" in cmd and c.DISK_WARNING_FILE in cmd for _, cmd in env.execs)
-    assert env.slack == []                                   # 경고 단계는 관리자에게 알리지 않는다
+    assert env.slack == []                                   # 관리자 채널에는 보내지 않는다
     _run(v1, 1000 + 600)                                     # 10분 뒤: 다시 보내지 않는다
     assert len(env.user_posts) == 1
     _run(v1, 1000 + c.DISK_NOTICE_INTERVAL_SEC)              # 간격이 지나면 다시
     assert len(env.user_posts) == 2
 
 
-def test_critical_escalates_immediately_and_tells_admins(env, monkeypatch):
+def test_critical_escalates_immediately_without_admin_channel(env, monkeypatch):
     monkeypatch.setattr(c.time, "time", lambda: 1000)
     v1 = FakeV1([_pod()])
     env.usage = {"ailab-u-1": 36 * GIB}
@@ -131,8 +131,7 @@ def test_critical_escalates_immediately_and_tells_admins(env, monkeypatch):
     env.usage = {"ailab-u-1": 46 * GIB}
     _run(v1, 1600)
     assert [p[1] for p in env.user_posts] == ["WARNING", "CRITICAL"]
-    assert len(env.slack) == 1 and "한도 임박" in env.slack[0] and "92%" in env.slack[0]
-    assert "사용자 안내(DM·메일): 보냄" in env.slack[0]
+    assert env.slack == []
 
 
 def test_dropping_below_warning_clears_record_and_in_pod_notice(env, monkeypatch):
