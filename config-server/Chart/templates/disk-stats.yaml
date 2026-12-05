@@ -1,4 +1,6 @@
-{{- if and .Values.cronjobs.gpuCheck.enabled .Values.cronjobs.gpuCheck.diskUsage.enabled }}
+{{- /* --reuse-values 로 올리면 예전 값에 diskUsage 가 없을 수 있다 — 없으면 끈 것으로 본다 */}}
+{{- $disk := .Values.cronjobs.gpuCheck.diskUsage | default dict }}
+{{- if and .Values.cronjobs.gpuCheck.enabled $disk.enabled }}
 # Pod 로컬 디스크(홈 밖) 사용량 점검용 전용 계정. kubelet /stats/summary 만 읽는다(nodes/stats get).
 # kubelet 인증서는 노드마다 스스로 서명해 검증할 수 없어서, Pod exec 권한이 있는 config-server 토큰 대신
 # 이 계정의 토큰만 kubelet 에 보낸다 — 가로채이더라도 노드 통계밖에 볼 수 없다.

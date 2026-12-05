@@ -1,4 +1,5 @@
 {{- if .Values.cronjobs.gpuCheck.enabled }}
+{{- $disk := .Values.cronjobs.gpuCheck.diskUsage | default dict }}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -53,7 +54,7 @@ spec:
                       name: {{ include "containerssh-config-server.slackSecretName" . | quote }}
                       key: webhookUrl
                       optional: true
-                {{- with .Values.cronjobs.gpuCheck.diskUsage }}
+                {{- with $disk }}
                 {{- if .enabled }}
                 - name: DISK_WARN_RATIO
                   value: {{ .warnRatio | quote }}
@@ -65,13 +66,13 @@ spec:
                   value: /var/run/secrets/provi-disk-stats/token
                 {{- end }}
                 {{- end }}
-              {{- if .Values.cronjobs.gpuCheck.diskUsage.enabled }}
+              {{- if $disk.enabled }}
               volumeMounts:
                 - name: disk-stats-token
                   mountPath: /var/run/secrets/provi-disk-stats
                   readOnly: true
               {{- end }}
-          {{- if .Values.cronjobs.gpuCheck.diskUsage.enabled }}
+          {{- if $disk.enabled }}
           volumes:
             - name: disk-stats-token
               secret:
