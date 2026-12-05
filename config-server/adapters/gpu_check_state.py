@@ -28,7 +28,8 @@ def _upsert(v1, namespace, body):
 
 class CheckState:
     """alerts: {"<pod>:<문제 종류>": 마지막 알림 epoch초}, boot_ids: {node: boot id},
-    home_failures: {"<pod>": {"at": 홈 읽기에 실패한 epoch초, "why": 실패 내용, "alerted": 알림을 보냈는지}}.
+    home_failures: {"<pod>": {"at": 홈 읽기에 실패한 epoch초, "why": 실패 내용, "alerted": 알림을 보냈는지}},
+    disk_notices: {"<pod>": {"level": "WARNING"|"CRITICAL", "at": 마지막으로 알린 epoch초}}.
 
     상태를 읽지 못하면(RBAC 누락·ConfigMap 접근 실패 등) 조용히 넘어가지 않는다 — 로그를 오류로 남기고,
     저장도 하지 않으며(비어 있는 값으로 덮어써 기록을 잃지 않게), 재알림 억제는 저장 없이도 되는 시각 창으로
@@ -36,7 +37,7 @@ class CheckState:
 
     def __init__(self, v1, namespace, logger, now, period_sec=600):
         self._v1, self._ns, self._log, self._period = v1, namespace, logger, period_sec
-        self.alerts, self.boot_ids, self.home_failures = {}, {}, {}
+        self.alerts, self.boot_ids, self.home_failures, self.disk_notices = {}, {}, {}, {}
         self.problem = None
         self._dirty = False
         try:
@@ -44,6 +45,7 @@ class CheckState:
             self.alerts = json.loads(data.get("alerts", "{}"))
             self.boot_ids = json.loads(data.get("boot_ids", "{}"))
             self.home_failures = json.loads(data.get("home_failures", "{}"))
+            self.disk_notices = json.loads(data.get("disk_notices", "{}"))
         except client.exceptions.ApiException as e:
             if e.status != 404:
                 self._fail(f"읽기 실패(HTTP {e.status}: RBAC에 configmaps get 이 있는지 확인)")
@@ -102,13 +104,28 @@ class CheckState:
         if keep != self.home_failures:
             self.home_failures, self._dirty = keep, True
 
+    def record_disk_notice(self, pod, level, now):
+        self.disk_notices[pod] = {"level": level, "at": now}
+        self._dirty = True
+
+    def clear_disk_notice(self, pod):
+        if self.disk_notices.pop(pod, None) is not None:
+            self._dirty = True
+
+    def prune_disk_notices(self, live_pods):
+        """사라진 Pod 의 디스크 경고 기록을 지운다(다시 만든 Pod 는 이름이 달라 처음부터 센다)."""
+        keep = {pod: record for pod, record in self.disk_notices.items() if pod in live_pods}
+        if keep != self.disk_notices:
+            self.disk_notices, self._dirty = keep, True
+
     def save(self):
         if not self._dirty or self.problem:
             return
         body = client.V1ConfigMap(
             metadata=client.V1ObjectMeta(name=STATE_NAME, namespace=self._ns),
             data={"alerts": json.dumps(self.alerts), "boot_ids": json.dumps(self.boot_ids),
-                  "home_failures": json.dumps(self.home_failures)})
+                  "home_failures": json.dumps(self.home_failures),
+                  "disk_notices": json.dumps(self.disk_notices)})
         try:
             _upsert(self._v1, self._ns, body)
             self._dirty = False
