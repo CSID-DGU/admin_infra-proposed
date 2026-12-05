@@ -58,8 +58,9 @@ DISK_STATS_TOKEN_PATH = os.getenv("DISK_STATS_TOKEN_PATH", "/var/run/secrets/pro
 KUBELET_PORT = int(os.getenv("KUBELET_PORT", "10250"))
 # 실행 제한(300초) 안에 끝나도록, 시작 뒤 이 시간이 지나면 큰 폴더 찾기(du)는 하지 않고 사용량만 알린다.
 DISK_DU_DEADLINE_SEC = 120
-# 홈 밖에서 사용자가 쌓기 쉬운 곳. -x 라 홈(NFS)은 세지 않는다.
-DISK_DU_PATHS = "/var/tmp /tmp /root /var/cache /usr/local /opt"
+# 홈 밖에서 사용자가 쌓기 쉬운 곳. -x 라 홈(NFS)은 세지 않는다. /opt·/usr/local 은 이미지 기본 파일(CUDA, conda)이
+# 대부분이라 du 로는 사용자가 늘린 양과 구분할 수 없어 넣지 않는다(2026-12-05 LAB 시험: cuda 4.8G 가 상위에 떴다).
+DISK_DU_PATHS = "/var/tmp /tmp /root /var/cache"
 DISK_WARNING_FILE = "/etc/provi-disk-warning"
 DISK_PROFILE_FILE = "/etc/profile.d/zz-provi-disk-warning.sh"
 # 로그인 셸에서만(대화형일 때) 경고 파일을 보여 준다. 에이전트가 돌리는 bash -c 출력에는 섞이지 않는다.
