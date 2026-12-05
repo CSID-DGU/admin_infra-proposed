@@ -14,11 +14,12 @@ SSH·NFS·GPU 점검 결과와 내려간 Pod 목록을 알린다. ③ 실행 중
 어느 경우에도 Pod를 자동으로 건드리지 않는다.
 """
 from main import app, load_k8s, admin_be_headers
-from adapters import gpu_check_state, node_diag
+from adapters import gpu_check_state, node_diag, pod_disk
 from kubernetes import client
 from kubernetes.stream import stream
 import requests
 
+import base64
 import os
 import re
 import socket
@@ -47,6 +48,23 @@ HOME_RECHECK_SEC = REALERT_INTERVAL_SEC
 HOME_CHECK_DEADLINE_SEC = 240
 # MIG- UUID 는 nvidia-smi --query-gpu=uuid 에 나오지 않아(부모 GPU- 만 나온다) 하나씩 비교할 수 없다.
 _UUID_PREFIXES = ("GPU-",)
+# 로컬 디스크(홈 밖) 경고: Pod 한도 대비 비율. 한도를 넘으면 kubelet 이 Pod 를 쫓아내고 홈 밖 데이터를 지운다.
+DISK_WARN_RATIO = float(os.getenv("DISK_WARN_RATIO", "0.7"))
+DISK_CRIT_RATIO = float(os.getenv("DISK_CRIT_RATIO", "0.9"))
+# 같은 Pod·같은 단계를 다시 알리는 간격. 단계가 올라가면 기다리지 않고 알린다.
+DISK_NOTICE_INTERVAL_SEC = int(os.getenv("DISK_NOTICE_INTERVAL_SEC", str(12 * 3600)))
+# nodes/stats 만 읽을 수 있는 전용 계정의 토큰. 없으면 디스크 점검을 하지 않는다(차트의 diskUsage 를 끈 경우).
+DISK_STATS_TOKEN_PATH = os.getenv("DISK_STATS_TOKEN_PATH", "/var/run/secrets/provi-disk-stats/token")
+KUBELET_PORT = int(os.getenv("KUBELET_PORT", "10250"))
+# 실행 제한(300초) 안에 끝나도록, 시작 뒤 이 시간이 지나면 큰 폴더 찾기(du)는 하지 않고 사용량만 알린다.
+DISK_DU_DEADLINE_SEC = 120
+# 홈 밖에서 사용자가 쌓기 쉬운 곳. -x 라 홈(NFS)은 세지 않는다.
+DISK_DU_PATHS = "/var/tmp /tmp /root /var/cache /usr/local /opt"
+DISK_WARNING_FILE = "/etc/provi-disk-warning"
+DISK_PROFILE_FILE = "/etc/profile.d/zz-provi-disk-warning.sh"
+# 로그인 셸에서만(대화형일 때) 경고 파일을 보여 준다. 에이전트가 돌리는 bash -c 출력에는 섞이지 않는다.
+DISK_PROFILE_SCRIPT = ('case $- in *i*) [ -r %s ] && cat %s ;; esac\n' % (DISK_WARNING_FILE, DISK_WARNING_FILE))
+REQUEST_ID_ANNOTATION = "ailab.dgu/request-id"
 _SAFE_USERNAME = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 
 
@@ -211,6 +229,8 @@ def check_gpu_pods() -> None:
 
     _check_node_reboots(v1, state, gpu_by_node)
     state.save()
+    _check_disk_usage(v1, state, now)
+    state.save()
     _check_homes(v1, state, now)
     state.save()
     state.report_degraded(now, _send_slack)
@@ -367,6 +387,131 @@ def _check_homes(v1, state, now) -> None:
     pending = [p for p in failed if not state.home_failures[p.metadata.name].get("alerted")]
     if pending and _notify_home_failures(pending, state.home_failures, len(pods), len(failed)):
         state.mark_home_alerted([p.metadata.name for p in pending])
+
+
+def _read_stats_token():
+    try:
+        with open(DISK_STATS_TOKEN_PATH) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def _check_disk_usage(v1, state, now) -> None:
+    """사용자 Pod 의 로컬 디스크(홈 밖) 사용량이 한도의 DISK_WARN_RATIO·DISK_CRIT_RATIO 를 넘으면 알린다.
+
+    사용자에게는 admin_be 를 거쳐 Slack DM·메일로, 컨테이너 안에서는 열린 터미널(wall)과 로그인 안내로 알린다.
+    긴급 단계는 관리자 채널에도 알린다. 같은 Pod·같은 단계는 DISK_NOTICE_INTERVAL_SEC 에 한 번, 단계가 올라가면
+    바로 다시 알린다. 사용량이 경고 아래로 내려가면 기록과 컨테이너 안의 안내를 지운다. Pod 는 건드리지 않는다."""
+    token = _read_stats_token()
+    if not token:
+        app.logger.debug("[DISK CHECK] nodes/stats 토큰 없음 — 디스크 점검 스킵")
+        return
+    try:
+        pods = [p for p in v1.list_namespaced_pod(NAMESPACE).items if _home_check_target(p)]
+        nodes = {n.metadata.name: _node_internal_ip(n) for n in v1.list_node().items}
+    except Exception as e:
+        app.logger.warning(f"[DISK CHECK] Pod·노드 목록 조회 실패, 디스크 점검 스킵: {e}")
+        return
+    state.prune_disk_notices({p.metadata.name for p in pods})
+
+    usage = {}
+    for node_name in sorted({p.spec.node_name for p in pods if p.spec.node_name}):
+        ip = nodes.get(node_name)
+        if not ip:
+            continue
+        try:
+            usage.update(pod_disk.fetch_pod_usage(ip, token, NAMESPACE, KUBELET_PORT))
+        except Exception as e:
+            app.logger.warning(f"[DISK CHECK] kubelet 사용량 조회 실패: node={node_name} — {str(e)[:150]}")
+
+    for pod in pods:
+        pod_name = pod.metadata.name
+        if pod_name not in usage:
+            continue
+        used, limit = usage[pod_name], pod_disk.pod_limit_bytes(pod)
+        level = pod_disk.level_for(used, limit, DISK_WARN_RATIO, DISK_CRIT_RATIO)
+        record = state.disk_notices.get(pod_name)
+        if level is None:
+            if record:
+                _clear_disk_warning(v1, pod_name)
+                state.clear_disk_notice(pod_name)
+            continue
+        if not pod_disk.should_notify(record, level, now, DISK_NOTICE_INTERVAL_SEC):
+            continue
+        username = pod.metadata.labels["username"]
+        app.logger.warning(f"[DISK CHECK] {level}: pod={pod_name} user={username} node={pod.spec.node_name} "
+                           f"used={pod_disk.gib(used)}GiB limit={pod_disk.gib(limit)}GiB")
+        dirs = _largest_dirs(v1, pod_name) if time.time() - now < DISK_DU_DEADLINE_SEC else []
+        sent = _notify_user_disk(pod, level, used, limit, dirs)
+        _show_disk_warning(v1, pod_name, pod_disk.terminal_message(username, used, limit, dirs, level))
+        if level == "CRITICAL":
+            _notify_admin_disk(pod, used, limit, dirs, sent)
+        state.record_disk_notice(pod_name, level, now)
+        state.save()  # 중간에 제한 시간으로 끊겨도 보낸 알림이 다시 나가지 않게 알릴 때마다 남긴다
+
+
+def _largest_dirs(v1, pod_name):
+    """컨테이너 안에서 홈 밖의 큰 폴더를 찾는다. 오래 걸리면 끊고 그때까지 나온 것만 쓴다."""
+    try:
+        out, _ = _exec_rc(v1, pod_name, f"timeout -k 1 11 du -xb --max-depth=2 {DISK_DU_PATHS} 2>/dev/null")
+        return pod_disk.top_dirs(out)
+    except Exception as e:
+        app.logger.warning(f"[DISK CHECK] 큰 폴더 확인 실패: pod={pod_name} — {str(e)[:150]}")
+        return []
+
+
+def _show_disk_warning(v1, pod_name, text) -> None:
+    """열린 터미널에 띄우고(wall), 다음 로그인부터 보이게 남긴다. 글은 base64 로 넘겨 셸 따옴표 문제를 피한다."""
+    msg = base64.b64encode(text.encode()).decode()
+    profile = base64.b64encode(DISK_PROFILE_SCRIPT.encode()).decode()
+    try:
+        _exec_rc(v1, pod_name,
+                 f"echo {msg} | base64 -d > {DISK_WARNING_FILE} && echo {profile} | base64 -d > {DISK_PROFILE_FILE}"
+                 f" && chmod 644 {DISK_WARNING_FILE} {DISK_PROFILE_FILE}"
+                 f" && (command -v wall >/dev/null && timeout 5 wall < {DISK_WARNING_FILE} || true)")
+    except Exception as e:
+        app.logger.warning(f"[DISK CHECK] 컨테이너 안내 실패: pod={pod_name} — {str(e)[:150]}")
+
+
+def _clear_disk_warning(v1, pod_name) -> None:
+    try:
+        _exec_rc(v1, pod_name, f"rm -f {DISK_WARNING_FILE} {DISK_PROFILE_FILE}")
+    except Exception as e:
+        app.logger.warning(f"[DISK CHECK] 컨테이너 안내 지우기 실패: pod={pod_name} — {str(e)[:150]}")
+
+
+def _notify_user_disk(pod, level, used, limit, dirs) -> bool:
+    """admin_be 가 신청한 사용자에게 Slack DM·메일을 보낸다. 신청 번호를 모르면 보내지 못한다."""
+    request_id = (pod.metadata.annotations or {}).get(REQUEST_ID_ANNOTATION)
+    if not request_id or not request_id.isdigit():
+        app.logger.warning(f"[DISK CHECK] 신청 번호를 몰라 사용자 안내 생략: pod={pod.metadata.name}")
+        return False
+    try:
+        resp = requests.post(
+            f"{app.config['ADMIN_BE_INTERNAL_URL']}/api/internal/requests/{request_id}/notices/disk-usage",
+            json={"level": level, "usedBytes": used, "limitBytes": limit, "topDirs": dirs},
+            headers=admin_be_headers(), timeout=10)
+        resp.raise_for_status()
+        return bool(((resp.json() or {}).get("data") or {}).get("sent"))
+    except Exception as e:
+        app.logger.error(f"[DISK CHECK] 사용자 안내 요청 실패: pod={pod.metadata.name} request={request_id} — {e}")
+        return False
+
+
+def _notify_admin_disk(pod, used, limit, dirs, user_notified) -> bool:
+    top = "\n".join(f"▶   {d['path']} {pod_disk.gib(d['bytes'])}GB" for d in dirs) or "▶   (확인 못 함)"
+    message = (
+        ":rotating_light: *Pod 로컬 디스크 한도 임박*\n"
+        f"▶ pod: {pod.metadata.name}\n"
+        f"▶ 사용자: {pod.metadata.labels.get('username')}\n"
+        f"▶ 노드: {pod.spec.node_name}\n"
+        f"▶ 홈 밖 사용량: {pod_disk.gib(used)}GB / 한도 {pod_disk.gib(limit)}GB ({round(100 * used / limit)}%)\n"
+        "▶ 많이 쓰는 폴더:\n" + top + "\n"
+        f"▶ 사용자 안내(DM·메일): {'보냄' if user_notified else '보내지 못함'}\n"
+        "▶ 한도를 넘으면 kubelet 이 Pod 를 멈추고 홈 밖 데이터를 지웁니다. Pod 는 자동으로 건드리지 않습니다."
+    )
+    return _send_slack(message, f"disk pod={pod.metadata.name}")
 
 
 def _notify_home_failures(pending, records, total, failed_count) -> bool:

@@ -53,4 +53,31 @@ spec:
                       name: {{ include "containerssh-config-server.slackSecretName" . | quote }}
                       key: webhookUrl
                       optional: true
+                {{- with .Values.cronjobs.gpuCheck.diskUsage }}
+                {{- if .enabled }}
+                - name: DISK_WARN_RATIO
+                  value: {{ .warnRatio | quote }}
+                - name: DISK_CRIT_RATIO
+                  value: {{ .critRatio | quote }}
+                - name: DISK_NOTICE_INTERVAL_SEC
+                  value: {{ .intervalSec | quote }}
+                - name: DISK_STATS_TOKEN_PATH
+                  value: /var/run/secrets/provi-disk-stats/token
+                {{- end }}
+                {{- end }}
+              {{- if .Values.cronjobs.gpuCheck.diskUsage.enabled }}
+              volumeMounts:
+                - name: disk-stats-token
+                  mountPath: /var/run/secrets/provi-disk-stats
+                  readOnly: true
+              {{- end }}
+          {{- if .Values.cronjobs.gpuCheck.diskUsage.enabled }}
+          volumes:
+            - name: disk-stats-token
+              secret:
+                secretName: {{ include "containerssh-config-server.fullname" . }}-disk-stats-token
+                items:
+                  - key: token
+                    path: token
+          {{- end }}
 {{- end }}

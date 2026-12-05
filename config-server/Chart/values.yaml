@@ -192,6 +192,13 @@ cronjobs:
     enabled: true
     # FARM controlled upgrade 동안 Helm이 임시 suspend 상태를 소유하게 한다.
     suspend: false
+    # Pod 로컬 디스크(홈 밖) 사용량 경고. 한도(ephemeral-storage) 대비 warnRatio 에 사용자 DM·메일·터미널,
+    # critRatio 에 관리자 채널까지 알린다. 같은 단계는 intervalSec 마다 한 번.
+    diskUsage:
+      enabled: true
+      warnRatio: "0.7"
+      critRatio: "0.9"
+      intervalSec: "43200"
   krb5Reconcile:
     enabled: true
     suspend: false
