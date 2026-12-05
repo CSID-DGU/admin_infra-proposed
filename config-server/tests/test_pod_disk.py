@@ -55,6 +55,7 @@ def test_top_dirs_prefers_the_child_that_holds_most_of_its_parent():
         "du: cannot read directory '/x': Permission denied",
         "",
     ])
+    assert "/tmp" not in [d["path"] for d in pod_disk.top_dirs(out)]  # 100MiB 미만은 빼고
     paths = [d["path"] for d in pod_disk.top_dirs(out, limit=3)]
     assert paths == ["/var/tmp/openresearch-duong/shared-envs", "/var/tmp/openresearch-duong/data",
                      "/var/tmp/ai-agents-10082"]

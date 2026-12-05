@@ -55,7 +55,7 @@ def should_notify(record, level, now, interval_sec):
     return now - record.get("at", 0) >= interval_sec
 
 
-def top_dirs(du_output, limit=5):
+def top_dirs(du_output, limit=5, min_bytes=100 * 1024 ** 2):
     """`du -xb --max-depth=N 경로…` 출력에서 많이 쓰는 폴더를 고른다. 바로 아래 폴더 하나가 절반 이상을 차지하는
     폴더는 그 아래 폴더로 대신한다(/var/tmp 16G 보다 /var/tmp/openresearch/shared-envs 11G 가 쓸모 있다)."""
     entries = []
@@ -70,7 +70,8 @@ def top_dirs(du_output, limit=5):
         prefix = path + "/"
         return any(p.startswith(prefix) and s * 2 >= size for p, s in sizes.items() if p != path)
 
-    picked = [(p, s) for p, s in sizes.items() if s > 0 and not has_big_child(p, s)]
+    # 100MiB 보다 작은 폴더는 정리 대상으로 쓸모가 없어 보여 주지 않는다.
+    picked = [(p, s) for p, s in sizes.items() if s >= min_bytes and not has_big_child(p, s)]
     picked.sort(key=lambda e: (-e[1], e[0]))
     return [{"path": p, "bytes": s} for p, s in picked[:limit]]
 
