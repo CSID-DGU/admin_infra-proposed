@@ -99,6 +99,12 @@ controller:
 cronjobs:
   gpuCheck:
     enabled: false
+    # 운영 LAB에서 GPU 점검을 활성화할 때 적용하는 디스크 경고 기준이다.
+    diskUsage:
+      enabled: true
+      warnRatio: "0.7"
+      critRatio: "0.9"
+      intervalSec: "43200"
   krb5Reconcile:
     enabled: false
 
