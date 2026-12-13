@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 실험 스택을 내린다.
 #
-#   stack-down.sh <baseline|noprobe|full>
+#   stack-down.sh <baseline|noprobe|full>  # operation은 전용 점검 절차 필요
 #
 # 네임스페이스를 지우기 전에 이 스택이 만든 계정(접두어로 구분)과 컨테이너를 회수 작업으로 먼저 정리한다.
 # AD principal·farm keytab은 운영과 공유하는 자원이라 네임스페이스를 지워도 사라지지 않는다.
@@ -14,6 +14,10 @@ case "$STACK" in
   baseline) PREFIX=exp-bl- ;;
   noprobe) PREFIX=exp-np- ;;
   full)    PREFIX=exp-fu- ;;
+  operation)
+    echo "operation은 범용 stack-down으로 내리지 않음: 빈 계정 접두어가 모든 운영 계정을 대상으로 만들 수 있으므로 전용 점검 절차가 필요함" >&2
+    exit 2
+    ;;
   *) echo "알 수 없는 스택: $STACK"; exit 2 ;;
 esac
 NS=ailab-$STACK
@@ -34,6 +38,7 @@ if [ -n "$CS_POD" ]; then
 import os, time, requests
 api = requests.Session()
 api.headers["X-Internal-Token"] = os.environ.get("CONFIG_API_TOKEN", "")
+api.headers["X-Cluster-Id"] = os.environ.get("CLUSTER_ID", "").strip().upper()
 base, prefix, node = "http://127.0.0.1:8000", os.environ["PREFIX"], os.environ.get("NODE") or None
 pods = [p for p in os.environ.get("PODS", "").split() if p]
 # 계정 대장이 없으면(이미 정리됐거나 마운트가 안 붙은 상태) 지울 계정이 없는 것으로 보고 계속한다 —

@@ -82,7 +82,7 @@ def test_job_records_write_marker_before_account_step_completes(env, lease_env, 
     uid = int(passwd_line("exp-np-cp2").split(":")[2])
     first = records[0]
     assert first == ([], {"account_write_started": uid}, job_control.CHECKPOINT_DB_TIMEOUTS)
-    assert all(t is None for _d, _s, t in records[1:])        # 단계 사이 기록에는 시간 제한이 없다
+    assert all(t is None for _d, saved, t in records[1:] if "pod_spec" not in saved)        # 단계 사이 기록에는 시간 제한이 없다
 
 
 # ---------- 이어하기 판정 ----------

@@ -1,4 +1,6 @@
+from contextlib import contextmanager
 import itertools
+import os
 import pathlib
 import sys
 import types
@@ -6,6 +8,10 @@ import types
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+# 대부분의 기존 단위 시험은 운영(FARM) 동작을 검증한다. LAB의 account-global 작업 차단은
+# test_cluster_operation_guard에서 CLUSTER_ID를 명시적으로 바꿔 별도로 검증한다.
+os.environ.setdefault("CLUSTER_ID", "farm")
+os.environ.setdefault("KUBERNETES_CLIENT_MODE", "in-cluster")
 
 import main  # noqa: E402
 
@@ -14,6 +20,20 @@ import main  # noqa: E402
 def api_auth_off(monkeypatch):
     """토큰 검사는 test_api_token에서 따로 본다. 나머지 시험은 라우트 동작만 보므로 로컬 개발처럼 검사를 끈다."""
     monkeypatch.setattr(main, "API_AUTH_DISABLED", True)
+
+
+@pytest.fixture(autouse=True)
+def provision_journal(monkeypatch):
+    """A new journal per unit test. The actual lock/SQL adapter has isolated integration coverage."""
+    starts = {}
+    @contextmanager
+    def guard(cluster, request_id):
+        yield None, starts.get((cluster, str(request_id)))
+    monkeypatch.setattr(main, "locked_provision_start", guard)
+    original_load = main.load_job_input
+    monkeypatch.setattr(main, "load_job_input", lambda action, key:
+                        None if action == main.Action.PROVISION.value else original_load(action, key))
+    return starts
 
 
 @pytest.fixture(autouse=True)
@@ -49,6 +69,26 @@ def pod_password_sync(monkeypatch):
                         lambda u, h: calls.append(("secrets", u, h)) or [])
     monkeypatch.setattr(main, "sync_running_pod_password",
                         lambda u, h: calls.append(("pods", u, h)) or {"synced": [], "failed": []})
+    return calls
+
+
+@pytest.fixture(autouse=True)
+def pod_nfs_node(monkeypatch):
+    """Kerberos 를 쓰면 사용자 Pod 는 항상 Pod 별 독립 NFS client 를 쓰므로, Kerberos 를 켠 시험에서 Pod 를 만들고 지우면 노드에
+    nfs-attach·nfs-detach 를 보낸다. 노드에 나가지 않도록 노드가 곧바로 성공한 것으로 답한다. 노드와 주고받는 내용과
+    busy·실패 같은 답은 test_pod_nfs_client 에서 따로 본다(그 파일은 이 대역을 실제 함수로 되돌린다).
+    반환: (노드, 명령) 목록"""
+    calls = []
+
+    def answer(node_name, command):
+        calls.append((node_name, command))
+        words = command.split()
+        if words[0] == "nfs-attach":
+            return {"nfs_state": "ready", "path": main.pod_nfs_path(words[4]), "slot": "0", "reused": "0"}
+        if words[0] == "nfs-detach":
+            return {"nfs_state": "removed"}
+        raise AssertionError(f"알 수 없는 노드 명령: {command}")
+    monkeypatch.setattr(main, "_pod_nfs_call", answer)
     return calls
 
 

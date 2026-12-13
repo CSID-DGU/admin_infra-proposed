@@ -1,0 +1,52 @@
+{{- /* --reuse-values 로 올리면 예전 값에 diskUsage 가 없을 수 있다 — 없으면 끈 것으로 본다 */}}
+{{- $disk := .Values.cronjobs.gpuCheck.diskUsage | default dict }}
+{{- if and .Values.cronjobs.gpuCheck.enabled $disk.enabled }}
+# Pod 로컬 디스크(홈 밖) 사용량 점검용 전용 계정. kubelet /stats/summary 만 읽는다(nodes/stats get).
+# kubelet 인증서는 노드마다 스스로 서명해 검증할 수 없어서, Pod exec 권한이 있는 config-server 토큰 대신
+# 이 계정의 토큰만 kubelet 에 보낸다 — 가로채이더라도 노드 통계밖에 볼 수 없다.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "containerssh-config-server.fullname" . }}-disk-stats
+  namespace: {{ .Values.config.namespace }}
+  labels:
+    {{- include "containerssh-config-server.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Secret
+type: kubernetes.io/service-account-token
+metadata:
+  name: {{ include "containerssh-config-server.fullname" . }}-disk-stats-token
+  namespace: {{ .Values.config.namespace }}
+  labels:
+    {{- include "containerssh-config-server.labels" . | nindent 4 }}
+  annotations:
+    kubernetes.io/service-account.name: {{ include "containerssh-config-server.fullname" . }}-disk-stats
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "containerssh-config-server.fullname" . }}-disk-stats
+  labels:
+    {{- include "containerssh-config-server.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["nodes/stats"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "containerssh-config-server.fullname" . }}-disk-stats
+  labels:
+    {{- include "containerssh-config-server.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "containerssh-config-server.fullname" . }}-disk-stats
+    namespace: {{ .Values.config.namespace }}
+roleRef:
+  kind: ClusterRole
+  name: {{ include "containerssh-config-server.fullname" . }}-disk-stats
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}

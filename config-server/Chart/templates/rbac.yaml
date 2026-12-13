@@ -1,11 +1,18 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: config-server-role
+  name: {{ include "containerssh-config-server.fullname" . }}-role
   namespace: {{ .Values.config.namespace }}
   labels:
-    app: containerssh-config-server
+    {{- include "containerssh-config-server.labels" . | nindent 4 }}
 rules:
+{{ if eq (include "containerssh-config-server.apiReadOnly" .) "true" }}
+# LAB API-bootstrap은 HTTP 쓰기 차단에 더해 ServiceAccount도 조회 전용으로 제한한다.
+# pods/exec, Secret, ConfigMap 쓰기 권한은 Storage/Kerberos 연동 전에는 부여하지 않는다.
+- apiGroups: [""]
+  resources: ["pods", "pods/log", "services", "persistentvolumeclaims", "events"]
+  verbs: ["get", "list", "watch"]
+{{ else }}
 - apiGroups: [""]
   resources: ["pods", "pods/exec", "pods/log", "services"]
   verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
@@ -20,7 +27,7 @@ rules:
 # GPU 점검 CronJob(check_gpu_pods.py)이 재알림 시각·노드 boot id를 남기는 상태 ConfigMap 하나만 읽고 고친다.
 - apiGroups: [""]
   resources: ["configmaps"]
-  resourceNames: ["gpu-check-state"]
+  resourceNames: [{{ include "containerssh-config-server.gpuStateConfigMapName" . | quote }}]
   verbs: ["get", "update"]
 # create 는 resourceNames 로 묶을 수 없다(이름이 요청 본문에 있다). 상태 ConfigMap 첫 생성과 GPU 유실 진단 자료
 # (gpu-diag-<pod>-<시각>, 항상 새 이름으로 만든다)에 쓴다. 다른 ConfigMap 을 읽거나 덮어쓰는 권한은 아니다.
@@ -34,21 +41,22 @@ rules:
   # 이 권한이 없어 그 지정이 매번 403으로 거부되고 경고만 남고 있었다.
   # list는 쓰지 않는다 — 코드는 이름을 알고 하나씩 읽는다(read_namespaced_secret).
   verbs: ["get", "create", "delete", "patch"]
+{{ end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: config-server-rolebinding
+  name: {{ include "containerssh-config-server.fullname" . }}-rolebinding
   namespace: {{ .Values.config.namespace }}
   labels:
-    app: containerssh-config-server
+    {{- include "containerssh-config-server.labels" . | nindent 4 }}
 subjects:
 - kind: ServiceAccount
-  name: config-server
+  name: {{ include "containerssh-config-server.serviceAccountName" . }}
   namespace: {{ .Values.config.namespace }}
 roleRef:
   kind: Role
-  name: config-server-role
+  name: {{ include "containerssh-config-server.fullname" . }}-role
   apiGroup: rbac.authorization.k8s.io
 ---
 # nodes는 cluster-scoped — resolve_k8s_node_name() 등에서 list/get node 필요
@@ -57,21 +65,25 @@ kind: ClusterRole
 metadata:
   name: {{ include "containerssh-config-server.fullname" . }}-node-reader
   labels:
-    app: containerssh-config-server
+    {{- include "containerssh-config-server.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch"]
+  # node_memory_room(): 노드에 남은 메모리 자리를 세려면 모든 namespace 의 Pod request 를 읽어야 한다.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
   name: {{ include "containerssh-config-server.fullname" . }}-node-reader-binding
   labels:
-    app: containerssh-config-server
+    {{- include "containerssh-config-server.labels" . | nindent 4 }}
 subjects:
   - kind: ServiceAccount
-    name: config-server
+    name: {{ include "containerssh-config-server.serviceAccountName" . }}
     namespace: {{ .Values.config.namespace }}
 roleRef:
   kind: ClusterRole
@@ -85,7 +97,7 @@ kind: ClusterRole
 metadata:
   name: {{ include "containerssh-config-server.fullname" . }}-service-reader
   labels:
-    app: containerssh-config-server
+    {{- include "containerssh-config-server.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
     resources: ["services"]
@@ -96,10 +108,10 @@ kind: ClusterRoleBinding
 metadata:
   name: {{ include "containerssh-config-server.fullname" . }}-service-reader-binding
   labels:
-    app: containerssh-config-server
+    {{- include "containerssh-config-server.labels" . | nindent 4 }}
 subjects:
   - kind: ServiceAccount
-    name: config-server
+    name: {{ include "containerssh-config-server.serviceAccountName" . }}
     namespace: {{ .Values.config.namespace }}
 roleRef:
   kind: ClusterRole

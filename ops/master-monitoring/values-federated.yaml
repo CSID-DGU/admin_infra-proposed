@@ -1,0 +1,9 @@
+# ACTIVE-only overlay for the central Admin monitoring queries.  The Master
+# Prometheus stores a small, allowlisted copy of the FARM/LAB metrics needed by
+# MonitoringService; it does not gain Kubernetes credentials for either source.
+prometheus:
+  prometheusSpec:
+    additionalScrapeConfigsSecret:
+      enabled: true
+      name: master-monitoring-federation-scrape-config
+      key: additional-scrape-configs.yaml

@@ -2,13 +2,13 @@
 # 실험 스택(ailab-baseline / ailab-noprobe / ailab-full)을 한 번에 띄운다. 여러 번 실행해도 결과가 같다.
 # 세 스택은 같은 코드이고 config-server의 실행 방식(RUN_MODE) 하나만 다르다.
 #
-#   stack-up.sh <baseline|noprobe|full> <config-server 이미지(저장소:태그)> <프론트엔드 이미지> <admin_be 이미지>
+#   stack-up.sh <baseline|noprobe|full|operation> <config-server 이미지(저장소:태그)> <프론트엔드 이미지> <admin_be 이미지>
 #
 # admin_infra의 "Deploy Proposed Stack" 워크플로가 배포 서버에서 실행한다. 공개 레포의 Actions 로그에
 # 그대로 남으므로 비밀번호, 운영 설정값, 실사용자 계정 이름은 절대 출력하지 않는다(값은 파이프로만 넘김).
 set -euo pipefail
 
-STACK=${1:?"스택 이름(baseline|noprobe|full)"}
+STACK=${1:?"스택 이름(baseline|noprobe|full|operation)"}
 IMAGE=${2:?"config-server 이미지(저장소:태그)"}
 FE_IMAGE=${3:-}   # 비우면 프론트엔드를 올리지 않는다
 # admin_be 브랜치에서 빌드한 스택 전용 이미지. 운영 admin_be 이미지는 작업 등록 인터페이스
@@ -82,6 +82,9 @@ VERIFY_MODE="$STACK"
 # 장애 주입 훅은 실험 스택 셋에서만 켠다. 운영(operation)에서는 어떤 경우에도 켜지 않는다.
 FAULT_INJECTION=false
 case "$STACK" in noprobe|full|baseline) FAULT_INJECTION=true ;; esac
+# 사용자 Pod 의 /home 은 모든 스택에서 Pod 별 독립 NFS client 로 받는다. 이 스택이 쓰는 노드 모두에 provi-pod-nfs 가
+# 설치돼 있어야 한다(admin_infra_server kerberos-nfs/ansible/deploy_farm_krb5_admin.yml) — 없는 노드에서는 Pod 생성이 실패한다.
+# 새로 만드는 Pod 부터 적용되고, 이미 떠 있는 Pod 는 다시 만들 때 바뀐다.
 NS=ailab-$STACK
 RELEASE=config-server-$STACK
 # 스택 화면은 운영 프론트엔드가 쓰는 ingress 컨트롤러(nodePort 30081, 방화벽 허용)에 호스트 규칙을 더해 연다.
@@ -108,11 +111,9 @@ ledger_cleanup() { kubectl -n "$NS" delete pod "$LEDGER_POD" --ignore-not-found 
 # 뜨는 데 몇 초 걸리므로 띄우기(start)와 기다리기(wait)를 나눠, 그 사이에 대장이 필요 없는 단계를 먼저 진행한다.
 start_ledger_helper() {  # $1: NFS 서버, $2: 계정 대장 경로
   kubectl -n "$NS" delete pod "$LEDGER_POD" --ignore-not-found --wait=true --timeout=60s >/dev/null 2>&1 || true
-  # kube_share NFS 마운트를 NAS가 허용하는 노드는 csid-dgu-desktop 하나뿐이다 — config-server
-  # 자신도 항상 거기 고정 배포된다(Chart/values.yaml 참고). farm 노드는 이 경로 마운트 권한이
-  # 없어(mount.nfs: Operation not permitted) 스케줄러가 임의로 farm 노드를 고르면 실패한다.
-  # nodeName을 직접 주면 스케줄러의 테인트 검사를 건너뛰므로 control-plane toleration 없이도 뜬다.
-  local pin="  nodeName: csid-dgu-desktop"
+  # 운영 Config Server와 같은 FARM 관리 역할에 배치한다. NAS는 FARM-MGMT 주소를 허용하며,
+  # 역할 라벨을 쓰면 관리 노드 교체 때 호스트명을 코드에서 다시 고칠 필요가 없다.
+  # FARM-MGMT는 control-plane taint가 있으므로 명시적으로 toleration한다.
   cat <<YAML | kubectl -n "$NS" apply -f - >/dev/null
 apiVersion: v1
 kind: Pod
@@ -120,7 +121,12 @@ metadata:
   name: $LEDGER_POD
   labels: {app: ledger-helper}
 spec:
-$pin
+  nodeSelector:
+    provi.dgu.ac.kr/role: farm-management
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
   restartPolicy: Never
   containers:
     - name: helper
@@ -135,11 +141,16 @@ YAML
 }
 wait_ledger_helper() { kubectl -n "$NS" wait --for=condition=Ready pod/"$LEDGER_POD" --timeout=5m >/dev/null; }
 ledger() { kubectl -n "$NS" exec "$LEDGER_POD" -- "$@"; }
-BASE=$(mktemp); trap 'rm -f "$BASE"; ledger_cleanup' EXIT
+BASE=$(mktemp)
+CLUSTER_PROFILE=$(mktemp)
+trap 'rm -f "$BASE" "$CLUSTER_PROFILE"; ledger_cleanup' EXIT
 
 step "사전 확인"
-# NFS·NAS·Kerberos·farm 노드 설정은 운영 릴리스 값을 그대로 쓴다. 값은 릴리스에 남아 있어 운영 Pod가 없어도 읽힌다.
+# NFS·NAS·Kerberos·farm 노드 설정은 운영 릴리스 값을 바탕으로 쓴다. 값은 릴리스에 남아 있어 운영
+# Pod가 없어도 읽힌다. 배포에는 변환된 단일 values를 사용해 구 nodeSelector map이 재귀 병합되지 않게 한다.
 helm -n "$PROD_NS" get values "$PROD_RELEASE" -o yaml > "$BASE"
+helm -n "$PROD_NS" get values "$PROD_RELEASE" -o json \
+  | python3 "$HERE/cluster_profile.py" > "$CLUSTER_PROFILE"
 KUBE_SHARE=$(sed -n 's/^[[:space:]]*kubeSharePath:[[:space:]]*//p' "$BASE" | head -1 | tr -d "\"'")
 NFS_SERVER=$(awk '/^nfs:/{f=1; next} f && /^[^[:space:]]/{f=0} f && /^[[:space:]]+server:/{sub(/^[[:space:]]+server:[[:space:]]*/, ""); gsub(/["\047]/, ""); print; exit}' "$BASE")
 [ -n "$KUBE_SHARE" ] || { echo "운영 kubeSharePath를 찾지 못함"; exit 1; }
@@ -157,6 +168,36 @@ echo "config-server nodePort $CONFIG_NODEPORT 사용 가능, 화면 호스트 $F
 step "네임스페이스 $NS"
 kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
 kubectl label namespace "$NS" ailab.dgu/proposed-stack="$STACK" --overwrite >/dev/null
+# Deployment selector는 생성 후 바꿀 수 없다. 구 차트로 만든 스택은 legacy selector와
+# 서비스 이름을 그대로 유지하고, 새 스택은 릴리스별 selector/서비스를 사용한다.
+selector_mode_of() { # $1 deployment, $2 legacy app label, $3 release component
+  local labels
+  labels=$(kubectl -n "$NS" get deployment "$1" -o json | python3 -c \
+    'import json,sys; d=json.load(sys.stdin)["spec"]["selector"]["matchLabels"]; print("|".join(str(d.get(k,"")) for k in ("app","app.kubernetes.io/name","app.kubernetes.io/instance","app.kubernetes.io/component")))')
+  case "$labels" in
+    "$2|||" ) echo legacy ;;
+    "|containerssh-config-server|$RELEASE|$3" ) echo release ;;
+    * ) echo "지원하지 않는 $1 Deployment selector라 자동 upgrade할 수 없음" >&2; return 1 ;;
+  esac
+}
+SELECTOR_MODE=release
+API_SELECTOR_MODE=
+CONTROLLER_SELECTOR_MODE=
+if kubectl -n "$NS" get deployment "$RELEASE" >/dev/null 2>&1; then
+  API_SELECTOR_MODE=$(selector_mode_of "$RELEASE" containerssh-config-server api)
+fi
+if kubectl -n "$NS" get deployment "$RELEASE-controller" >/dev/null 2>&1; then
+  CONTROLLER_SELECTOR_MODE=$(selector_mode_of "$RELEASE-controller" containerssh-config-controller controller)
+fi
+if [ -n "$API_SELECTOR_MODE" ] && [ -n "$CONTROLLER_SELECTOR_MODE" ]; then
+  [ "$CONTROLLER_SELECTOR_MODE" = "$API_SELECTOR_MODE" ] || {
+    echo "API와 controller Deployment selector 모드가 달라 자동 upgrade할 수 없음" >&2; exit 1;
+  }
+fi
+SELECTOR_MODE=${API_SELECTOR_MODE:-${CONTROLLER_SELECTOR_MODE:-release}}
+CONFIG_SERVICE=$RELEASE
+[ "$SELECTOR_MODE" = legacy ] && CONFIG_SERVICE=containerssh-config-service
+echo "config-server selector 모드: $SELECTOR_MODE"
 # 계정 대장 확인(아래 MySQL 앞 단계)에 쓸 도우미 Pod를 지금 띄워 두고, 뜨는 동안 Secret 준비 단계를 진행한다.
 start_ledger_helper "$NFS_SERVER" "$KUBE_SHARE"
 
@@ -395,7 +436,7 @@ PROMETHEUS_URL=http://monitoring-kube-prometheus-prometheus.monitoring.svc.clust
 # 이 값으로 기동하면 스키마를 바꾸지 않으므로, 이 변경은 Flyway를 넣은 admin_be(be#603)와 함께 배포한다.
 
 CONFIG_JSON=$(cat <<EOF
-{"spring":{"datasource":{"url":"jdbc:mysql://admin-mysql.$NS.svc.cluster.local:3306/web_admin?serverTimezone=Asia/Seoul&useSSL=false&allowPublicKeyRetrieval=true","username":"admin_user","password":"$(getpw admin_user)"},"data":{"redis":{"host":"admin-redis.$NS.svc.cluster.local","port":6379,"password":"$(getpw admin_redis)"}},"jpa":{"hibernate":{"ddl-auto":"validate"}}},"config":{"base-url":"http://containerssh-config-service.$NS.svc.cluster.local","api-token":"$(getpw config_api_token)"}$SLACK_OVERRIDE$ISSUANCE_SHEET_OVERRIDE$SLACK_MEMBERSHIP_OVERRIDE,"prometheus":{"base-url":"$PROMETHEUS_URL"},"kubernetes":{"pod-namespace":"$NS"},"jwt":{"secret":"$(getpw jwt_secret)"}}
+{"spring":{"datasource":{"url":"jdbc:mysql://admin-mysql.$NS.svc.cluster.local:3306/web_admin?serverTimezone=Asia/Seoul&useSSL=false&allowPublicKeyRetrieval=true","username":"admin_user","password":"$(getpw admin_user)"},"data":{"redis":{"host":"admin-redis.$NS.svc.cluster.local","port":6379,"password":"$(getpw admin_redis)"}},"jpa":{"hibernate":{"ddl-auto":"validate"}}},"provi":{"clusters":{"FARM":{"base-url":"http://$CONFIG_SERVICE.$NS.svc.cluster.local","api-token":"$(getpw config_api_token)","timeout-seconds":600,"pod-timeout-seconds":300,"in-cluster":true,"pod-namespace":"$NS"}}}$SLACK_OVERRIDE$ISSUANCE_SHEET_OVERRIDE$SLACK_MEMBERSHIP_OVERRIDE,"prometheus":{"base-url":"$PROMETHEUS_URL"},"jwt":{"secret":"$(getpw jwt_secret)"}}
 EOF
 )
 kubectl -n "$NS" create secret generic admin-be-config --from-literal=SPRING_APPLICATION_JSON="$CONFIG_JSON" \
@@ -479,10 +520,12 @@ step "config-server ($RELEASE, $IMAGE)"
 if helm -n "$NS" status "$RELEASE" -o json 2>/dev/null | grep -q '"status":"failed"'; then
   helm -n "$NS" uninstall "$RELEASE" --wait >/dev/null && echo "실패한 이전 설치 정리"
 fi
-helm upgrade --install "$RELEASE" "$ROOT/config-server/Chart" -n "$NS" -f "$BASE" \
+helm upgrade --install "$RELEASE" "$ROOT/config-server/Chart" -n "$NS" -f "$CLUSTER_PROFILE" \
   --set namespace="$NS" --set config.namespace="$NS" \
   --set image.repository="${IMAGE%:*}" --set image.tag="${IMAGE##*:}" --set image.pullPolicy=IfNotPresent \
   --set service.nodePort="$CONFIG_NODEPORT" \
+  --set cluster.id=farm \
+  --set compatibility.deploymentSelectorMode="$SELECTOR_MODE" \
   --set nfs.kubeSharePath="$STACK_KUBE_SHARE" \
   --set infra.adminBeInternalUrl="http://admin-prod.$NS" \
   --set accounts.uidMin="$UID_MIN" --set accounts.uidMax="$UID_MAX" --set accounts.prefix="$PREFIX" \
@@ -491,6 +534,12 @@ helm upgrade --install "$RELEASE" "$ROOT/config-server/Chart" -n "$NS" -f "$BASE
   --set verifyMode="$VERIFY_MODE" --set faultInjection="$FAULT_INJECTION" \
   --set redis.host="redis-bg-master.$NS.svc.cluster.local" \
   --set db.host=infra-mysql --set logDb.host=log-mysql \
+  --set db.secretName=config-server-db-secret --set logDb.secretName=log-mysql-secret \
+  --set nas.ssh.secretName=nas-ssh-key \
+  --set cluster.ssh.secretName=farm-ssh-key --set cluster.adSsh.secretName=farm-ad-ssh-key \
+  --set apiToken.secretName=config-server-api-token \
+  --set sshKnownHosts.secretName=config-server-ssh-known-hosts \
+  --set infra.slackSecretName=config-server-infra-slack-secret \
   --set imageStore.claimName= \
   --set controller.enabled=true \
   --set priorityClassName=ailab-stack-component \
@@ -542,6 +591,7 @@ kubectl -n "$NS" exec -i "$CS_POD" -- env NAME="${PREFIX}000" PREFIX="$PREFIX" U
 import base64, json, os, sys, time, requests
 api = requests.Session()
 api.headers["X-Internal-Token"] = os.environ.get("CONFIG_API_TOKEN", "")
+api.headers["X-Cluster-Id"] = os.environ.get("CLUSTER_ID", "").strip().upper()
 base, name = "http://127.0.0.1:8000", os.environ["NAME"]
 lo, hi = int(os.environ["UID_MIN"]), int(os.environ["UID_MAX"])
 ok = True
@@ -631,6 +681,7 @@ kubectl -n "$NS" exec -i "$CS_POD" -- env NAME="$PROBE_NAME" RID="$JOB_RID" RID2
 import base64, os, sys, time, requests
 api = requests.Session()
 api.headers["X-Internal-Token"] = os.environ.get("CONFIG_API_TOKEN", "")
+api.headers["X-Cluster-Id"] = os.environ.get("CLUSTER_ID", "").strip().upper()
 base, name = "http://127.0.0.1:8000", os.environ["NAME"]
 rid, rid2, node = os.environ["RID"], os.environ["RID2"], os.environ.get("NODE") or None
 ok = True

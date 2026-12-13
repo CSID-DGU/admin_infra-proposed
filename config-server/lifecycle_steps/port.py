@@ -94,7 +94,9 @@ def step_change_ports(ctx):
         if any(row[3] != username for row in rows):
             raise _failed("POD_OWNER_MISMATCH", f"pod {pod_name} does not belong to {username}", 409)
 
-        extra = {row[0] for row in rows if row[0] not in PROTECTED_PORTS}
+        # 여유 포트는 신청 포트가 아니므로 포트 변경이 건드리지 않는다.
+        extra = {row[0] for row in rows
+                 if row[0] not in PROTECTED_PORTS and row[2] != _main.SPARE_PORT_PURPOSE}
         removed = sorted(extra - set(wanted))
         added = sorted(set(wanted) - extra)
 

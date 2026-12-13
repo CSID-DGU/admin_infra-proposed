@@ -2,6 +2,7 @@
 DB는 sqlite로 operation_log를 만들어 find_unfinished_jobs / get_job_result SQL을 그대로 실행한다."""
 import base64
 import crypt
+import copy
 import sqlite3
 import subprocess
 import types
@@ -25,23 +26,34 @@ class FakeV1:
         name = body.metadata.name
         if name in self.secrets:
             raise ApiException(status=409, reason="Conflict")
-        self.secrets[name] = {"data": dict(body.string_data or {}), "owners": []}
+        body.metadata.uid = "secret-" + name
+        body.metadata.resource_version = "1"
+        self.secrets[name] = {"data": dict(body.string_data or {}), "owners": [], "metadata": body.metadata}
+
+        return body
 
     def read_namespaced_secret(self, name, namespace):
         if name not in self.secrets:
             raise ApiException(status=404, reason="Not Found")
         data = {k: base64.b64encode(str(v).encode()).decode() for k, v in self.secrets[name]["data"].items()}
-        return types.SimpleNamespace(data=data)
+        meta = self.secrets[name].get("metadata")
+        if meta:
+            meta.owner_references = [types.SimpleNamespace(**x) for x in self.secrets[name]["owners"]]
+        return types.SimpleNamespace(data=data, metadata=meta)
 
     def replace_namespaced_secret(self, name, namespace, body):
-        self.secrets[name] = {"data": dict(body.string_data or {}), "owners": []}
+        body.metadata.uid = "secret-" + name
+        body.metadata.resource_version = "1"
+        self.secrets[name] = {"data": dict(body.string_data or {}), "owners": [], "metadata": body.metadata}
 
     def patch_namespaced_secret(self, name, namespace, body):
         self.secrets[name]["owners"] = body["metadata"]["ownerReferences"]
 
-    def delete_namespaced_secret(self, name, namespace):
+    def delete_namespaced_secret(self, name, namespace, body=None):
         if name not in self.secrets:
             raise ApiException(status=404, reason="Not Found")
+        if body and body.preconditions.uid != self.secrets[name]["metadata"].uid:
+            raise ApiException(status=409)
         del self.secrets[name]
 
     def read_namespaced_pod(self, name, ns):
@@ -51,24 +63,40 @@ class FakeV1:
 
     def create_namespaced_pod(self, namespace, body):
         name = body["metadata"]["name"]
+        if name in self.pods:
+            raise ApiException(status=409)
         self.pods[name] = types.SimpleNamespace(
-            metadata=types.SimpleNamespace(name=name, labels=body["metadata"]["labels"], uid=f"uid-{name}"),
+            metadata=types.SimpleNamespace(name=name, namespace=namespace, deletion_timestamp=None,
+                                           annotations=copy.deepcopy(body["metadata"].get("annotations")),
+                                           labels=body["metadata"]["labels"], uid=f"uid-{name}"),
             spec=types.SimpleNamespace(
                 node_name=body["spec"]["nodeName"],
-                containers=[types.SimpleNamespace(name=c["name"], image=c["image"]) for c in body["spec"]["containers"]]),
+                containers=[types.SimpleNamespace(
+                    name=c["name"], image=c["image"],
+                    env=[types.SimpleNamespace(name=e["name"], value_from=types.SimpleNamespace(
+                        secret_key_ref=types.SimpleNamespace(**e["valueFrom"]["secretKeyRef"])))
+                        for e in c.get("env", []) if "secretKeyRef" in e.get("valueFrom", {})],
+                    ports=[types.SimpleNamespace(container_port=p["containerPort"]) for p in c.get("ports", [])])
+                    for c in body["spec"]["containers"]],
+                volumes=[types.SimpleNamespace(name=v["name"], host_path=types.SimpleNamespace(path=v["hostPath"]["path"]))
+                         for v in body["spec"].get("volumes", []) if "hostPath" in v]),
             status=types.SimpleNamespace(container_statuses=[types.SimpleNamespace(
                 name=c["name"], container_id="containerd://" + f"{len(self.pods):064x}",
                 state=types.SimpleNamespace(running=object())) for c in body["spec"]["containers"]]),
             body=body)
         return self.pods[name]
 
-    def list_namespaced_pod(self, ns, label_selector):
+    def list_namespaced_pod(self, ns, label_selector=None):
+        if label_selector is None:
+            return types.SimpleNamespace(items=list(self.pods.values()))
         key, value = label_selector.split("=")
         return types.SimpleNamespace(items=[p for p in self.pods.values() if p.metadata.labels.get(key) == value])
 
-    def delete_namespaced_pod(self, name, ns):
+    def delete_namespaced_pod(self, name, ns, body=None):
         if name not in self.pods:
             raise ApiException(status=404, reason="Not Found")
+        if body and body.preconditions.uid != self.pods[name].metadata.uid:
+            raise ApiException(status=409)
         del self.pods[name]
 
     def list_namespaced_service(self, ns, label_selector=None):
@@ -93,7 +121,7 @@ class Sql:
                 pass
 
             def execute(self, sql, params=()):
-                self.c.execute(sql.replace("%s", "?"), params)
+                self.c.execute(sql.removesuffix(" FOR UPDATE").replace("%s", "?"), params)
 
             def fetchall(self):
                 return self.c.fetchall()
@@ -167,9 +195,11 @@ def env(monkeypatch, tmp_path):
     # NAS 홈: 이름 → 소유자 uid. 실제 NAS 처럼 소유자가 다른 홈은 덮어쓰지 않는다.
     e.homes = {}
 
-    def create_home(name, uid, gid):
+    def create_home(name, uid, gid, *, must_exist=False):
         e.calls.append(("create_home", (name, uid, gid)))
         owner = e.homes.get(name)
+        if must_exist and owner is None:
+            raise FileNotFoundError(name)
         if owner is not None and owner != uid:
             raise main.HomeOwnerMismatch(f"{name} home owned by {owner}, requested {uid}")
         e.homes[name] = uid
@@ -183,17 +213,26 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "user_home_owner_uid", lambda name: e.homes.get(name))
     monkeypatch.setattr(main, "other_homes_owned_by",
                         lambda uid, name: sorted(n for n, o in e.homes.items() if o == uid and n != name))
-    monkeypatch.setattr(main, "_create_krb5_principal_and_secret", rec("krb5_principal"))
+    monkeypatch.setattr(main, "_create_krb5_principal_and_secret", rec("krb5_principal", True))
     monkeypatch.setattr(main, "_await_ad_replicated", rec("ad_replicated"))
     monkeypatch.setattr(main, "_delete_krb5_principal_and_secret", rec("krb5_principal_delete"))
     monkeypatch.setattr(main, "_deploy_krb5_to_farm", rec("krb5_deploy"))
     monkeypatch.setattr(main, "_remove_krb5_from_farm", rec("krb5_remove"))
     monkeypatch.setattr(main, "_remove_krb5_from_all_farms", rec("krb5_remove_all"))
     monkeypatch.setattr(main, "_record_krb5_cleanup_pending", rec("krb5_pending"))
-    monkeypatch.setattr(main, "allocate_nodeports", lambda username, pod_name, node_name, ports: (
-        e.calls.append(("allocate", pod_name)),
-        [dict(p, external_port=32000 + i) for i, p in enumerate(ports)])[1])
-    monkeypatch.setattr(main, "release_nodeports", rec("release"))
+    db.execute("CREATE TABLE nodeport_allocations (username, pod_name, node_name, internal_port, node_port, purpose)")
+    def allocate(username, pod_name, node_name, ports):
+        e.calls.append(("allocate", pod_name))
+        result = [dict(p, external_port=32000 + i) for i, p in enumerate(ports)]
+        db.executemany("INSERT INTO nodeport_allocations VALUES (?,?,?,?,?,?)", [
+            (username, pod_name, node_name, p["internal_port"], p["external_port"], p["usage_purpose"]) for p in result])
+        return result
+    def release(name):
+        e.calls.append(("release", name))
+        db.execute("DELETE FROM nodeport_allocations WHERE pod_name=?", (name,))
+    monkeypatch.setattr(main, "get_db_connection", lambda: Sql(db))
+    monkeypatch.setattr(main, "allocate_nodeports", allocate)
+    monkeypatch.setattr(main, "release_nodeports", release)
     monkeypatch.setattr(main, "create_nodeport_services", rec("svc_create"))
     monkeypatch.setattr(main, "delete_nodeport_services", rec("svc_delete"))
     monkeypatch.setattr(main, "wait_for_pod_deleted", lambda *a, **k: True)
@@ -203,14 +242,17 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "list_node_gpus", lambda node, url, t: [
         (f"GPU-{node}-0", "NVIDIA RTX A5000"), (f"GPU-{node}-1", "NVIDIA GeForce RTX 3090")])
     monkeypatch.setattr(main, "resolve_k8s_node_name", lambda n: n)
-    monkeypatch.setattr(main, "resolve_farm_home_mount_root", lambda n: "/home/share/user")
+    monkeypatch.setattr(main, "resolve_home_mount_root", lambda n: "/home/share/user")
     monkeypatch.setattr(main, "load_user_image", lambda u, img: img)
     monkeypatch.setattr(main, "is_pod_ready", lambda pod: True)
     monkeypatch.setattr(main, "get_pod_failure_reason", lambda pod: None)
     monkeypatch.setattr(main, "get_pod_progress_stage", lambda *a: None)
 
     class Resp:
-        def __init__(self, code, body):
+        def __init__(self, code, body, add_cluster_identity=True):
+            if (add_cluster_identity and code == 200 and isinstance(body, dict)
+                    and ("image" in body or "gpu_nodes" in body)):
+                body = {"cluster_id": main.CLUSTER_ID, **body}
             self.status_code, self._b = code, body
 
         def json(self):
@@ -263,7 +305,7 @@ def result(e, kind, rid):
 
 # ---------- 시나리오 ----------
 
-def test_provision_then_revoke_full_flow(env):
+def test_provision_then_revoke_full_flow(env, pod_nfs_node):
     e = env
     r = e.api.post("/operations/provision", json={"request_id": "101", "username": "exp-np-e2e",
                                                   "account": {"passwd_base64": PW}})
@@ -275,7 +317,8 @@ def test_provision_then_revoke_full_flow(env):
     steps = [a for a, p in rows(e, "101") if p == "SUCCESS"]
     assert steps == ["CREATE_ACCOUNT", "CREATE_HOME", "CREATE_KRB5_PRINCIPAL", "CREATE_KRB5_PRINCIPAL",
                      "FETCH_USER_CONFIG", "SELECT_NODE",
-                     "ALLOCATE_NODEPORT", "DEPLOY_KRB5", "CREATE_POD_K8S", "WAIT_READY", "CREATE_SERVICE", "PROVISION"]
+                     "ALLOCATE_NODEPORT", "DEPLOY_KRB5", "ATTACH_POD_NFS", "CREATE_POD_K8S", "WAIT_READY",
+                     "CREATE_SERVICE", "PROVISION"]
     assert "exp-np-e2e" in passwd_names()
     uid = int(passwd_line("exp-np-e2e").split(":")[2])
     assert 50000 <= uid <= 54999
@@ -293,13 +336,17 @@ def test_provision_then_revoke_full_flow(env):
     names = [c[0] for c in e.calls]
     assert "delete_home" not in names                     # 홈 보존
     assert ("krb5_remove", ("exp-np-e2e", "farm2")) in e.calls   # 지운 Pod의 노드에서 keytab 정리
+    # 기본은 Pod 별 독립 NFS client: 생성 때 그 Pod 의 NFS client 를 만들고, 회수 때 Pod 를 지운 뒤 노드에서 지운다
+    ns = main.app.config["NAMESPACE"]
+    assert pod_nfs_node == [("farm2", f"nfs-attach exp-np-e2e {uid} {ns} {pod_name}"),
+                            ("farm2", f"nfs-detach {ns} {pod_name}")]
     assert "krb5_principal_delete" in names
     # 작업 번호: 생성 작업의 모든 행이 같은 번호, 회수 작업은 다른 번호. 목표 상태에 비밀번호 해시 없음
     jobs = e.db.execute("SELECT action, job_id, target_state FROM operation_log WHERE request_id='101'").fetchall()
-    create_ids = {j for a, j, t in jobs if a not in ("REVOKE", "DELETE_SERVICE", "RELEASE_NODEPORT", "DELETE_POD_K8S",
-                                                     "DELETE_ACCOUNT", "REMOVE_KRB5")}
-    revoke_ids = {j for a, j, t in jobs if a in ("REVOKE", "DELETE_SERVICE", "RELEASE_NODEPORT", "DELETE_POD_K8S",
-                                                 "DELETE_ACCOUNT", "REMOVE_KRB5")}
+    revoke_actions = ("REVOKE", "DELETE_SERVICE", "RELEASE_NODEPORT", "DELETE_POD_K8S", "DETACH_POD_NFS",
+                      "DELETE_ACCOUNT", "REMOVE_KRB5")
+    create_ids = {j for a, j, t in jobs if a not in revoke_actions}
+    revoke_ids = {j for a, j, t in jobs if a in revoke_actions}
     assert len(create_ids) == 1 and len(revoke_ids) == 1 and create_ids != revoke_ids and None not in create_ids
     start_target = next(t for a, j, t in jobs if a == "PROVISION" and t)
     assert "exp-np-e2e" in start_target and "$6$" not in start_target and "passwd_hash" not in start_target
@@ -328,6 +375,22 @@ def test_duplicate_registration_and_retry_after_finish(env):
     # 같은 신청을 다시 처리하면 작업 번호로 두 시도가 구분된다
     starts = e.db.execute("SELECT job_id FROM operation_log WHERE request_id='102' AND action='PROVISION' AND phase='START'").fetchall()
     assert len({j for (j,) in starts}) == 2
+
+
+@pytest.mark.parametrize("response_cluster", [None, "OTHER"])
+def test_provision_rejects_admin_response_without_matching_cluster_identity(env, response_cluster):
+    e = env
+    body = {"image": "dguailab/decs:1", "passwd_base64": PW, "gpu_nodes": []}
+    if response_cluster is not None:
+        body["cluster_id"] = response_cluster
+    e.was = lambda url: e.Resp(200, body, add_cluster_identity=False)
+
+    assert e.api.post("/operations/provision", json={
+        "request_id": "129", "username": "exp-np-cluster-check", "account": {"passwd_base64": PW}
+    }).status_code == 202
+    tick(e)
+
+    assert result(e, "provision", "129")["error_code"] == "USER_CONFIG_INVALID_RESPONSE"
 
 
 def test_farm_timeout_is_unknown_and_ports_are_released(env, monkeypatch):
@@ -623,7 +686,8 @@ def full(env, monkeypatch):
         if "klist" in cmd:
             return e.probe_klist if hasattr(e, "probe_klist") else ("", 0)
         if "nvidia-smi" in cmd:
-            return "1", 0
+            # VERIFY_GPU 출력: 배정값 줄 + `uuid, name`. 가상 환경은 farm2 RTX A5000 1장.
+            return "__ENV=all\nGPU-virtual-0, NVIDIA RTX A5000", 0
         return "", 0
 
     def passwd_names_lines():
@@ -774,7 +838,9 @@ def test_user_config_fetch_sends_internal_token(env, monkeypatch):
 
     tick(e)
 
-    assert e.was_headers and all(h.get("X-Internal-Token") == "s3cret" for h in e.was_headers)
+    assert e.was_headers and all(
+        h.get("X-Internal-Token") == "s3cret" and h.get("X-Cluster-Id") == main.CLUSTER_ID
+        for h in e.was_headers)
 
 
 # ---------- 앞 단계 자원까지 정리한 실패의 재시도(되감기) ----------
@@ -801,7 +867,7 @@ def _assert_consistent_success(e, rid, username):
     return made
 
 
-def test_pod_create_transient_failure_reallocates_ports(env, monkeypatch):
+def test_pod_create_transient_failure_reuses_reserved_ports(env, monkeypatch):
     e = env
     orig = e.v1.create_namespaced_pod
     fail = _fail_first(e, "pod_create_attempt", exc=ApiException(status=500, reason="hiccup"))
@@ -811,9 +877,8 @@ def test_pod_create_transient_failure_reallocates_ports(env, monkeypatch):
     tick(e)
     _assert_consistent_success(e, "801", "exp-np-rw1")
     calls = [c[0] for c in e.calls]
-    # 실패 처리가 배정을 반환했으므로 포트를 다시 배정받고 나서 Pod를 만든다
-    assert calls.count("allocate") == 2
-    assert calls.index("allocate", calls.index("pod_create_attempt") + 1) < len(calls)
+    assert calls.count("allocate") == 1
+    assert calls.count("pod_create_attempt") == 2
 
 
 def test_wait_ready_transient_api_error_is_not_degraded(env, monkeypatch):
@@ -839,23 +904,23 @@ def test_service_create_transient_failure_does_not_succeed_without_pod(env, monk
                                               "account": {"passwd_base64": PW}})
     tick(e)
     _assert_consistent_success(e, "803", "exp-np-rw3")
-    assert [c[0] for c in e.calls].count("allocate") == 2
+    assert [c[0] for c in e.calls].count("allocate") == 1
 
 
-def test_home_transient_failure_restarts_from_account(env, monkeypatch):
+def test_home_transient_failure_retries_only_home(env, monkeypatch):
     e = env
     monkeypatch.setattr(main, "create_user_home_directory", _fail_first(e, "create_home"))
     e.api.post("/operations/provision", json={"request_id": "804", "username": "exp-np-rw4",
                                               "account": {"passwd_base64": PW}})
     tick(e)
     made = _assert_consistent_success(e, "804", "exp-np-rw4")
-    # 되감은 뒤의 홈·principal은 원장에 다시 만든 계정의 uid로 만든다
+    # 홈 재시도에서도 최초 계정의 uid를 쓴다
     homes = [c[1] for c in e.calls if c[0] == "create_home"]
     assert homes[-1][1] == made["uid"]
     assert [c[1][1] for c in e.calls if c[0] == "krb5_principal"] == [made["uid"]]
 
 
-def test_krb5_transient_failure_restarts_from_account(env, monkeypatch):
+def test_krb5_transient_failure_retries_only_kerberos(env, monkeypatch):
     e = env
     monkeypatch.setattr(main, "_create_krb5_principal_and_secret", _fail_first(e, "krb5_principal"))
     e.api.post("/operations/provision", json={"request_id": "805", "username": "exp-np-rw5",
@@ -863,7 +928,8 @@ def test_krb5_transient_failure_restarts_from_account(env, monkeypatch):
     tick(e)
     _assert_consistent_success(e, "805", "exp-np-rw5")
     calls = [c[0] for c in e.calls]
-    assert calls.count("delete_home") == 1 and calls.count("create_home") == 2  # 지운 홈을 다시 만든다
+    assert "delete_home" not in calls and calls.count("create_home") == 1
+    assert calls.count("krb5_principal") == 2
 
 
 def test_ad_replication_wait_retries_only_itself(env, monkeypatch):
@@ -894,7 +960,7 @@ def test_ad_replication_failure_in_baseline_fails_once(env, monkeypatch):
     assert calls.count("ad_replicated") == 1 and "krb5_deploy" not in calls
 
 
-def test_rewind_exhausted_is_handed_off_as_degraded(env, monkeypatch):
+def test_service_retries_exhausted_preserves_the_pod(env, monkeypatch):
     """되감기를 다 써도 안 되면 같은 단계 재시도 소진과 똑같이 DEGRADED로 넘긴다(계정은 점검용으로 보존)."""
     e = env
     monkeypatch.setattr(main, "create_nodeport_services", _fail_first(e, "svc_create", n=99))
@@ -904,7 +970,7 @@ def test_rewind_exhausted_is_handed_off_as_degraded(env, monkeypatch):
     res = result(e, "provision", "806")
     assert res["phase"] == "FAIL" and res["error_code"] == "DEGRADED"
     assert [c[0] for c in e.calls].count("svc_create") == main.STEP_MAX_ATTEMPTS
-    assert e.v1.pods == {}                                             # 새 Pod는 단계가 정리했다
+    assert len(e.v1.pods) == 1                                          # 서비스 실패가 정상 Pod를 지우지 않는다
     assert "exp-np-rw6" in passwd_names()
     detail = e.db.execute("SELECT error_detail FROM operation_log WHERE request_id='806'"
                           " AND action='PROVISION' AND phase='FAIL'").fetchone()[0]
@@ -926,7 +992,7 @@ def test_rewind_is_not_used_in_baseline(env, monkeypatch):
 def test_compensation_continues_when_account_already_gone(env):
     """계정 되돌리기에서 원장에 계정이 이미 없으면 멈추지 않고 Kerberos 정리까지 한다."""
     e = env
-    ctx = {"request_id": "808", "node": "farm2", "pod_name": "ailab-exp-np-rw8-x"}
+    ctx = {"ad_principal_created": True, "home_reused": False, "request_id": "808", "node": "farm2", "pod_name": "ailab-exp-np-rw8-x"}
     with main.app.app_context():
         outcome = main._compensate_provision("provision", {"username": "exp-np-rw8"}, ctx,
                                              done=[s.__name__ for s in main.ACCOUNT_CREATE_STEPS])
@@ -1018,8 +1084,8 @@ def test_krb5_failure_keeps_returning_users_home(env, monkeypatch):
     assert _uid_of("exp-np-keep") == old_uid                          # 되감은 뒤에도 같은 번호
 
 
-def test_krb5_failure_rewind_keeps_uid_when_home_cleanup_fails(env, monkeypatch):
-    """새 홈 정리가 실패해 홈이 남아도, 되감은 계정 단계는 앞선 시도의 번호를 다시 써서 홈과 맞춘다."""
+def test_krb5_failure_preserves_account_and_home(env, monkeypatch):
+    """Kerberos만 재시도해 같은 계정과 홈을 사용한다."""
     e = env
     monkeypatch.setattr(main, "_create_krb5_principal_and_secret", _fail_first(e, "krb5_principal"))
     monkeypatch.setattr(main, "delete_user_home_directory", _fail_first(e, "delete_home", n=99))
@@ -1075,14 +1141,14 @@ def test_rewind_matches_expected_uid_even_after_a_new_uid_was_tried(env):
     assert _uid_of("exp-np-both") == old_uid
 
 
-def test_home_created_by_earlier_attempt_is_still_cleaned_up(env, monkeypatch):
-    """홈 단계가 홈을 만든 뒤 실패해 다시 돌면 두 번째엔 "이미 있음"으로 보인다 — 만든 사실은 유지해야 정리된다."""
+def test_lost_reply_and_kerberos_failure_preserve_published_home(env, monkeypatch):
+    """게시 직후 응답이 끊겨도 나중의 실패가 그 홈을 지우면 안 된다."""
     e = env
     real_create = main.create_user_home_directory
     calls = {"n": 0}
 
-    def create_then_fail_once(name, uid, gid):
-        created = real_create(name, uid, gid)
+    def create_then_fail_once(name, uid, gid, **kwargs):
+        created = real_create(name, uid, gid, **kwargs)
         calls["n"] += 1
         if calls["n"] == 1:
             err = RuntimeError("chmod dropped")
@@ -1093,7 +1159,20 @@ def test_home_created_by_earlier_attempt_is_still_cleaned_up(env, monkeypatch):
     monkeypatch.setattr(main, "_create_krb5_principal_and_secret", _fail_first(e, "krb5_principal", n=99))
     res = _provision(e, "1101", "exp-np-partial")
     assert res["phase"] == "FAIL", rows(e, "1101")
-    assert "exp-np-partial" not in e.homes                             # 이 작업이 만든 빈 홈은 남지 않는다
+    assert "exp-np-partial" in e.homes
+    assert not any(call == "delete_home" for call, _ in e.calls)
+
+
+def test_reuse_requires_home_even_if_ledger_account_exists(env):
+    e = env
+    name = "exp-np-verify-home"
+    _provision(e, "1102", name)
+    e.homes.pop(name)
+    e.api.post("/operations/provision", json={"request_id": "1103", "username": name, "home_must_exist": True})
+    tick(e)
+    assert result(e, "provision", "1103")["phase"] == "FAIL"
+    assert name not in e.homes
+    assert _uid_of(name) is not None
 
 
 def _provision_with_gpu_nodes(e, rid, gpu_nodes):
@@ -1146,3 +1225,13 @@ def test_missing_gpu_models_fails_instead_of_exposing_all_gpus(env):
         {"node_name": "farm2", "num_gpu": 1, "cpu_limit": "4", "memory_limit": "16Gi"}])
     assert res["phase"] == "FAIL"
     assert not e.v1.pods
+
+def test_compensation_preserves_preexisting_ad_identity(env, monkeypatch):
+    monkeypatch.setattr(main, "step_check_account_revocable", lambda _: None)
+    for changes in ({"home_reused": True, "ad_principal_created": True},
+                    {"home_reused": False, "ad_principal_created": False}, {}):
+        ctx = dict(request_id="1201", node="farm2", **changes)
+        with main.app.app_context():
+            result = main._compensate_provision("provision", {"username": "alice"}, ctx, ["step_create_krb5_principal"])
+        assert result == "held:IDENTITY_ORIGIN_UNCONFIRMED"
+    assert "krb5_principal_delete" not in [call for call, _ in env.calls]

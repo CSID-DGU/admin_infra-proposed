@@ -29,6 +29,7 @@ def get_db_connection():
 
         conn = pymysql.connect(
             host=os.environ["DB_HOST"],
+            port=int(os.getenv("DB_PORT", "3306")),
             user=os.environ["DB_USER"],
             password=os.environ["DB_PASSWORD"],
             database=os.environ["DB_NAME"],
@@ -50,6 +51,7 @@ def get_log_db_connection(**timeouts):
 
         conn = pymysql.connect(
             host=os.environ["LOG_DB_HOST"],
+            port=int(os.getenv("LOG_DB_PORT", "3306")),
             user=os.environ["LOG_DB_USER"],
             password=os.environ["LOG_DB_PASSWORD"],
             database=os.environ["LOG_DB_NAME"],
@@ -64,14 +66,32 @@ def get_log_db_connection(**timeouts):
         app.logger.exception("Failed to create log DB connection")
         raise
 
+KUBERNETES_CLIENT_MODES = ("in-cluster", "kubeconfig")
+
+
+def resolve_kubernetes_client(env=None):
+    """Kubernetes 인증 모드와 kubeconfig 경로를 명시적으로 확정한다."""
+    env = os.environ if env is None else env
+    mode = (env.get("KUBERNETES_CLIENT_MODE") or "").strip()
+    if mode not in KUBERNETES_CLIENT_MODES:
+        raise SystemExit(
+            f"KUBERNETES_CLIENT_MODE must be one of {KUBERNETES_CLIENT_MODES}, got {mode!r}"
+        )
+    kubeconfig_path = (env.get("KUBECONFIG_PATH") or "").strip()
+    if mode == "kubeconfig" and not kubeconfig_path:
+        raise SystemExit("KUBECONFIG_PATH is required when KUBERNETES_CLIENT_MODE=kubeconfig")
+    return mode, kubeconfig_path
+
+
 def load_k8s():
-    # k8s client 초기
-    try:
-        app.logger.debug("Loading in-cluster Kubernetes config")
+    """선택한 인증 방식만 사용한다. in-cluster 실패를 kubeconfig로 우회하지 않는다."""
+    mode, kubeconfig_path = resolve_kubernetes_client()
+    if mode == "in-cluster":
+        logging.getLogger(__name__).debug("Loading in-cluster Kubernetes config")
         k8s_config.load_incluster_config()
-    except Exception:
-        app.logger.debug("In-cluster config failed, loading kubeconfig")
-        k8s_config.load_kube_config()
+        return
+    logging.getLogger(__name__).debug("Loading explicit kubeconfig: %s", kubeconfig_path)
+    k8s_config.load_kube_config(config_file=kubeconfig_path)
 
 
 def resolve_k8s_node_name(candidate: Optional[str]) -> Optional[str]:
@@ -102,6 +122,30 @@ def resolve_k8s_node_name(candidate: Optional[str]) -> Optional[str]:
 
 
 FARM_NODE_NAME_PATTERN = re.compile(r"^farm(\d+)$", re.IGNORECASE)
+NODE_TRAILING_INDEX_PATTERN = re.compile(r"(\d+)$")
+
+
+def resolve_home_mount_root(target_node: str, template: str | None = None) -> str:
+    """클러스터별 노드 마운트 템플릿에서 /home 경로를 만든다.
+
+    ``{node}``는 전체 노드명, ``{index}``는 노드명 끝 숫자다. 새 설정이 없을 때만 기존
+    FARM 경로 규칙을 사용해 이전 배포를 호환한다.
+    """
+    template = os.getenv("HOME_MOUNT_ROOT_TEMPLATE", "") if template is None else template
+    if template:
+        match = NODE_TRAILING_INDEX_PATTERN.search(target_node or "")
+        if "{index}" in template and not match:
+            raise ValueError(f"cannot derive node index for home mount path: {target_node!r}")
+        try:
+            return template.format(node=target_node, index=match.group(1) if match else "")
+        except (KeyError, ValueError) as exc:
+            raise ValueError(f"invalid HOME_MOUNT_ROOT_TEMPLATE: {template!r}") from exc
+
+    match = FARM_NODE_NAME_PATTERN.match(target_node or "")
+    if not match:
+        raise ValueError(
+            f"HOME_MOUNT_ROOT_TEMPLATE is required for non-FARM node: {target_node!r}")
+    return f"/home/tako{match.group(1)}/share/user"
 
 
 def resolve_farm_home_mount_root(target_node: str) -> str:
@@ -114,10 +158,7 @@ def resolve_farm_home_mount_root(target_node: str) -> str:
     뜬 Pod는 전부 hostPath가 로컬에 없는 디렉터리를 가리켜 FailedMount로 영원히 Ready가
     안 됐다. 노드 번호를 그대로 따라가도록 고친다.
     """
-    match = FARM_NODE_NAME_PATTERN.match(target_node or "")
-    if not match:
-        raise ValueError(f"cannot derive farm home mount path for node: {target_node!r}")
-    return f"/home/tako{match.group(1)}/share/user"
+    return resolve_home_mount_root(target_node)
 
 
 def is_pod_ready(pod):
@@ -539,7 +580,7 @@ def nodeport_service_body(username: str, namespace: str, pod_name: str, port_inf
 
 
 def create_nodeport_services(username: str, namespace: str, pod_name: str, extra_ports: List[dict],
-                             blocked: bool = False, decided_at: int = 0):
+                             blocked: bool = False, decided_at: int = 0, *, owner_uid=None):
     """
     사용자 Pod용 NodePort Service 생성 (여러 포트 지원)
 
@@ -559,8 +600,29 @@ def create_nodeport_services(username: str, namespace: str, pod_name: str, extra
     load_k8s()
     v1 = client.CoreV1Api()
 
+    retained = set()
+    if owner_uid:
+        from lifecycle_steps.pod_resume import hold
+        wanted = {(p["internal_port"], p["external_port"]) for p in extra_ports}
+        for svc in v1.list_namespaced_service(namespace, label_selector=f"pod_name={pod_name}").items:
+            labels = svc.metadata.labels or {}
+            refs = svc.metadata.owner_references or []
+            ports = svc.spec.ports or []
+            if (labels.get("app") != "ailab-nodeport" or labels.get("username") != username
+                    or len(refs) != 1 or refs[0].kind != "Pod" or refs[0].name != pod_name or refs[0].uid != owner_uid
+                    or svc.spec.type != "NodePort" or svc.spec.selector not in (service_selector(pod_name), service_selector(pod_name, True))
+                    or len(ports) != 1 or ports[0].protocol != "TCP" or ports[0].target_port != ports[0].port
+                    or (ports[0].port, ports[0].node_port) not in wanted):
+                hold("POD_SERVICE_OWNERSHIP_CONFLICT", pod_name)
+            retained.add((ports[0].port, ports[0].node_port))
+
     for port_info in extra_ports:
         service_body = nodeport_service_body(username, namespace, pod_name, port_info, blocked, decided_at)
+        if owner_uid:
+            if (port_info["internal_port"], port_info["external_port"]) in retained:
+                continue
+            service_body.metadata.owner_references = [
+                client.V1OwnerReference(api_version="v1", kind="Pod", name=pod_name, uid=owner_uid)]
         service_name = service_body.metadata.name
         try:
             v1.create_namespaced_service(namespace, service_body)
@@ -749,6 +811,7 @@ class LedgerLockTimeout(RuntimeError):
 def _ledger_lock_connection():
     return pymysql.connect(
         host=os.environ["DB_HOST"],
+        port=int(os.getenv("DB_PORT", "3306")),
         user=os.environ["DB_USER"],
         password=os.environ["DB_PASSWORD"],
         database=os.environ["DB_NAME"],
@@ -1173,7 +1236,11 @@ def _nas_ssh_client():
 
 def _ssh_exec(ssh, cmd: str, timeout: float):
     """명령을 실행하고 (종료코드, 표준출력, 표준오류)를 돌려준다. 한도 안에 끝나지 않으면 채널을 닫고 멈춘다."""
-    _, stdout, stderr = ssh.exec_command(cmd)
+    profile = os.environ.get("NAS_SSH_COMMAND_PROFILE", "").strip()
+    if profile and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", profile):
+        raise RuntimeError("invalid NAS_SSH_COMMAND_PROFILE")
+    remote_command = f"{profile} {cmd}" if profile else cmd
+    _, stdout, stderr = ssh.exec_command(remote_command)
     channel = stdout.channel
     if not channel.status_event.wait(timeout):
         channel.close()
@@ -1221,17 +1288,13 @@ def _user_home_path(username: str) -> str:
 
 
 def _home_owner_uid(ssh, quoted_path: str):
-    """홈의 소유자 uid. 홈이 없으면 None.
-    있는데 소유자를 읽지 못하면 HomeOwnerUnknown 이다 — "없음"으로 치면 이미 있는 홈에 다른 uid 로
-    chown 하거나, 이 작업이 새로 만든 홈으로 알고 지울 수 있다.
-    상위 디렉터리가 755 라 홈이 700 이어도 조회는 된다."""
-    code, _ = _ssh_capture(ssh, f"test -e {quoted_path}")
-    if code != 0:
+    code, result = _ssh_capture(ssh, f"sudo -n /usr/local/sbin/decs-prepare-home provi stat {quoted_path} 0 0")
+    if code == 0 and result == "missing":
         return None
-    code, current = _ssh_capture(ssh, f"stat -c %u {quoted_path}")
-    if code != 0 or not current.isdigit():
-        raise HomeOwnerUnknown(f"cannot read owner of existing home {quoted_path}: exit {code} {current!r}")
-    return int(current)
+    fields = result.split()
+    if code == 0 and len(fields) == 3 and fields[0] == "present" and fields[1].isdigit() and fields[2].isdigit():
+        return int(fields[1])
+    raise HomeOwnerUnknown(f"cannot read home identity {quoted_path}: exit {code} {result!r}")
 
 
 def user_home_owner_uid(username: str):
@@ -1248,58 +1311,34 @@ def home_root_is_reachable() -> bool:
     return code == 0
 
 
-def other_homes_owned_by(uid: int, username: str) -> list:
+def other_homes_owned_by(uid: int, username: str, *, require_complete=False) -> list:
     """username 말고 uid 소유인 홈 이름들. #201 이전에는 지워진 번호가 다른 사람에게 다시 나갔으므로,
     그 사람들도 회수돼 원장에 없으면 홈 소유자만이 번호를 나눠 쓴 흔적이다."""
     root = shlex.quote(os.environ["NFS_USER_SHARE_PATH"])
     with _nas_ssh_client() as ssh:
         code, out = _ssh_capture(ssh, f"stat -c '%u %n' {root}/*")
     rows = [line.split(" ", 1) for line in out.splitlines() if " " in line]
+    if require_complete and (code or not rows or len(rows) != len(out.splitlines()) or
+                             any(not owner.isdecimal() for owner, _ in rows)):
+        raise RuntimeError("incomplete NAS home owner listing")
     if code != 0 and not rows:
         raise RuntimeError(f"cannot list home owners under {root}: exit {code}")
     return sorted(posixpath.basename(path) for owner, path in rows
                   if owner == str(int(uid)) and posixpath.basename(path) != username)
 
 
-def create_user_home_directory(username: str, uid: int, gid: int) -> bool:
-    """홈을 만들고 소유권을 배정한다. 새로 만들었으면 True, 이 uid 소유로 이미 있었으면 False.
-    이미 있는 홈의 소유자가 배정하려는 uid 와 다르면 덮어쓰지 않고 HomeOwnerMismatch 로 멈춘다.
-
-    NAS 가 Kerberos 주체를 푸는 값이 계정 대장의 uid 와 다를 수 있다. 실제로 구 운영에서
-    넘어온 계정은 NAS 캐시에 옛 uid 가 남아 있어서, 대장이 준 새 uid 로 chown 하면
-    NAS 판정 기준으로는 소유자가 아닌 상태가 되어 사용자가 자기 홈을 통째로 잃는다
-    (2026-09-19 yoon6yo 사례: NAS 는 20016, 대장은 21000). 그 경우 Pod 는 Running 이고
-    sshd 도 뜨기 때문에 내부 점검으로는 드러나지 않는다.
-
-    NAS 가 쓰는 값은 NAS 에서 `id -u 'FARM\\<사용자명>'` 으로 확인한다.
-
-    홈은 711 이다. 다른 사용자는 목록을 볼 수 없고 지나가기만 할 수 있어서, 사용자가 홈 아래 폴더의 그룹을
-    팀 그룹으로 바꾸면(chgrp + chmod 2770) 그 팀원이 그룹 권한으로 들어온다. 그 밖의 파일은 컨테이너의
-    umask 007 이 others 권한을 빼 두므로 이름을 알아도 열리지 않는다(admin_infra_server container-images)."""
+def create_user_home_directory(username: str, uid: int, gid: int, *, must_exist=False) -> bool:
     path = _user_home_path(username)
-    quoted = shlex.quote(path)
-    app.logger.info(f"[NAS SSH] creating home dir {path} uid={uid} gid={gid}")
+    action = "verify" if must_exist else "ensure"
+    command = shlex.join(["sudo", "-n", "/usr/local/sbin/decs-prepare-home", "provi", action,
+                          path, str(int(uid)), str(int(gid))])
     with _nas_ssh_client() as ssh:
-        current = _home_owner_uid(ssh, quoted)
-        if current is not None and current != int(uid):
-            app.logger.error(
-                f"[NAS SSH] home owner mismatch {path}: nas={current} requested={uid}"
-            )
-            raise HomeOwnerMismatch(
-                f"{username} 의 홈이 이미 uid {current} 소유인데 {uid} 로 배정하려 했습니다. "
-                f"덮어쓰면 이 사용자가 홈에 접근하지 못합니다. "
-                f"NAS 에서 id -u 'FARM\\{username}' 으로 실제 값을 확인한 뒤, "
-                f"계정 대장의 uid 를 그 값으로 맞추거나 홈을 옮기고 다시 시도하십시오."
-            )
-        try:
-            _ssh_run(ssh, f"sudo mkdir -p {quoted}")
-            _ssh_run(ssh, f"sudo chown {int(uid)}:{int(gid)} {quoted}")
-            _ssh_run(ssh, f"sudo chmod 711 {quoted}")
-        except Exception as e:
-            # 없던 홈을 만들다 끊겼으면 빈 홈이 남았을 수 있다 — 되돌림이 이 홈을 지울 수 있게 알린다.
-            e.home_created = current is None
-            raise
-    return current is None
+        code, result = _ssh_capture(ssh, command)
+    if code == 10:
+        raise HomeOwnerMismatch(f"{username}: {result}")
+    if code or result not in ({"existing"} if must_exist else {"existing", "created"}):
+        raise HomeOwnerUnknown(f"cannot {action} home {path}: exit {code} {result!r}")
+    return result == "created"
 
 
 NAS_GSS_FLUSH_COMMAND = "sudo -n /usr/local/sbin/decs-nfs-flush-gss"
@@ -1307,6 +1346,16 @@ NAS_GSS_FLUSH_COMMAND = "sudo -n /usr/local/sbin/decs-nfs-flush-gss"
 # 홈은 711 이라 admin 이 직접 읽을 수도 없다. 이름 하나만 받아 홈 한 곳의 `du -sb` 만 하는 스크립트를 둔다
 # (config-server/nas/decs-home-size, 설치는 README). 스크립트가 없으면 크기는 None 으로 남는다.
 NAS_HOME_SIZE_COMMAND = "/usr/local/sbin/decs-home-size"
+
+
+def _nas_idmap_domain(env=None) -> str:
+    env = os.environ if env is None else env
+    domain = (env.get("NAS_IDMAP_DOMAIN") or "FARM").strip()
+    # 도메인은 원격 id 인자의 접두어로 들어간다. 셸 인용과 별개로 구분자 자체를
+    # 값에 허용하면 다른 principal 형식을 만들 수 있어 보수적인 AD NetBIOS 집합만 받는다.
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", domain):
+        raise RuntimeError("invalid NAS_IDMAP_DOMAIN")
+    return domain
 
 
 def nas_shared_gids_for_users(usernames, gid_min: int, gid_max) -> dict:
@@ -1322,11 +1371,14 @@ def nas_shared_gids_for_users(usernames, gid_min: int, gid_max) -> dict:
     if not names:
         return {}
     out = {}
+    idmap_domain = _nas_idmap_domain()
     with _nas_ssh_client() as ssh:
         # 한 세션 안에서 한 번에 묻는다. 사용자 수만큼 SSH 를 새로 열면 재조정 한 번이 분 단위가 된다.
         # 이름은 NAS 셸로 가는 문자열이라 두 자리 모두 인용한다(큰따옴표 안에 그대로 넣으면 $(...)가 실행된다).
         script = "\n".join(
-            'printf "%%s|%%s\\n" %s "$(id -G %s 2>/dev/null)"' % (shlex.quote(u), shlex.quote("FARM\\" + u))
+            'printf "%%s|%%s\\n" %s "$(id -G %s 2>/dev/null)"' % (
+                shlex.quote(u), shlex.quote(idmap_domain + "\\" + u)
+            )
             for u in names
         )
         _, text = _ssh_capture(ssh, script)
@@ -1437,6 +1489,50 @@ def list_node_gpus(node: str, prom_url: str, timeout: float) -> List[tuple]:
         if gpu_uuid:
             by_uuid[gpu_uuid] = (int(labels.get("gpu") or 0), labels.get("modelName") or "")
     return [(gpu_uuid, model) for gpu_uuid, (_, model) in sorted(by_uuid.items(), key=lambda kv: kv[1][0])]
+
+
+def _pod_memory_request_bytes(pod) -> int:
+    """kubelet 이 Pod 를 받을 때 보는 메모리 예약량. 컨테이너 합과 init 컨테이너 최댓값 중 큰 쪽이다."""
+    from kubernetes.utils import parse_quantity
+
+    def request_of(container):
+        requests = (container.resources.requests or {}) if container.resources else {}
+        value = requests.get("memory")
+        return int(parse_quantity(value)) if value else 0
+
+    spec = pod.spec
+    main_sum = sum(request_of(c) for c in (spec.containers or []))
+    init_max = max((request_of(c) for c in (spec.init_containers or [])), default=0)
+    return max(main_sum, init_max)
+
+
+def node_memory_room(node_names: List[str], api=None) -> dict:
+    """노드마다 아직 예약되지 않은 메모리(byte)를 돌려준다.
+
+    Pod 는 nodeName 으로 바로 노드에 붙어서 스케줄러를 거치지 않는다. 노드의 allocatable 보다 request 합이
+    커지면 kubelet 이 그 Pod 를 OutOfmemory 로 바로 Failed 처리한다. 그래서 노드를 고르기 전에 여기서 자리를 센다.
+    k8s 에서 노드를 못 찾으면 그 노드는 결과에서 빠진다.
+    """
+    from kubernetes.utils import parse_quantity
+
+    if api is None:
+        load_k8s()
+        api = client.CoreV1Api()
+    room = {}
+    for name in node_names:
+        canonical = resolve_k8s_node_name(name) or name
+        try:
+            node = api.read_node(canonical)
+        except client.exceptions.ApiException as e:
+            if e.status == 404:
+                continue
+            raise
+        allocatable = int(parse_quantity((node.status.allocatable or {}).get("memory", "0")))
+        pods = api.list_pod_for_all_namespaces(
+            field_selector=f"spec.nodeName={canonical},status.phase!=Succeeded,status.phase!=Failed"
+        ).items
+        room[name] = allocatable - sum(_pod_memory_request_bytes(p) for p in pods)
+    return room
 
 
 def select_best_node_from_prometheus(node_list: List[str], prom_url: str, timeout: float):

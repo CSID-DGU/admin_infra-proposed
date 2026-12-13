@@ -316,7 +316,7 @@ def test_baseline_fails_once_without_retry_and_compensates(baseline, logs, store
     _queued(store, "PROVISION", "9", {"username": "exp-bl-001", "account": {"passwd_hash": "x"}})
 
     def select_node(ctx):
-        ctx["node"] = "farm1"
+        ctx.update(node="farm1", home_reused=False, ad_principal_created=True)
     steps[1] = _with_side_effect(steps[1], select_node)
 
     main.run_job("provision", "9", "exp-bl-001")

@@ -1,0 +1,20 @@
+#!/bin/sh
+# /usr/local/sbin/decs-nfs-flush-gss  (NAS, root 전용)
+#
+# NFS 서버가 GSS 컨텍스트를 맺을 때 한 번 풀어 고정해 둔 자격 정보를 버린다. 클라이언트는
+# 다음 요청에서 컨텍스트를 다시 맺고, 그때 서버가 winbind 로 그룹을 다시 조회한다.
+#
+# 왜 필요한가 — AD 에 그룹을 만들고 사용자를 넣어도, 이미 컨텍스트가 있는 클라이언트에는
+# 컨텍스트 수명(= 티켓 수명, krb5-farm.conf 의 ticket_lifetime = 24h) 동안 반영되지 않는다.
+# 클라이언트에서 kinit 을 다시 해도 소용없다. 커널이 이미 맺은 gssapi 컨텍스트를 따로 붙잡고
+# 있어서 ccache 를 갈아끼운 것을 모른다(2026-09-22 실측, admin_infra-proposed#153).
+#
+# 언제 부르나 — config-server 의 재조정 잡(reconcile_krb5.py 의 reconcile_nas_gss_cache)이
+# 공용 그룹이 바뀌고 **NAS winbind 가 그 변경을 이미 아는 것을 확인한 뒤에만** 부른다.
+# NAS 가 아직 모르는 상태에서 비우면 다음 컨텍스트가 옛 목록으로 다시 굳어 하루가 또 간다.
+#
+# 영향 — 이 NAS 를 쓰는 모든 클라이언트가 컨텍스트를 다시 맺는다. 언마운트 없이 투명하게
+# 지나가지만, 쓸데없이 자주 부르지 않는다.
+set -e
+date +%s > /proc/net/rpc/auth.rpcsec.context/flush
+date +%s > /proc/net/rpc/auth.unix.gid/flush

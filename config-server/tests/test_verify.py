@@ -1,5 +1,8 @@
 """접근 검증 probe(VERIFY_MODE=full) — 판정 규칙 단위 테스트.
 저수준 관찰 도구(_sh, _tcp_check)만 대역으로 바꾸고 판정 로직은 실제로 돈다."""
+import os
+import subprocess
+
 import pytest
 
 import main
@@ -111,9 +114,42 @@ def test_home_io_passes_on_nfs_roundtrip(probe_env):
     assert probe_env["logs"][-1]["phase"] == Phase.SUCCESS
 
 
+@pytest.mark.parametrize("fail_read", [False, True])
+def test_home_io_preserves_existing_file_and_cleans_up(probe_env, monkeypatch, tmp_path, fail_read):
+    home = tmp_path / "test home"
+    home.mkdir()
+    original = home / ".verify-9"
+    original.write_bytes(b"existing user data")
+    before = original.stat()
+    env = dict(os.environ, HOME=str(home))
+    if fail_read:
+        cat = tmp_path / "cat"
+        cat.write_text("#!/bin/sh\nexit 1\n")
+        cat.chmod(0o755)
+        env["PATH"] = str(tmp_path) + os.pathsep + env["PATH"]
+
+    def run_probe_shell(pod, command):
+        # Run the actual user shell in a temporary home; simulate the Pod user and mount.
+        setup = """su() { /bin/sh -c "$5"; }
+df() { echo 'nas:/test 100 0 100 0% /home'; }
+stat() { command stat -c %u "$HOME"; }
+"""
+        result = subprocess.run(["/bin/sh", "-c", setup + command], env=env, capture_output=True, text=True)
+        return result.stdout, result.returncode
+
+    monkeypatch.setattr(verify, "_sh", run_probe_shell)
+    if fail_read:
+        with pytest.raises(StepFailed):
+            verify.step_verify_home_io(dict(CTX))
+    else:
+        verify.step_verify_home_io(dict(CTX))
+    assert list(home.iterdir()) == [original]
+    assert original.read_bytes() == b"existing user data"
+    assert (original.stat().st_ino, original.stat().st_ctime_ns) == (before.st_ino, before.st_ctime_ns)
+
+
 def test_home_io_fails_when_token_cleanup_fails(probe_env):
-    """rm 실패(__SU!=0)를 왕복 실패로 잡는다 — 안 그러면 .verify-<request_id> 잔재가
-    홈에 쌓여 나중 잔재 검사에 걸린다."""
+    """임시 파일을 정리하지 못하면 왕복 검증도 실패해야 한다."""
     probe_env["sh"]["df -P"] = (
         "ok\n__SU=1\n__DF\nnas:/volume1/share/user 100 0 100 1% /home\n__OWNER\n50000", 0)
     with pytest.raises(StepFailed):
@@ -139,8 +175,13 @@ def test_gpu_probe_skips_with_reason_when_not_requested(probe_env):
     assert last["phase"] == Phase.SUCCESS and "GPU 미신청" in last["error_detail"]
 
 
+def _smi(env, *rows):
+    """VERIFY_GPU 명령 출력 대역: __ENV 줄 + `uuid, name` 줄들."""
+    return "\n".join([f"__ENV={env}", *rows]), 0
+
+
 def test_gpu_probe_fails_when_fewer_visible_than_requested(probe_env):
-    probe_env["sh"]["nvidia-smi"] = ("1", 0)
+    probe_env["sh"]["nvidia-smi"] = _smi("GPU-a", "GPU-a, NVIDIA RTX A6000")
     ctx = dict(CTX, user_info={"gpu_nodes": [{"num_gpu": 2}]})
     with pytest.raises(StepFailed):
         verify.step_verify_gpu(ctx)
@@ -148,20 +189,65 @@ def test_gpu_probe_fails_when_fewer_visible_than_requested(probe_env):
 
 def test_gpu_probe_expects_gpu_count_of_placed_node_not_candidate_max(probe_env):
     """후보 FARM2(2)·FARM6(3) 중 FARM2에 배치됐으면 2개면 통과다(2026-09-15 full 스택에서 오판정)."""
-    probe_env["sh"]["nvidia-smi"] = ("2", 0)
+    probe_env["sh"]["nvidia-smi"] = _smi("GPU-a,GPU-b", "GPU-a, NVIDIA RTX A5000", "GPU-b, NVIDIA RTX A5000")
     ctx = dict(CTX, node="farm2", user_info={"gpu_nodes": [
-        {"node_name": "FARM2", "num_gpu": 2}, {"node_name": "FARM6", "num_gpu": 3}]})
+        {"node_name": "FARM2", "num_gpu": 2, "gpu_models": ["RTX A5000"]}, {"node_name": "FARM6", "num_gpu": 3}]})
     verify.step_verify_gpu(ctx)
     assert probe_env["logs"][-1]["phase"] == Phase.SUCCESS
     assert '"requested": 2' in probe_env["logs"][-1]["error_detail"]
 
 
 def test_gpu_probe_fails_when_placed_node_gpus_not_visible(probe_env):
-    probe_env["sh"]["nvidia-smi"] = ("2", 0)
+    probe_env["sh"]["nvidia-smi"] = _smi("GPU-a,GPU-b", "GPU-a, NVIDIA RTX A5000", "GPU-b, NVIDIA RTX A5000")
     ctx = dict(CTX, node="farm6", user_info={"gpu_nodes": [
         {"node_name": "FARM2", "num_gpu": 2}, {"node_name": "FARM6", "num_gpu": 3}]})
     with pytest.raises(StepFailed):
         verify.step_verify_gpu(ctx)
+
+
+def test_gpu_probe_fails_when_extra_gpu_visible_beyond_assigned(probe_env):
+    """섞인 노드(LAB5)에서 배정하지 않은 GPU가 더 보이면 수는 충분해도 실패다(이전에는 seen >= want로 통과)."""
+    probe_env["sh"]["nvidia-smi"] = _smi(
+        "GPU-a1,GPU-a2,GPU-a3",
+        "GPU-a1, NVIDIA RTX A6000", "GPU-a2, NVIDIA RTX A6000", "GPU-a3, NVIDIA RTX A6000",
+        "GPU-p1, NVIDIA RTX PRO 5000 72GB Blackwell")
+    ctx = dict(CTX, node="lab5", user_info={"gpu_nodes": [
+        {"node_name": "LAB5", "num_gpu": 3, "gpu_models": ["RTX A6000"]}]})
+    with pytest.raises(StepFailed):
+        verify.step_verify_gpu(ctx)
+    detail = probe_env["logs"][-1]["error_detail"]
+    assert '"extra": ["GPU-p1"]' in detail and "PRO 5000" in detail
+
+
+def test_gpu_probe_fails_when_assigned_list_has_other_model(probe_env):
+    """배정 목록 자체에 다른 종류가 섞여도(집합은 같아도) 신청 종류가 아니면 실패다."""
+    probe_env["sh"]["nvidia-smi"] = _smi(
+        "GPU-a1,GPU-p1", "GPU-a1, NVIDIA RTX A6000", "GPU-p1, NVIDIA RTX PRO 5000 72GB Blackwell")
+    ctx = dict(CTX, node="lab5", user_info={"gpu_nodes": [
+        {"node_name": "LAB5", "num_gpu": 2, "gpu_models": ["RTX A6000"]}]})
+    with pytest.raises(StepFailed):
+        verify.step_verify_gpu(ctx)
+    assert '"foreign_models": ["NVIDIA RTX PRO 5000 72GB Blackwell"]' in probe_env["logs"][-1]["error_detail"]
+
+
+def test_gpu_probe_passes_exact_set_of_requested_model(probe_env):
+    probe_env["sh"]["nvidia-smi"] = _smi(
+        "GPU-p1,GPU-p2,GPU-p3,GPU-p4",
+        *[f"GPU-p{i}, NVIDIA RTX PRO 5000 72GB Blackwell" for i in range(1, 5)])
+    ctx = dict(CTX, node="lab5", user_info={"gpu_nodes": [
+        {"node_name": "LAB5", "num_gpu": 4, "gpu_models": ["RTX PRO 5000 72GB Blackwell"]}]})
+    verify.step_verify_gpu(ctx)
+    last = probe_env["logs"][-1]
+    assert last["phase"] == Phase.SUCCESS and '"missing": []' in last["error_detail"] and '"extra": []' in last["error_detail"]
+
+
+def test_gpu_probe_counts_only_when_assignment_is_not_uuid_list(probe_env):
+    """배정값이 UUID 목록이 아니면(all 등) 집합 비교 없이 수와 종류만 본다."""
+    probe_env["sh"]["nvidia-smi"] = _smi("all", "GPU-a, NVIDIA GeForce RTX 3090", "GPU-b, NVIDIA GeForce RTX 3090")
+    ctx = dict(CTX, node="farm1", user_info={"gpu_nodes": [
+        {"node_name": "FARM1", "num_gpu": 2, "gpu_models": ["RTX 3090"]}]})
+    verify.step_verify_gpu(ctx)
+    assert probe_env["logs"][-1]["phase"] == Phase.SUCCESS
 
 
 def test_endpoint_probe_requires_ssh_banner(probe_env):

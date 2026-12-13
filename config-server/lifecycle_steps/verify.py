@@ -14,6 +14,7 @@
 """
 import json
 import os
+import shlex
 import socket
 import time
 
@@ -23,7 +24,7 @@ from kubernetes.stream import stream
 
 from error import infra_error
 from adapters.operation_log import Action, Phase, current_attempt, log_operation
-from utils import load_k8s, get_db_connection
+from utils import load_k8s, get_db_connection, normalize_gpu_model
 
 class _MainProxy:
     """main 속성의 늦은 바인딩 — main 로드를 첫 속성 접근 시점까지 미뤄 import 순서와
@@ -161,13 +162,19 @@ def step_verify_uid(ctx):
 def step_verify_home_io(ctx):
     """② 사용자 권한으로 홈에 쓰기/읽기 왕복 + 홈이 NFS 마운트인지(silent split 검출)."""
     def check(ctx):
-        u, token = ctx["username"], f".verify-{ctx['request_id']}"
+        u = ctx["username"]
+        # mktemp creates a private file exclusively, including when two probes run together.
+        roundtrip_script = """file=$(mktemp -- "$HOME/.provi-verify.XXXXXXXXXX") || exit 1
+trap 'rm -f -- "$file" || exit 1' EXIT
+trap 'exit 1' HUP INT TERM
+echo ok > "$file" && cat -- "$file"
+"""
         # 소유권도 함께 관측한다 — sec=krb5 마운트에서 티켓이 없으면 NFS 클라이언트가 모든 파일을
         # nobody(65534)로 매핑하고 쓰기를 거부한다. 그 경우 "권한 문제"가 아니라 인증 문제다.
         # 구분자로 자른다 — 내용(첫 토큰에 "/"나 ":" 포함)으로 df 줄을 찾으면, stderr가 stdout에
         # 섞여 오는 _sh 특성상 "su: warning: ..." 같은 stderr 줄이 콜론 때문에 df 줄로 오인된다.
         # __SU=$?로 rm 실패(잔재가 쌓이는 사고)도 왕복 실패로 잡는다.
-        cmd = (f"su -s /bin/sh {u} -c 'echo ok > ~/{token} && cat ~/{token} && rm ~/{token}'"
+        cmd = (f"su -s /bin/sh {u} -c {shlex.quote(roundtrip_script)}"
                f"; echo __SU=$?; echo __DF; df -P /home/{u} | tail -1; echo __OWNER; stat -c %u /home/{u}")
         out, rc = _sh(ctx["pod_name"], cmd)
         head, _, rest = out.partition("__DF")
@@ -199,26 +206,63 @@ def step_verify_krb5(ctx):
     _run_probe(ctx, Action.VERIFY_ACCESS, "krb5_ticket", check)
 
 
+def _gpu_verdict(want, gpu_models, out):
+    """VERIFY_GPU 판정. out은 `__ENV=<NVIDIA_VISIBLE_DEVICES>` 한 줄 뒤에 `uuid, name` CSV 줄들이다.
+    - 보이는 GPU 수가 신청 수 이상이어야 한다(기존 규칙).
+    - 배정값이 UUID 목록이면 보이는 UUID 집합이 배정 집합과 정확히 같아야 한다 — 빠져도, 더 보여도 실패다.
+    - 신청 종류(gpu_models)를 알면 보이는 GPU는 모두 그 종류여야 한다. 섞인 노드(LAB5)에서 다른 종류가
+      함께 보이면 수만 세는 검사는 통과하므로 따로 본다.
+    (ok, detail)을 돌려준다."""
+    env, rows = None, []
+    for line in (out or "").splitlines():
+        line = line.strip()
+        if line.startswith("__ENV="):
+            env = line[len("__ENV="):]
+        elif line.startswith("GPU-"):
+            uuid, _, name = line.partition(",")
+            rows.append((uuid.strip(), name.strip()))
+    seen = len(rows)
+    detail = {"requested": want, "visible": seen}
+    ok = seen >= want
+    assigned = [i.strip() for i in (env or "").split(",") if i.strip()]
+    if assigned and all(i.startswith("GPU-") for i in assigned):
+        visible_set, assigned_set = {u for u, _ in rows}, set(assigned)
+        missing, extra = sorted(assigned_set - visible_set), sorted(visible_set - assigned_set)
+        detail.update(assigned=len(assigned_set), missing=missing, extra=extra)
+        ok = ok and not missing and not extra
+    wanted = {normalize_gpu_model(m) for m in gpu_models or [] if m}
+    if wanted:
+        foreign = sorted({n for _, n in rows if normalize_gpu_model(n) not in wanted})
+        detail["foreign_models"] = foreign
+        ok = ok and not foreign
+    return ok, detail
+
+
 def step_verify_gpu(ctx):
     """④ 신청한 GPU가 컨테이너 안에서 보이는가. GPU 미신청이면 대상 아님으로 기록하고 통과.
     기대 개수는 컨테이너가 실제로 배치된 노드의 num_gpu다. gpu_nodes는 배치 후보 목록이라 노드마다 GPU 수가
-    달라서, 후보 중 최댓값을 쓰면 GPU가 적은 노드에 정상 배치된 컨테이너도 실패로 판정된다."""
+    달라서, 후보 중 최댓값을 쓰면 GPU가 적은 노드에 정상 배치된 컨테이너도 실패로 판정된다.
+    수만 세지 않고 배정한 UUID 집합·GPU 종류까지 맞춘다(_gpu_verdict)."""
     def check(ctx):
         gpu_nodes = (ctx.get("user_info") or {}).get("gpu_nodes") or []
         node = str(ctx.get("node") or "").lower()
         placed = [g for g in gpu_nodes if str(g.get("node_name") or "").lower() == node]
         if placed:
             want = int(placed[0].get("num_gpu") or 0)
+            models = placed[0].get("gpu_models") or []
         else:
             # 배치 노드를 후보 목록에서 찾지 못하면(이름 불일치 등) 가장 엄격한 기준으로 본다.
             want = max((int(g.get("num_gpu") or 0) for g in gpu_nodes), default=0)
+            models = []
         if want <= 0:
             return None, {"scope": "skip", "reason": "GPU 미신청"}
-        out, rc = _sh(ctx["pod_name"], "nvidia-smi -L | wc -l")
-        seen = int(out.splitlines()[-1].strip() or 0) if rc == 0 and out else 0
-        return (rc == 0 and seen >= want), {
+        out, rc = _sh(ctx["pod_name"],
+                      'printf "__ENV=%s\\n" "$NVIDIA_VISIBLE_DEVICES"; '
+                      "nvidia-smi --query-gpu=uuid,name --format=csv,noheader")
+        ok, detail = _gpu_verdict(want, models, out if rc == 0 else "")
+        return (rc == 0 and ok), {
             "scope": "pod exec nvidia-smi", "node": ctx.get("node"), "placed_in_candidates": bool(placed),
-            "requested": want, "visible": seen, "rc": rc}
+            **detail, "rc": rc}
     _run_probe(ctx, Action.VERIFY_ACCESS, "gpu", check)
 
 

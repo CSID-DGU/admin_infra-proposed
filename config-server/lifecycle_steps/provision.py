@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import time
+import uuid
 
 import requests
 import urllib3
@@ -18,6 +19,7 @@ from kubernetes import client
 from typing import List, Optional
 
 from adapters.job_control import LeaseLost
+from lifecycle_steps import pod_resume
 from adapters.operation_log import Action, Phase
 from request_models import SHA512_CRYPT_RE
 
@@ -199,9 +201,10 @@ def allocate_nodeports(username, pod_name, node_name, ports):
                 )
 
             _main.app.logger.debug(f"[NODEPORT] used ports count={len(used)}")
+            lo, hi = _main.nodeport_range_for(node_name)
             available = [
-                p for p in range(_main.NODEPORT_MIN, _main.NODEPORT_MAX + 1)
-                if p not in used
+                p for p in range(lo, hi + 1)
+                if p not in used and p not in _main.NODEPORT_RESERVED
             ]
 
             _main.app.logger.debug(f"[NODEPORT] available ports count={len(available)}")
@@ -212,10 +215,10 @@ def allocate_nodeports(username, pod_name, node_name, ports):
             result_ports = []
 
             for idx, port in enumerate(ports):
-                _main.app.logger.debug(f"[NODEPORT] assigning internal_port={port['internal_port']}")
-
                 node_port = available[idx]
-                _main.app.logger.info(f"[NODEPORT] allocated {port['internal_port']} -> {node_port}")
+                # internal_port가 없으면(여유 포트) 컨테이너 안 번호를 외부 번호와 같게 둔다.
+                internal_port = port.get("internal_port") or node_port
+                _main.app.logger.info(f"[NODEPORT] allocated {internal_port} -> {node_port}")
 
                 cur.execute("""
                     INSERT INTO nodeport_allocations
@@ -225,13 +228,13 @@ def allocate_nodeports(username, pod_name, node_name, ports):
                     username,
                     pod_name,
                     node_name,
-                    port["internal_port"],
+                    internal_port,
                     node_port,
                     port.get("usage_purpose", "custom")
                 ))
 
                 result_ports.append({
-                    "internal_port": port["internal_port"],
+                    "internal_port": internal_port,
                     "external_port": node_port,
                     "usage_purpose": port.get("usage_purpose", "custom")
                 })
@@ -324,20 +327,48 @@ def login_password_for_recreate(v1, ns, old_pod_name, user_info):
     return login_password_hash(user_info)
 
 
-def ensure_account_secret(v1, ns, pod_name, username, passwd_hash):
-    """Pod가 읽을 로그인 비밀번호 해시 Secret을 만든다(있으면 새 값으로 바꾼다). 해시가 비거나 형식이 다르면 만들지 않는다."""
+def ensure_account_secret(v1, ns, pod_name, username, passwd_hash, *, job_annotations=None):
+    """Create the Pod login Secret. An existing Secret is never replaced during admission."""
     body = client.V1Secret(
-        metadata=client.V1ObjectMeta(name=account_secret_name(pod_name), namespace=ns,
+        metadata=client.V1ObjectMeta(name=account_secret_name(pod_name), namespace=ns, annotations=job_annotations,
                                      labels={"app": "ailab-account", "ailab.dgu/pod": pod_name, "username": username}),
         type="Opaque",
         string_data={"USER_PW_HASH": checked_login_password_hash(passwd_hash)},
     )
     try:
-        v1.create_namespaced_secret(namespace=ns, body=body)
+        return v1.create_namespaced_secret(namespace=ns, body=body)
     except client.exceptions.ApiException as e:
-        if e.status != 409:
+        if e.status != 409 or job_annotations is None:
             raise
-        v1.replace_namespaced_secret(account_secret_name(pod_name), ns, body)
+        secret = v1.read_namespaced_secret(account_secret_name(pod_name), ns)
+        check_owned_secret(secret, pod_name, username, job_annotations)
+        return secret
+
+
+def check_owned_secret(secret, pod_name, username, annotations, pod_uid=None, expected_uid=None):
+    meta = secret.metadata
+    labels = meta.labels or {}
+    refs = meta.owner_references or []
+    if (not meta.uid or (expected_uid and meta.uid != expected_uid) or labels.get("app") != "ailab-account" or labels.get("username") != username
+            or labels.get("ailab.dgu/pod") != pod_name
+            or any((meta.annotations or {}).get(k) != v for k, v in annotations.items())
+            or (refs and not (len(refs) == 1 and refs[0].kind == "Pod"
+                              and refs[0].name == pod_name and refs[0].uid == pod_uid))):
+        pod_resume.hold("POD_SECRET_OWNERSHIP_CONFLICT", pod_name)
+
+
+def finish_owned_secret(v1, ns, ctx, pod):
+    """Recover the gap between create and ownerReference without replacing a password."""
+    name = account_secret_name(ctx["pod_name"])
+    secret = v1.read_namespaced_secret(name, ns)
+    check_owned_secret(secret, ctx["pod_name"], ctx["username"], pod_resume.annotations(ctx),
+                       pod.metadata.uid, ctx.get("created_secret_uid"))
+    if not secret.metadata.owner_references:
+        v1.patch_namespaced_secret(name, ns, {"metadata": {
+            "resourceVersion": secret.metadata.resource_version,
+            "ownerReferences": [{"apiVersion": "v1", "kind": "Pod", "name": ctx["pod_name"],
+                                 "uid": pod.metadata.uid, "blockOwnerDeletion": False}]}})
+
 
 
 def own_account_secret(v1, ns, pod_name, created_pod):
@@ -367,11 +398,8 @@ POD_FAILURE_LOG_LINES = 30
 POD_FAILURE_LOG_CHARS = 2000
 
 
-# 단계가 실패하면서 앞 단계의 자원까지 정리했을 때 재시도를 다시 시작할 단계.
-# Pod 쪽 정리는 포트 배정을 반환하므로 배정하는 단계부터, 계정 쪽 정리는 원장 계정을 지우므로
-# 계정 생성부터 다시 한다.
+# Pod 정리가 포트 배정을 반환하므로 재시도는 포트를 배정하는 단계부터 한다.
 POD_RESTART_STEP = "step_build_pod_spec"
-ACCOUNT_RESTART_STEP = "step_create_account"
 
 # 노드가 꺼지거나 끊기면 쿠버네티스는 5분 뒤 그 노드의 Pod를 지운다(기본 유예). 사용자 Pod는 한 노드에 묶여
 # 있고 스스로 다시 뜨지 않으므로 지워져도 얻는 것이 없고, 멈춘 컨테이너에 남은 변경분만 함께 사라져 같은
@@ -382,7 +410,9 @@ NODE_OUTAGE_TOLERATIONS = [
 ]
 
 
-def _cleanup_create_failure(pod_name, v1=None, delete_services=False):
+def _cleanup_create_failure(pod_name, v1=None, delete_services=False, node=None):
+    """node 는 Pod 를 만들려던 노드다. Pod 전용 NFS client 는 Pod 보다 먼저 만들어지므로(build_pod_spec) Pod 가
+    생기기 전에 실패해도 그 노드에 남아 있다 — 노드를 넘겨야 여기서 지운다."""
     ns = _main.app.config["NAMESPACE"]
     rollback = {
         "nodeportsReleased": False,
@@ -425,7 +455,83 @@ def _cleanup_create_failure(pod_name, v1=None, delete_services=False):
             _main.app.logger.warning("[CREATE POD] cleanup pod deletion failed", exc_info=True)
         delete_account_secret(v1, ns, pod_name)
 
+    if node and _main.pod_nfs_enabled():
+        # 컨테이너가 떠 있었다면 끝날 때까지 노드가 busy 로 답하므로 그동안 기다린다. 끝내 지우지 못해도
+        # 같은 Pod 이름으로 다시 만들 때 nfs-attach 가 남은 것을 그대로 쓰고, 다시 만들지 않으면 krb5-reconcile 이 지운다.
+        rollback["podNfs"] = _main.release_pod_nfs(node, pod_name)
+
     return rollback
+
+def cleanup_pod_step(ctx, v1=None, delete_services=False):
+    """Release named resources only after the exact Pod has gone."""
+    name, node = ctx["pod_name"], ctx["node"]
+    if ctx.get("_pod_job_id") is None:
+        return _main._cleanup_create_failure(name, v1, delete_services=delete_services, node=node)
+    ns = _main.app.config["NAMESPACE"]
+    v1 = pod_resume.client_for(ctx)
+    try:
+        pod = pod_resume.read_pod(ctx)
+        if pod is not None:
+            pod_resume.validate(ctx, pod, deleting=bool(ctx.get("pod_cleanup_error")))
+            if not ctx.get("created_pod_uid"):
+                pod_resume.hold("POD_CLEANUP_OWNERSHIP_UNCONFIRMED", name)
+        rows = pod_resume.allocation_rows(ctx)
+        if rows or not ctx.get("pod_cleanup_error"):
+            pod_resume.check_allocations(ctx, rows)
+        try:
+            secret = v1.read_namespaced_secret(account_secret_name(name), ns)
+        except client.exceptions.ApiException as exc:
+            if exc.status != 404:
+                raise
+            secret = None
+        if secret:
+            check_owned_secret(secret, name, ctx["username"], pod_resume.annotations(ctx),
+                               ctx.get("created_pod_uid"), ctx.get("created_secret_uid"))
+        log_tail = None
+        if pod:
+            try:
+                log_tail = v1.read_namespaced_pod_log(name, ns, tail_lines=POD_FAILURE_LOG_LINES)
+            except Exception:
+                pass
+            if not pod.metadata.deletion_timestamp:
+                v1.delete_namespaced_pod(name, ns, body=client.V1DeleteOptions(
+                    preconditions=client.V1Preconditions(uid=pod.metadata.uid)))
+            if pod_resume.read_pod(ctx) is not None:
+                _main.wait_for_pod_deleted(v1, name, ns)
+            if pod_resume.read_pod(ctx) is not None:
+                pod_resume.hold("POD_DELETE_UNCONFIRMED", name)
+        if secret:
+            try:
+                v1.delete_namespaced_secret(account_secret_name(name), ns, body=client.V1DeleteOptions(
+                    preconditions=client.V1Preconditions(uid=secret.metadata.uid)))
+            except client.exceptions.ApiException as exc:
+                if exc.status != 404:
+                    raise
+        # Services created by this path are Pod-owned. Kubernetes collects them by owner UID.
+        pod_resume.allocation_rows(ctx, release=True)
+        rollback = {"nodeportsReleased": True, "podDeleted": True, "servicesDeleted": False}
+        if _main.pod_nfs_enabled():
+            rollback["podNfs"] = _main.release_pod_nfs(node, name)
+        if log_tail:
+            rollback["podLogTail"] = log_tail.strip()[-POD_FAILURE_LOG_CHARS:]
+        return rollback
+    except _main._StepDegraded:
+        raise
+    except Exception as exc:
+        pod_resume.hold("POD_CLEANUP_UNCONFIRMED", exc)
+
+
+def finish_failed_pod(ctx, stage=None, code=None, detail=None, status=None):
+    """Checkpoint the terminal decision before deleting anything; a successor finishes it."""
+    if stage:
+        ctx["pod_cleanup_error"] = dict(stage=stage, code=code, detail=detail, status=status)
+    ctx["_checkpoint"]()
+    error = ctx["pod_cleanup_error"]
+    rollback = cleanup_pod_step(ctx, ctx.get("v1"))
+    raise _main.StepFailed(_main.infra_error(error["stage"], error["code"], error["detail"],
+                                              pod_name=ctx["pod_name"], rollback=rollback),
+                           error["status"], retry=False)
+
 
 def step_fetch_user_config(ctx):
     request_id, username = ctx["request_id"], ctx["username"]
@@ -468,7 +574,7 @@ def step_fetch_user_config(ctx):
             "USER_CONFIG_INVALID_RESPONSE",
             str(e),
             was_status=resp.status_code if resp is not None else None,
-        ), 502)
+        ), 502, retry=False)
 
     # WAS가 HTTP 200 + body {"status": 404} 형태로 유저 없음을 알리는 경우 처리
     if user_info.get("status") == 404 or resp.status_code == 404:
@@ -494,6 +600,23 @@ def step_fetch_user_config(ctx):
             f"WAS returned {resp.status_code} for user {username!r}",
             was_status=resp.status_code,
         ), 502)
+
+    # 오류 응답은 위에서 해당 오류 자체로 처리한다. 정상 응답은 cluster_id가 반드시 있고
+    # 요청을 보낸 Config Server의 canonical ID와 정확히 같아야 한다. 누락·불일치는
+    # 다시 요청해도 같은 계약 오류이므로 재시도/DEGRADED로 바꾸지 않고 즉시 실패한다.
+    response_cluster = user_info.get("cluster_id")
+    if response_cluster != _main.CLUSTER_ID:
+        detail = f"admin_be returned cluster_id={response_cluster!r}, expected {_main.CLUSTER_ID!r}"
+        _main.app.logger.error("[CREATE POD] invalid WAS cluster identity: %s", detail)
+        _main.log_operation(request_id=request_id, username=username,
+                      action=Action.FETCH_USER_CONFIG, phase=Phase.FAIL,
+                      error_code="USER_CONFIG_INVALID_RESPONSE", error_detail=detail)
+        raise _main.StepFailed(_main.infra_error(
+            "FETCH_USER_CONFIG",
+            "USER_CONFIG_INVALID_RESPONSE",
+            detail,
+            was_status=resp.status_code,
+        ), 502, retry=False)
 
     _fill_new_group_gids(ctx, user_info)
     _main.log_operation(request_id=request_id, username=username,
@@ -583,15 +706,30 @@ def step_prepare_pod(ctx):
             pod_name=pod_name,
         ), 500, cause=e)
 
-    # Prometheus 기반 노드 선택
-    gpu_nodes = user_info.get("gpu_nodes", [])
-    node_list = [
-        str(n["node_name"]).strip().lower()
-        for n in gpu_nodes
-        if n.get("node_name")
-    ]
+    # Prometheus 기반 노드 선택. gpu_nodes 키가 있는데 비었거나 전부 금지 노드라면
+    # 리소스 그룹이 빈 것이다. 그때 전체 클러스터로 폴백하면 그룹 경계를 우회하므로 실패한다.
+    gpu_nodes_present = "gpu_nodes" in user_info
+    gpu_nodes = user_info.get("gpu_nodes") if gpu_nodes_present else None
+    if gpu_nodes_present and not isinstance(gpu_nodes, list):
+        raise _main.StepFailed(_main.infra_error(
+            "SELECT_NODE", "GPU_NODES_INVALID", "gpu_nodes must be an array"
+        ), 422, retry=False)
+    node_list = []
+    for node in gpu_nodes or []:
+        name = _main.normalize_placement_node(node.get("node_name")) if isinstance(node, dict) else None
+        if name and _main.is_placement_node_allowed(name) and name not in node_list:
+            node_list.append(name)
 
-    # WAS가 gpu_nodes를 반환하지 않으면 k8s Ready 워커 노드 전체로 폴백
+    # LAB에서는 명시된 리소스 그룹이 비었거나 전부 제외 노드면 즉시 거절한다.
+    # FARM은 기존 계약대로 빈 gpu_nodes도 Ready worker 폴백을 유지한다.
+    if _main.CLUSTER_ID == "LAB" and gpu_nodes_present and not node_list:
+        raise _main.StepFailed(_main.infra_error(
+            "SELECT_NODE", "PLACEMENT_CANDIDATES_EMPTY",
+            "gpu_nodes contains no allowed placement node"
+        ), 422, retry=False)
+
+    # LAB의 구형 WAS 응답처럼 키 자체가 없을 때, 그리고 FARM의 기존 빈-list 계약에서
+    # Ready 워커 전체를 폴백으로 쓴다. 모든 폴백 결과에도 배치 제외 정책을 적용한다.
     if not node_list:
         _main.app.logger.warning("[CREATE POD] gpu_nodes missing from WAS — falling back to all ready worker nodes")
         try:
@@ -613,23 +751,73 @@ def step_prepare_pod(ctx):
                 str(e),
             ), 500, cause=e)
         node_list = [
-            n.metadata.name
+            _main.normalize_placement_node(n.metadata.name)
             for n in _all_nodes
             if all(c.status == "True" for c in n.status.conditions if c.type == "Ready")
             and not any(
                 "control-plane" in (t.key or "") and t.effect == "NoSchedule"
                 for t in (n.spec.taints or [])
             )
+            and _main.is_placement_node_allowed(n.metadata.name)
         ]
+
+    if not node_list:
+        raise _main.StepFailed(_main.infra_error(
+            "SELECT_NODE", "PLACEMENT_CANDIDATES_EMPTY",
+            "no allowed Ready worker node is available"
+        ), 422, retry=False)
 
     _main.app.logger.info(f"[CREATE POD] candidate nodes: {node_list}")
     ctx["node_list"] = node_list
+
+def _memory_request_for(user_info, node_name):
+    """그 노드에 만들 Pod 의 메모리 request. WAS 가 노드별 값을 안 주면(예전 응답) 기본값을 쓴다."""
+    key = (node_name or "").lower()
+    for node in (user_info or {}).get("gpu_nodes") or []:
+        if isinstance(node, dict) and (node.get("node_name") or "").lower() == key:
+            return node.get("memory_request") or _main.app.config["DEFAULT_MEM_REQUEST"]
+    return _main.app.config["DEFAULT_MEM_REQUEST"]
+
+
+def _keep_nodes_with_memory_room(ctx):
+    """메모리 request 가 들어갈 자리가 없는 노드를 후보에서 뺀다. 자리를 못 세면 후보를 그대로 둔다."""
+    from kubernetes.utils import parse_quantity
+
+    request_id, username, pod_name = ctx["request_id"], ctx["username"], ctx["pod_name"]
+    node_list = ctx["node_list"]
+    try:
+        room = _main.node_memory_room(node_list)
+    except Exception as e:
+        _main.app.logger.warning(f"[CREATE POD] node memory room check skipped: {e}")
+        return
+    need = {n: int(parse_quantity(_memory_request_for(ctx.get("user_info"), n))) for n in node_list}
+    fitting = [n for n in node_list if n not in room or room[n] >= need[n]]
+    _main.app.logger.info(
+        "[CREATE POD] memory room GiB: "
+        + ", ".join(f"{n}={room[n] / 2**30:.1f}/need {need[n] / 2**30:.0f}" for n in node_list if n in room)
+    )
+    if fitting:
+        ctx["node_list"] = fitting
+        return
+    detail = "no candidate node has room for the memory request: " + ", ".join(
+        f"{n} free={room[n] / 2**30:.1f}GiB need={need[n] / 2**30:.0f}GiB" for n in node_list if n in room
+    )
+    _main.set_pod_creation_status(request_id, "failed", "노드에 메모리 자리가 없음")
+    _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
+                  action=Action.SELECT_NODE, phase=Phase.FAIL,
+                  error_code="NODE_MEMORY_FULL", error_detail=detail)
+    raise _main.StepFailed(_main.infra_error(
+        "SELECT_NODE", "NODE_MEMORY_FULL", detail, pod_name=pod_name,
+    ), 422, retry=False)
+
 
 def step_select_node(ctx):
     request_id, username, pod_name = ctx["request_id"], ctx["username"], ctx["pod_name"]
     _main.set_pod_creation_status(request_id, "selecting_node", "GPU 노드 선택 중")
     _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                   action=Action.SELECT_NODE, phase=Phase.START)
+
+    _keep_nodes_with_memory_room(ctx)
 
     try:
         best_node = _main.select_best_node_from_prometheus(
@@ -649,6 +837,25 @@ def step_select_node(ctx):
             str(e),
             pod_name=pod_name,
         ), 500, cause=e)
+    try:
+        best_node = _main.require_placement_node(best_node)
+    except ValueError as e:
+        _main.set_pod_creation_status(request_id, "failed", "노드 선택 실패")
+        _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
+                      action=Action.SELECT_NODE, phase=Phase.FAIL,
+                      error_code="PLACEMENT_NODE_EXCLUDED", error_detail=str(e))
+        raise _main.StepFailed(_main.infra_error(
+            "SELECT_NODE", "PLACEMENT_NODE_EXCLUDED", str(e), pod_name=pod_name,
+        ), 422, retry=False)
+    if best_node not in ctx["node_list"]:
+        detail = f"selected node is not an approved candidate: {best_node!r}"
+        _main.set_pod_creation_status(request_id, "failed", "노드 선택 실패")
+        _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
+                      action=Action.SELECT_NODE, phase=Phase.FAIL,
+                      error_code="SELECTED_NODE_NOT_CANDIDATE", error_detail=detail)
+        raise _main.StepFailed(_main.infra_error(
+            "SELECT_NODE", "SELECTED_NODE_NOT_CANDIDATE", detail, pod_name=pod_name,
+        ), 422, retry=False)
     _main.app.logger.info(f"[CREATE POD] selected best node: {best_node}")
     _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                   node_name=best_node, action=Action.SELECT_NODE, phase=Phase.SUCCESS)
@@ -660,6 +867,10 @@ def step_build_pod_spec(ctx):
     best_node = ctx["node"]
     _main.app.logger.info("[CREATE POD] building pod spec")
     _main.set_pod_creation_status(request_id, "building_pod_spec", f"pod spec 생성 중 (node={best_node})")
+
+    if ctx.get("_pod_job_id") is not None:
+        if pod_resume.recover(ctx) or ctx.get("pod_spec"):
+            return
 
     try:
         if not best_node:
@@ -675,7 +886,10 @@ def step_build_pod_spec(ctx):
             image=ctx.get("committed_image"),
         )
     except _main.PodSpecBuildError as e:
-        _main.set_pod_creation_status(request_id, "failed", "pod spec 생성 실패")
+        # 승인 화면은 이 문구를 실패 원인으로 보여 준다. build_pod_spec 이 어느 단계에서 실패했는지 붙여 올렸으면
+        # (failed_stage) 그 문구를 쓴다.
+        _main.set_pod_creation_status(request_id, "failed",
+                                      getattr(e.__cause__, "failed_stage", None) or "pod spec 생성 실패")
         raise _main.StepFailed(_main.infra_error(
             "BUILD_POD_SPEC",
             "POD_SPEC_BUILD_FAILED",
@@ -710,6 +924,10 @@ def step_build_pod_spec(ctx):
 
     ctx["pod_spec"] = spec_wrapper["config"]["kubernetes"]["pod"]
     ctx["allocated_ports"] = allocated_ports
+    if ctx.get("_pod_job_id") is not None:
+        ctx["pod_admission_id"] = uuid.uuid4().hex
+        ctx["pod_spec"]["metadata"].setdefault("annotations", {}).update(pod_resume.annotations(ctx))
+        ctx["_checkpoint"]()  # Never send a Secret or Pod until this manifest is durable.
     _main.app.logger.info("[CREATE POD] pod spec built")
 
 def step_create_pod_k8s(ctx):
@@ -717,12 +935,29 @@ def step_create_pod_k8s(ctx):
     best_node = ctx["node"]
     ns = _main.app.config["NAMESPACE"]
 
+    # ctx나 직렬화된 Pod spec이 중간에서 바뀌어도 마지막 Kubernetes write 직전에 다시 막는다.
+    spec_node = ((ctx.get("pod_spec") or {}).get("spec") or {}).get("nodeName")
+    try:
+        selected_node = _main.require_placement_node(best_node)
+        spec_node = _main.require_placement_node(spec_node)
+        if selected_node != spec_node:
+            raise ValueError(
+                f"selected node {selected_node!r} differs from pod spec nodeName {spec_node!r}"
+            )
+    except ValueError as e:
+        _main.set_pod_creation_status(request_id, "failed", "배치 노드 검증 실패")
+        rollback = cleanup_pod_step(ctx)
+        raise _main.StepFailed(_main.infra_error(
+            "CREATE_POD", "PLACEMENT_NODE_EXCLUDED", str(e),
+            rollback=rollback, pod_name=pod_name,
+        ), 422, retry=False, restart_from=POD_RESTART_STEP)
+
     try:
         _main.load_k8s()
         v1 = client.CoreV1Api()
     except Exception as e:
         _main.app.logger.exception("[CREATE POD] k8s client setup failed")
-        rollback = _main._cleanup_create_failure(pod_name)
+        rollback = cleanup_pod_step(ctx)
         raise _main.StepFailed(_main.infra_error(
             "CREATE_POD",
             "K8S_CLIENT_SETUP_FAILED",
@@ -732,11 +967,30 @@ def step_create_pod_k8s(ctx):
         ), 500, restart_from=POD_RESTART_STEP)
     ctx["v1"] = v1
 
+    managed = ctx.get("_pod_job_id") is not None
+    if managed and pod_resume.recover(ctx):
+        return
+
+    secret = None
+    if managed:
+        try:
+            secret = v1.read_namespaced_secret(account_secret_name(pod_name), ns)
+        except client.exceptions.ApiException as exc:
+            if exc.status != 404:
+                raise
+            if ctx.get("created_secret_uid"):
+                pod_resume.hold("OWNED_SECRET_MISSING", pod_name)
+        if secret:
+            check_owned_secret(secret, pod_name, username, pod_resume.annotations(ctx),
+                               expected_uid=ctx.get("created_secret_uid"))
+        ctx["_checkpoint"]()  # do not send a create from an uncommitted in-memory checkpoint
     try:
-        passwd_hash = login_password_hash(ctx["user_info"])
+        passwd_hash = None if secret else login_password_hash(ctx["user_info"])
     except LoginPasswordMissing as e:
         _main.set_pod_creation_status(request_id, "failed", "로그인 비밀번호 없음")
-        rollback = _main._cleanup_create_failure(pod_name)
+        if managed:
+            finish_failed_pod(ctx, "CREATE_POD", "LOGIN_PASSWORD_MISSING", str(e), 422)
+        rollback = cleanup_pod_step(ctx)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="pod",
                       action=Action.CREATE_POD_K8S, phase=Phase.FAIL,
@@ -751,16 +1005,39 @@ def step_create_pod_k8s(ctx):
                   node_name=best_node, resource_type="pod",
                   action=Action.CREATE_POD_K8S, phase=Phase.START)
     try:
-        ensure_account_secret(v1, ns, pod_name, username, passwd_hash)
+        if secret is None:
+            secret = ensure_account_secret(v1, ns, pod_name, username, passwd_hash,
+                                           job_annotations=pod_resume.annotations(ctx) if managed else None)
+        if managed:
+            ctx["created_secret_uid"] = secret.metadata.uid
+            ctx["pod_spec"]["metadata"]["annotations"][pod_resume.SECRET_UID] = secret.metadata.uid
+            ctx["_checkpoint"]()
         created = v1.create_namespaced_pod(
             namespace=ns,
             body=ctx["pod_spec"]
         )
-        own_account_secret(v1, ns, pod_name, created)
+        if managed:
+            pod_resume.validate(ctx, created)
+            ctx["created_pod_uid"] = created.metadata.uid
+            finish_owned_secret(v1, ns, ctx, created)
+        else:
+            own_account_secret(v1, ns, pod_name, created)
+    except (_main._StepDegraded, LeaseLost):
+        raise
     except client.exceptions.ApiException as e:
+        if managed and pod_resume.recover(ctx):
+            return
+        if e.status == 409:
+            pod_resume.hold("POD_CREATE_CONFLICT", pod_name)
+        if managed and (not e.status or e.status >= 500 or e.status in (408, 429)):
+            raise _main.StepFailed(_main.infra_error("CREATE_POD", "POD_CREATE_FAILED",
+                                                     e.reason, pod_name=pod_name), 500, cause=e) from e
+
+        if managed:
+            finish_failed_pod(ctx, "CREATE_POD", "POD_CREATE_FAILED", e.reason, e.status)
         _main.app.logger.exception("[CREATE POD] pod creation failed")
         _main.set_pod_creation_status(request_id, "failed", "pod 생성 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1)
+        rollback = cleanup_pod_step(ctx, v1)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="pod",
                       action=Action.CREATE_POD_K8S, phase=Phase.FAIL,
@@ -774,9 +1051,13 @@ def step_create_pod_k8s(ctx):
             **_main.k8s_error_fields(e),
         ), 500, restart_from=POD_RESTART_STEP)
     except Exception as e:
+        if managed:
+            if pod_resume.recover(ctx):
+                return
+            raise   # transport or ownerReference result unknown; preserve all resources
         _main.app.logger.exception("[CREATE POD] pod creation failed")
         _main.set_pod_creation_status(request_id, "failed", "pod 생성 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1)
+        rollback = cleanup_pod_step(ctx, v1)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="pod",
                       action=Action.CREATE_POD_K8S, phase=_main._fail_phase(e),
@@ -831,6 +1112,8 @@ def step_wait_ready(ctx):
         last_progress_stage = "pulling_image"
         for i in range(max_wait):
             pod = v1.read_namespaced_pod(pod_name, ns)
+            if ctx.get("_pod_job_id") is not None:
+                pod_resume.validate(ctx, pod)
             if _main.is_pod_ready(pod):
                 _main.app.logger.info(f"[CREATE POD] pod ready after {i+1} seconds")
                 close_sub(Phase.SUCCESS)
@@ -863,7 +1146,9 @@ def step_wait_ready(ctx):
             close_sub(Phase.FAIL, "POD_READY_TIMEOUT")
             _main.app.logger.info(f"[CREATE POD] deleting failed pod: {pod_name}")
             _main.set_pod_creation_status(request_id, "failed", failure_reason.split(":", 1)[0])
-            rollback = _main._cleanup_create_failure(pod_name, v1)
+            if ctx.get("_pod_job_id") is not None:
+                finish_failed_pod(ctx, "WAIT_POD_READY", "POD_READY_TIMEOUT", failure_reason, 500)
+            rollback = cleanup_pod_step(ctx, v1)
             # 컨테이너가 남긴 마지막 출력을 이 단계 행에 함께 남긴다. 작업 단위 행에도 실리지만,
             # 단계별로 볼 때 먼저 보게 되는 것은 이 행이다.
             log_tail = rollback.get("podLogTail")
@@ -881,13 +1166,16 @@ def step_wait_ready(ctx):
                 rollback=rollback,
                 pod_name=pod_name,
             ), 500, retry=False)
-    except _main.StepFailed:
+    except (_main.StepFailed, _main._StepDegraded, LeaseLost):
         raise
     except client.exceptions.ApiException as e:
         close_sub(Phase.FAIL, "POD_READY_CHECK_FAILED")
         _main.app.logger.exception("[CREATE POD] pod ready check failed")
         _main.set_pod_creation_status(request_id, "failed", "pod ready 확인 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1)
+        if ctx.get("_pod_job_id") is not None:
+            raise _main.StepFailed(_main.infra_error("WAIT_POD_READY", "POD_READY_CHECK_FAILED", str(e),
+                                                     pod_name=pod_name), 500, cause=e) from e
+        rollback = cleanup_pod_step(ctx, v1)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="pod",
                       action=Action.WAIT_READY, phase=Phase.FAIL,
@@ -904,7 +1192,10 @@ def step_wait_ready(ctx):
         close_sub(Phase.FAIL, "POD_READY_CHECK_FAILED")
         _main.app.logger.exception("[CREATE POD] pod ready check failed")
         _main.set_pod_creation_status(request_id, "failed", "pod ready 확인 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1)
+        if ctx.get("_pod_job_id") is not None:
+            raise _main.StepFailed(_main.infra_error("WAIT_POD_READY", "POD_READY_CHECK_FAILED", str(e),
+                                                     pod_name=pod_name), 500, cause=e) from e
+        rollback = cleanup_pod_step(ctx, v1)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="pod",
                       action=Action.WAIT_READY, phase=_main._fail_phase(e),
@@ -935,13 +1226,22 @@ def step_create_services(ctx):
                   node_name=best_node, resource_type="service",
                   action=Action.CREATE_SERVICE, phase=Phase.START)
     try:
+        owned = {}
+        if ctx.get("_pod_job_id") is not None:
+            pod_resume.recover(ctx, required=True)
+            owned["owner_uid"] = ctx["created_pod_uid"]
         _main.create_nodeport_services(username, ns, pod_name, ctx["allocated_ports"],
                                        blocked=bool(ctx.get("access_blocked")),
-                                       decided_at=ctx.get("access_decided_at") or 0)
+                                       decided_at=ctx.get("access_decided_at") or 0, **owned)
+    except _main._StepDegraded:
+        raise
     except client.exceptions.ApiException as e:
         _main.app.logger.exception("[CREATE POD] service creation failed")
         _main.set_pod_creation_status(request_id, "failed", "서비스 생성 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1, delete_services=True)
+        if ctx.get("_pod_job_id") is not None:
+            raise _main.StepFailed(_main.infra_error("CREATE_NODEPORT_SERVICE", "NODEPORT_SERVICE_CREATE_FAILED",
+                                                     str(e), pod_name=pod_name), 500, cause=e) from e
+        rollback = cleanup_pod_step(ctx, v1, delete_services=True)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="service",
                       action=Action.CREATE_SERVICE, phase=Phase.FAIL,
@@ -957,7 +1257,10 @@ def step_create_services(ctx):
     except Exception as e:
         _main.app.logger.exception("[CREATE POD] service creation failed")
         _main.set_pod_creation_status(request_id, "failed", "서비스 생성 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1, delete_services=True)
+        if ctx.get("_pod_job_id") is not None:
+            raise _main.StepFailed(_main.infra_error("CREATE_NODEPORT_SERVICE", "NODEPORT_SERVICE_CREATE_FAILED",
+                                                     str(e), pod_name=pod_name), 500, cause=e) from e
+        rollback = cleanup_pod_step(ctx, v1, delete_services=True)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="service",
                       action=Action.CREATE_SERVICE, phase=_main._fail_phase(e),
@@ -1036,7 +1339,7 @@ def build_pod_spec(
         _main.app.logger.info(
             f"[POD SPEC] nodeName will use canonical {canonical!r} (was {target_node!r})"
         )
-    target_node = canonical
+    target_node = _main.require_placement_node(canonical)
 
     # image가 오면 그 노드에 구워 둔 이미지다(같은 노드 재생성). 노드에만 있으므로 내려받지 않게 한다.
     pull_policy = _main.node_image.PULL_POLICY if image else "IfNotPresent"
@@ -1080,8 +1383,13 @@ def build_pod_spec(
     _main.app.logger.debug(f"[POD SPEC] base ports={ports}")
 
     # WAS 추가 포트
-    additional_ports = user_info.get("additional_ports", [])
+    # 여유 포트는 신청 포트가 아니라 Pod를 만들 때마다 새로 받는다. 재생성 입력에 예전 여유 포트가 섞여 와도 버린다 —
+    # 옛 번호를 내부 포트로 이어받으면 새 외부 번호와 어긋난다.
+    additional_ports = [p for p in user_info.get("additional_ports", [])
+                        if p.get("usage_purpose") != _main.SPARE_PORT_PURPOSE]
     ports.extend(additional_ports)
+    ports.extend({"internal_port": None, "usage_purpose": _main.SPARE_PORT_PURPOSE}
+                 for _ in range(_main.SPARE_PORTS_PER_POD))
     _main.app.logger.info(f"[POD SPEC] final ports={ports}")
 
     # additional_ports에 novnc 포트가 포함돼 있으면 entrypoint.sh가 noVNC를 띄우도록 ENABLE_VNC 주입
@@ -1115,6 +1423,8 @@ def build_pod_spec(
         _main.app.logger.info(f"[POD SPEC] allocated_ports={allocated_ports}")
         cpu_limit = _main.app.config["DEFAULT_CPU_LIMIT"]
         memory_limit = _main.app.config["DEFAULT_MEM_LIMIT"]
+        # 노드 크기에 맞춘 보장량. 노드가 메모리 부족에 몰리면 kubelet 은 request 를 많이 넘긴 Pod 부터 내보낸다.
+        memory_request = _main.app.config["DEFAULT_MEM_REQUEST"]
         num_gpu = 0
         gpu_models = []
     
@@ -1123,11 +1433,12 @@ def build_pod_spec(
             if (node.get("node_name") or "").lower() == tn_key:
                 cpu_limit = node.get("cpu_limit", cpu_limit)
                 memory_limit = node.get("memory_limit", memory_limit)
+                memory_request = node.get("memory_request") or memory_request
                 num_gpu = node.get("num_gpu", 0)
                 gpu_models = node.get("gpu_models") or []
                 break
     
-        _main.app.logger.info(f"[POD SPEC] resources cpu={cpu_limit} mem={memory_limit} gpu={num_gpu}")
+        _main.app.logger.info(f"[POD SPEC] resources cpu={cpu_limit} mem={memory_limit} mem_request={memory_request} gpu={num_gpu}")
         visible_gpus = _resolve_visible_gpus(target_node, num_gpu, gpu_models)
 
         # GPU 디바이스는 개별 hostPath로 수동 마운트하지 않는다. 노드의 기본 컨테이너 런타임
@@ -1148,15 +1459,15 @@ def build_pod_spec(
         volume_mounts = [
             {"name": "nfs-home",    "mountPath": "/home",        "readOnly": False},
         ]
-        volumes = [
-            {
-                "name": "nfs-home",
-                # 노드마다 로컬 NFS 마운트 경로(/home/tako<N>/share/user)가 다르므로
-                # 항상 이 Pod가 뜰 target_node 기준으로 계산한다 (전 노드 공통 고정값이었던
-                # 예전 FARM_HOME_MOUNT_ROOT는 farm2 외 노드에서 FailedMount를 유발했다).
-                "hostPath": {"path": _main.resolve_farm_home_mount_root(target_node), "type": "Directory"},
-            },
-        ]
+        # 노드마다 로컬 NFS 마운트 경로(/home/tako<N>/share/user)가 다르므로
+        # 항상 이 Pod가 뜰 target_node 기준으로 계산한다 (전 노드 공통 고정값이었던
+        # 예전 FARM_HOME_MOUNT_ROOT는 farm2 외 노드에서 FailedMount를 유발했다).
+        # Pod 별 독립 NFS client 를 쓰면 아래 Kerberos 배포 뒤에 그 Pod 전용 마운트 경로로 바꾼다.
+        home_volume = {
+            "name": "nfs-home",
+            "hostPath": {"path": _main.resolve_home_mount_root(target_node), "type": "Directory"},
+        }
+        volumes = [home_volume]
 
         if _main.app.config["KRB5_REALM"]:
             # keytab은 컨테이너에 마운트하지 않는다 — farm 노드에만 배포하고 호스트가 갱신한 TGT만 공유한다.
@@ -1166,7 +1477,10 @@ def build_pod_spec(
                           node_name=target_node, resource_type="kerberos",
                           action=Action.DEPLOY_KRB5, phase=Phase.START)
             try:
-                _main._deploy_krb5_to_farm(username, uid, target_node)
+                if _main.CLUSTER_ID == "LAB" and (primary_gid != uid or _main._legacy_lab_id(uid)):
+                    _main._deploy_krb5_to_farm(username, uid, target_node, primary_gid)
+                else:
+                    _main._deploy_krb5_to_farm(username, uid, target_node)
             except Exception as e:
                 _main.log_operation(request_id=status_key, username=username, pod_name=pod_name,
                               node_name=target_node, resource_type="kerberos",
@@ -1176,6 +1490,32 @@ def build_pod_spec(
             _main.log_operation(request_id=status_key, username=username, pod_name=pod_name,
                           node_name=target_node, resource_type="kerberos",
                           action=Action.DEPLOY_KRB5, phase=Phase.SUCCESS)
+
+            if _main.pod_nfs_enabled():
+                # 노드가 이 Pod 전용 NFS client 로 NAS 를 마운트하고, Pod 는 그 마운트를 /home 으로 받는다. 위에서
+                # 배포한 사용자 티켓으로 마운트하므로 Kerberos 배포 뒤에 한다. 실패하면 예외가 아래 except 로 전달되어
+                # nodeport 롤백 + Pod 미생성으로 처리된다(노드 스크립트는 만들다 만 것을 스스로 되돌린다).
+                # 진행 단계 이름은 화면이 아는 것(deploying_krb5)을 그대로 쓰고 문구만 바꾼다.
+                _main.set_pod_creation_status(status_key, "deploying_krb5", f"홈 디렉터리 NFS 연결 중 (node={target_node})")
+                _main.log_operation(request_id=status_key, username=username, pod_name=pod_name,
+                              node_name=target_node, resource_type="pod_nfs",
+                              action=Action.ATTACH_POD_NFS, phase=Phase.START)
+                try:
+                    home_path = _main._attach_pod_nfs(username, uid, target_node, pod_name)
+                except Exception as e:
+                    _main.log_operation(request_id=status_key, username=username, pod_name=pod_name,
+                                  node_name=target_node, resource_type="pod_nfs",
+                                  action=Action.ATTACH_POD_NFS, phase=_main._fail_phase(e),
+                                  error_code="POD_NFS_ATTACH_FAILED", error_detail=str(e)[-1000:])
+                    # 승인 화면의 실패 원인이 "pod spec 생성 실패"로만 나오지 않게 한다(step_build_pod_spec 이 읽는다).
+                    e.failed_stage = "홈 디렉터리 NFS 연결 실패"
+                    raise
+                _main.log_operation(request_id=status_key, username=username, pod_name=pod_name,
+                              node_name=target_node, resource_type="pod_nfs",
+                              action=Action.ATTACH_POD_NFS, phase=Phase.SUCCESS)
+                # 경로가 없으면 컨테이너가 시작되지 않게 Directory 로 둔다(DirectoryOrCreate 면 kubelet 이 빈
+                # 디렉터리를 만들어 /home 으로 넘긴다).
+                home_volume["hostPath"] = {"path": home_path, "type": "Directory"}
 
             # rpc-gssd가 호스트에서 ccache를 읽을 수 있도록 Pod와 호스트가 /run/user/<uid> 공유
             volume_mounts.append({
@@ -1192,6 +1532,9 @@ def build_pod_spec(
 
         _main.app.logger.debug(f"[POD SPEC] volume_mounts={len(volume_mounts)} volumes={len(volumes)}")
     
+        expected_home_source = os.environ.get("DECS_EXPECTED_HOME_SOURCE") or (
+            f"{os.environ.get('NFS_SERVER', '')}:{os.environ.get('NFS_USER_SHARE_PATH', '')}"
+        )
         spec = {
                     "config": {
                         "backend": "kubernetes",
@@ -1246,6 +1589,8 @@ def build_pod_spec(
                                                     {"name": "USER", "value": username},
                                                     {"name": "USER_ID", "value": username},
                                                     {"name": "USER_GROUP", "value": primary_group_name},
+                                                    {"name": "DECS_HOME_BACKEND", "value": "nfs"},
+                                                    {"name": "DECS_EXPECTED_HOME_SOURCE", "value": expected_home_source},
                                                     {"name": "TARGET_UID", "value": str(uid)},
                                                     {"name": "TARGET_GID", "value": str(primary_gid)},
                                                     {"name": "UID", "value": str(uid)},
@@ -1293,7 +1638,7 @@ def build_pod_spec(
                                                 "resources": {
                                                     "requests": {
                                                         "cpu": _main.app.config["DEFAULT_CPU_REQUEST"],
-                                                        "memory": _main.app.config["DEFAULT_MEM_REQUEST"],
+                                                        "memory": memory_request,
                                                         "ephemeral-storage": _main.app.config["DEFAULT_EPHEMERAL_STORAGE_REQUEST"]
                                                     },
                                                     "limits": {
@@ -1378,10 +1723,21 @@ def _resolve_primary_group(username: str, gid_list: List[int]) -> tuple[int, str
 def _build_user_groups_env(
     username: str, primary_group_name: str, primary_gid: int, gid_list: List[int]
 ) -> str:
-    """DECS_SUPPLEMENTAL_GROUPS env var 값 생성: 'primary:gid,supp1:gid1,...' 형태."""
+    """DECS_SUPPLEMENTAL_GROUPS env var 값 생성: 'primary:gid,supp1:gid1,...' 형태.
+
+    LAB 은 admin_be 가 그룹을 보내지 않는다(그룹 기능은 FARM 전용). 대신 옛 LAB 공유 그룹(AD 에 있는
+    vlm_jua·medical_vla 같은 그룹)을 원장 group 파일에 멤버와 함께 적어 두면, 원장에서 이 사용자가 멤버로
+    적힌 그룹도 넣는다. NFS(sec=krb5) 권한은 이미 AD 그룹으로 판단되지만, Pod 안 /etc/group 에 없으면
+    id·ls·chgrp·newgrp 에서 그룹 이름을 쓸 수 없다."""
     entries = [f"{primary_group_name}:{primary_gid}"]
     seen = {primary_gid}
     g_lines = _main.read_group_lines()
+    gid_list = list(gid_list or [])
+    if _main.CLUSTER_ID == "LAB":
+        for line in g_lines:
+            rec = _main.parse_group_line(line)
+            if rec and isinstance(rec["gid"], int) and username in rec["members"] and rec["gid"] not in gid_list:
+                gid_list.append(rec["gid"])
     for gid in gid_list:
         if gid in seen:
             continue
@@ -1408,7 +1764,9 @@ def _rollback_user(name: str, primary_gid: Optional[int] = None) -> None:
     "primary group conflict"로 막히지 않게 한다(#210)."""
     with _main.ledger_lock():
         pw_lines = _main.read_passwd_lines()
-        _main.write_passwd_lines([l for l in pw_lines if (_main.parse_passwd_line(l) or {}).get("name") != name])
+        remaining = [l for l in pw_lines if (_main.parse_passwd_line(l) or {}).get("name") != name]
+        used_primary_gids = {u["gid"] for line in remaining if (u := _main.parse_passwd_line(line))}
+        _main.write_passwd_lines(remaining)
 
         sh_lines = _main.read_shadow_lines()
         _main.write_shadow_lines([l for l in sh_lines if (_main.parse_shadow_line(l) or {}).get("name") != name])
@@ -1423,7 +1781,7 @@ def _rollback_user(name: str, primary_gid: Optional[int] = None) -> None:
             if name in rec["members"]:
                 rec["members"] = [m for m in rec["members"] if m != name]
             personal = rec["name"] == name or (primary_gid is not None and rec["gid"] == primary_gid)
-            if personal and not rec["members"]:
+            if personal and not rec["members"] and rec["gid"] not in used_primary_gids and rec["gid"] < _main.SHARED_GID_MIN:
                 continue
             cleaned.append(_main.format_group_entry(rec))
         _main.write_group_lines(cleaned)
@@ -1432,7 +1790,8 @@ def _allocate_next_uid(lines, min_uid: int = 20000, issued_max: int = 0) -> int:
     """관리 유저(uid >= min_uid, home=/home/) 최댓값과 지금까지 발급한 최댓값(issued_max) 중 큰 쪽 + 1부터
     시작해 passwd 전체에서 사용 중이지 않은 uid를 반환한다. 원장에서 지워진 번호는 다시 주지 않는다.
     시스템 계정이 중간 번호를 점유해도 건너뛰므로 충돌이 없다."""
-    used_uids = {rec["uid"] for line in lines if (rec := _main.parse_passwd_line(line))}
+    used_uids = {number for line in lines if (rec := _main.parse_passwd_line(line))
+                 for number in (rec["uid"], rec["gid"])}
     managed_uids = {
         rec["uid"] for line in lines
         if (rec := _main.parse_passwd_line(line))
@@ -1461,6 +1820,38 @@ def _allocate_next_gid(lines, min_gid: int = 20000, issued_max: int = 0) -> int:
         candidate += 1
     return candidate
 
+def step_verify_legacy_identity(ctx):
+    """Verify the actual LAB RFC2307 identity and the non-symlink home before adding a ledger record."""
+    identity = ctx["legacy_identity"]
+    name = ctx["username"]
+    uid, gid, group = identity["uid"], identity["gid"], identity["group"]
+    if (_main.CLUSTER_ID != "LAB" or not _main._ad_enabled() or not ctx.get("home_must_exist")
+            or not all(_main._legacy_lab_id(i) for i in (uid, gid))):
+        raise _main.StepFailed(_main.infra_error("PROVISION", "LEGACY_IDENTITY_REQUIRED",
+                               "strict LAB existing-home preconditions required"), 409, retry=False)
+    if ctx.get("name") and (ctx.get("expected_uid"), ctx.get("expected_gid"), ctx.get("pg_name")) != (uid, gid, group):
+        raise _main.StepFailed(_main.infra_error("PROVISION", "EXISTING_IDENTITY_MISMATCH",
+                               "inconsistent ledger import request"), 409, retry=False)
+    if ctx.get("expected_identity"):
+        with _main.ledger_lock():
+            try:
+                ledger_uid = _main._adoptable_account_uid(name, uid, gid)
+            except ValueError as error:
+                raise _main.StepFailed(_main.infra_error("PROVISION", "EXISTING_IDENTITY_MISMATCH",
+                                       str(error)), 409, retry=False) from error
+            groups = [entry["name"] for line in _main.read_group_lines()
+                      if (entry := _main.parse_group_line(line)) and entry["gid"] == gid]
+        if ledger_uid != uid or groups != [group]:
+            raise _main.StepFailed(_main.infra_error("PROVISION", "EXISTING_IDENTITY_MISMATCH",
+                                   "local ledger group or user changed"), 409, retry=False)
+    if _main._farm_ad_ssh(f"verify-existing {name} {uid} {gid} {group}").strip() != "existing":
+        raise _main.StepFailed(_main.infra_error("PROVISION", "EXISTING_IDENTITY_MISMATCH",
+                               "existing AD identity not verified"), 409, retry=False)
+    if _main.user_home_owner_uid(name) != uid or _main.other_homes_owned_by(uid, name, require_complete=True):
+        raise _main.StepFailed(_main.infra_error("PROVISION", "HOME_OWNER_MISMATCH",
+                               "unique existing home owner required"), 409, retry=False)
+
+
 def _returning_owner_uid(ctx):
     """이 사람이 예전에 쓰던 uid 이고 NAS 홈이 지금도 그 uid 소유면 (그 번호, 같은 번호를 가진 다른 홈 이름들).
     아니면 (None, []).
@@ -1470,8 +1861,17 @@ def _returning_owner_uid(ctx):
     후보는 같은 작업의 앞선 시도가 받은 uid(되감기 재시도)와 admin_be 가 보낸 expected_uid 다.
     그 값만 믿지 않고 홈 소유자로 한 번 더 확인해, 기록이 틀려도 남의 홈을 넘겨받지 않게 한다.
     홈이 없으면 지킬 데이터가 없으므로 새 번호를 준다."""
-    candidates = [int(c) for c in (ctx.get("uid"), ctx.get("expected_uid")) if c is not None]
+    previous_uid = ctx.get("uid") if not ctx.get("new_home_only") or ctx.get("home_created") else None
+    candidates = [int(c) for c in (previous_uid, ctx.get("expected_uid")) if c is not None]
+    if ctx.get("expected_gid") is not None:
+        candidates = [ctx["expected_uid"]]
     if not candidates:
+        if ctx.get("home_must_exist"):
+            raise _main.StepFailed(_main.infra_error("CREATE_ACCOUNT", "EXPECTED_UID_REQUIRED",
+                                   "provide account.expected_uid when registering an existing home"), 400, retry=False)
+        if ctx.get("new_home_only") and _main.user_home_owner_uid(ctx["name"]) is not None:
+            raise _main.StepFailed(_main.infra_error("CREATE_ACCOUNT", "HOME_OWNER_MISMATCH",
+                                   "existing home requires verified previous ownership"), 409, retry=False)
         return None, []
     request_id, name = ctx["request_id"], ctx["name"]
     # 원장에 이미 있으면 계정 단계가 USER_ALREADY_EXISTS 로 바로 멈춘다 — NAS 장애가 그 원인을 가리지 않게 한다.
@@ -1480,6 +1880,11 @@ def _returning_owner_uid(ctx):
     try:
         owner = _main.user_home_owner_uid(name)
         uid = owner if owner in candidates else None
+        if uid is not None:
+            ctx["home_must_exist"] = True
+        if owner is None and not ctx.get("home_must_exist") and ctx.get("expected_gid") is not None:
+            uid = ctx["expected_uid"]
+            ctx["unclaimed_explicit_ids"] = True
         sharers = _main.other_homes_owned_by(uid, name) if uid is not None else []
     except Exception as e:
         _main.app.logger.exception("[ACCOUNTS] home owner lookup failed for user=%s", name)
@@ -1488,6 +1893,9 @@ def _returning_owner_uid(ctx):
                       error_code="NAS_SSH_FAILED", error_detail=str(e))
         raise _main.StepFailed(_main.infra_error(
             "CREATE_ACCOUNT", "NAS_SSH_FAILED", f"failed to look up home owner for {name}"), 500, cause=e)
+    if (ctx.get("home_must_exist") or ctx.get("expected_gid") is not None) and uid is None:
+        raise _main.StepFailed(_main.infra_error("CREATE_ACCOUNT", "HOME_OWNER_MISMATCH",
+                               f"existing home missing or UID mismatch for {name}"), 409, retry=False)
     return uid, sharers
 
 
@@ -1499,7 +1907,9 @@ def _reclaim_uid(ctx, uid, sharers, passwd_lines) -> int:
     request_id, name = ctx["request_id"], ctx["name"]
     own_groups = {name, ctx.get("pg_name") or name}
     conflict = None
-    if uid < _main.UID_MIN or (_main.UID_MAX is not None and uid > _main.UID_MAX):
+    legacy = (ctx.get("legacy_identity") or {}).get("uid") == uid and ctx.get("home_must_exist")
+    if not legacy and ((_main.CLUSTER_ID == "LAB" and _main._legacy_lab_id(uid)) or uid < _main.UID_MIN
+                       or (_main.UID_MAX is not None and uid > _main.UID_MAX)):
         conflict = f"uid {uid} is outside {_main.UID_MIN}~{_main.UID_MAX}"
     else:
         holder = next((r["name"] for l in passwd_lines
@@ -1522,18 +1932,6 @@ def _reclaim_uid(ctx, uid, sharers, passwd_lines) -> int:
     return uid
 
 
-def _delete_home_if_created(ctx, name):
-    """이 작업이 새로 만든 빈 홈만 지운다. 이미 있던 홈(돌아온 사용자·재사용 계정)은 사용자 데이터라
-    절대 지우지 않는다. 홈을 지우는 되돌림은 모두 이 함수를 거친다."""
-    if not ctx.get("home_created"):
-        return
-    try:
-        _main.delete_user_home_directory(name)
-        ctx["home_created"] = False
-    except Exception:
-        _main.app.logger.warning(f"[ACCOUNTS] 롤백 중 새 홈 삭제 실패(무시): {name}")
-
-
 def step_create_account(ctx):
     """passwd/group/shadow/sudoers까지가 계정 단계다. 비밀번호는 동기 호출이면 평문(plaintext_pw)을
     받아 여기서 해시하고, 제어기가 실행하는 작업이면 등록 때 만든 해시(passwd_hash)를 그대로 쓴다."""
@@ -1548,7 +1946,12 @@ def step_create_account(ctx):
     _main.log_operation(request_id=request_id, username=name, resource_type="account",
                   action=Action.CREATE_ACCOUNT, phase=Phase.START)
     # NAS 조회는 원장 잠금 밖에서 한다 — 잠금을 쥔 채 SSH 를 기다리면 다른 계정 작업이 모두 멈춘다.
+    if ctx.get("legacy_identity"):
+        step_verify_legacy_identity(ctx)
     returning_uid, uid_sharers = _returning_owner_uid(ctx)
+    if ctx.get("legacy_identity") and returning_uid != ctx["legacy_identity"]["uid"]:
+        raise _main.StepFailed(_main.infra_error("CREATE_ACCOUNT", "EXISTING_IDENTITY_MISMATCH",
+                               "legacy owner changed before ledger registration"), 409, retry=False)
     try:
         with _main.ledger_lock(), _main.LockedFile(_main.app.config["PASSWD_PATH"], "r+") as f:
             content = f.read()
@@ -1563,7 +1966,8 @@ def step_create_account(ctx):
             if returning_uid is not None:
                 uid = _reclaim_uid(ctx, returning_uid, uid_sharers, lines)
             else:
-                uid = _main._allocate_next_uid(lines, min_uid=_main.UID_MIN,
+                minimum = max(20000, _main.UID_MIN) if _main.CLUSTER_ID == "LAB" else _main.UID_MIN
+                uid = _main._allocate_next_uid(lines, min_uid=minimum,
                                                issued_max=_main.read_issued_id_max("uid"))
                 if _main.UID_MAX is not None and uid > _main.UID_MAX:
                     _main.log_operation(request_id=request_id, username=name, resource_type="account",
@@ -1575,8 +1979,25 @@ def step_create_account(ctx):
                         f"uid range {_main.UID_MIN}~{_main.UID_MAX} exhausted",
                     ), 500)
                 _main.app.logger.info(f"[ACCOUNTS] auto-assigned uid={uid} for user={name}")
-            gid = uid
-            _main.record_issued_id("uid", uid)
+            gid = ctx.get("expected_gid") or uid
+            if ctx.get("expected_gid") is not None:
+                if ctx.get("unclaimed_explicit_ids") and min(uid, gid) <= _main.read_issued_id_max("uid"):
+                    raise _main.StepFailed(_main.infra_error(
+                        "CREATE_ACCOUNT", "EXPECTED_UID_CONFLICT", "requested IDs have no home proof and may have been issued"),
+                        409, retry=False)
+                # Reserve the pair before any file or allocation watermark is changed. An existing
+                # group without its user has unknown ownership; never adopt it by number alone.
+                conflicting_user = any((u := _main.parse_passwd_line(line)) and
+                                       (u["gid"] in (uid, gid) or u["uid"] == gid) for line in lines)
+                conflicting_group = any((g := _main.parse_group_line(line)) and
+                                        (g["gid"] in (uid, gid) or g["name"] in (name, pg_name))
+                                        for line in _main.read_group_lines())
+                if conflicting_user or conflicting_group:
+                    raise _main.StepFailed(_main.infra_error(
+                        "CREATE_ACCOUNT", "EXPECTED_GID_CONFLICT", "requested private UID/GID or group name is in use"),
+                        409, retry=False)
+            if not ctx.get("legacy_identity"):
+                _main.record_issued_id("uid", max(uid, gid))
 
             # 쓰기 시작 표시(#210). 이 이름의 계정이 없음을 잠금 안에서 확인한 직후, 계정 파일에 쓰기 전에
             # 이 작업의 진행 기록에 남긴다. 이 단계 도중 제어기가 죽으면 이어받은 쪽이 이 표시로 "이 작업이
@@ -1727,11 +2148,21 @@ def step_create_home(ctx):
     _main.log_operation(request_id=request_id, username=name, resource_type="storage",
                   action=Action.CREATE_HOME, phase=Phase.START)
     try:
-        # 앞선 시도가 만든 홈이면 이번 시도엔 "이미 있음"으로 보이므로 한 번 만든 사실은 유지한다.
-        created = _main.create_user_home_directory(name, ctx["uid"], ctx["gid"])
-        ctx["home_created"] = created or bool(ctx.get("home_created"))
+        if ctx.get("home_must_exist"):
+            _main.create_user_home_directory(name, ctx["uid"], ctx["gid"], must_exist=True)
+            ctx["home_reused"] = True
+        else:
+            created = _main.create_user_home_directory(name, ctx["uid"], ctx["gid"])
+            if created is False and ctx.get("new_home_only") and not ctx.get("home_created"):
+                # Another creator or a lost success reply. Preserve the ledger and home for explicit verification.
+                raise _main.StepFailed(_main.infra_error("CREATE_HOME_DIRECTORY", "HOME_CREATION_UNCONFIRMED",
+                                       f"{name}: existing home has no confirmed creation receipt"), 409, retry=False)
+            if created:
+                ctx["home_created"] = True
+            ctx["home_reused"] = not created
+    except _main.StepFailed:
+        raise
     except Exception as e:
-        ctx["home_created"] = getattr(e, "home_created", False) or bool(ctx.get("home_created"))
         # 소유자 불일치는 NAS 장애가 아니라 사람이 uid 를 맞춰 줘야 하는 상황이다. 재시도해도
         # 같은 결과이므로 오류 코드를 갈라서, 감수자가 저널만 보고 원인을 알 수 있게 한다.
         mismatch = isinstance(e, _main.HomeOwnerMismatch)
@@ -1743,12 +2174,11 @@ def step_create_home(ctx):
         _main.log_operation(request_id=request_id, username=name, resource_type="storage",
                       action=Action.CREATE_HOME, phase=_main._fail_phase(e),
                       error_code=code, error_detail=str(e))
-        _main._rollback_user(name)
-        detail = str(e) if mismatch else f"failed to create home directory for {name}"
-        # 소유자 불일치는 사람이 uid를 맞춰야 풀린다 — 재시도는 같은 결과만 반복하고 DEGRADED로
-        # 넘어가면서 이 error_code를 가린다. retry=False로 한 번 만에 그대로 표면화한다.
+        if mismatch and not ctx.get("legacy_identity"):
+            _main._rollback_user(name)  # Only the account registered by the preceding create step.
+        detail = str(e) if mismatch else f"failed to prepare home directory for {name}"
         raise _main.StepFailed(_main.infra_error("CREATE_HOME_DIRECTORY", code, detail), 500,
-                                cause=e, retry=not mismatch, restart_from=ACCOUNT_RESTART_STEP)
+                               cause=e, retry=not mismatch)
     _main.log_operation(request_id=request_id, username=name, resource_type="storage",
                   action=Action.CREATE_HOME, phase=Phase.SUCCESS)
 
@@ -1761,23 +2191,18 @@ def step_create_krb5_principal(ctx):
     _main.log_operation(request_id=request_id, username=name, resource_type="kerberos",
                   action=Action.CREATE_KRB5_PRINCIPAL, phase=Phase.START)
     try:
-        _main._create_krb5_principal_and_secret(name, ctx["uid"], ctx["gid"])
+        options = {"legacy_group": ctx["legacy_identity"]["group"]} if ctx.get("legacy_identity") else {}
+        ctx["ad_principal_created"] = _main._create_krb5_principal_and_secret(
+            name, ctx["uid"], ctx["gid"], request_id=request_id, **options)
     except Exception as e:
-        _main.app.logger.exception("[ACCOUNTS] KRB5 principal creation failed for user=%s, rolling back", name)
+        _main.app.logger.exception("[ACCOUNTS] KRB5 principal preparation failed for user=%s", name)
         _main.log_operation(request_id=request_id, username=name, resource_type="kerberos",
                       action=Action.CREATE_KRB5_PRINCIPAL, phase=_main._fail_phase(e),
                       error_code="KDC_FAILED", error_detail=str(e))
-        _delete_home_if_created(ctx, name)
-        # _create_krb5_principal_and_secret는 AD principal 생성(①) 다음 k8s Secret
-        # 저장(②) 순으로 진행된다. ①만 성공하고 ②에서 실패해도 이 except는 그냥
-        # "실패"로 뭉뚱그려서 여기까지 오는데, 그러면 AD엔 이미 만들어진 principal이
-        # 그대로 남는다. 존재 여부와 무관하게 항상 삭제를 시도해 정리한다.
-        try:
-            _main._farm_ad_ssh(f"delete {name}")
-        except Exception:
-            _main.app.logger.warning(f"[ACCOUNTS] 롤백 중 AD principal 삭제 실패(무시): {name}")
-        _main._rollback_user(name)
-        raise _main.StepFailed(_main.infra_error("CREATE_KRB5_PRINCIPAL", "KDC_FAILED", f"failed to create Kerberos principal for {name}"), 500, cause=e, restart_from=ACCOUNT_RESTART_STEP)
+        # A lost AD or Secret reply does not prove that we own these resources.
+        # Keep the account and home and retry only the idempotent Kerberos step.
+        raise _main.StepFailed(_main.infra_error("CREATE_KRB5_PRINCIPAL", "KDC_FAILED",
+                               f"failed to prepare Kerberos principal for {name}"), 500, cause=e)
 
     # 여기서는 아직 어느 farm 노드에도 keytab을 배포하지 않았다(그건 pod 생성 시
     # build_pod_spec → _deploy_krb5_to_farm에서 함) — 그래서 지울 대상 node_name을

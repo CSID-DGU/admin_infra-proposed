@@ -34,6 +34,21 @@ jobs:
       - run: pip install -r config-server/requirements.txt pytest pyyaml
       - name: config-server
         run: python -m pytest -q config-server
+      - name: proposed-stack contract
+        run: |
+          bash -n ops/proposed-stack/stack-up.sh
+          bash -n ops/proposed-stack/stack-down.sh
+          python -m pytest -q ops/proposed-stack/tests
+      - name: FARM/LAB Config Server deployment boundary
+        run: |
+          bash -n ops/cluster-config/deploy.sh
+          python -m pytest -q ops/cluster-config/tests
+      - name: LAB monitoring contract
+        run: python -m pytest -q ops/lab-monitoring/tests
+      - name: Master monitoring federation contract
+        run: python -m pytest -q ops/master-monitoring/tests
+      - name: Master Admin chart contract
+        run: python -m pytest -q ops/master-admin/Chart/tests
       - name: harness
         working-directory: harness
         env:

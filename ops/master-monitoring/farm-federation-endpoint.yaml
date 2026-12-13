@@ -1,0 +1,46 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: farm-prometheus-master-federation
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: farm-prometheus-master-federation
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: prometheus
+    operator.prometheus.io/name: monitoring-kube-prometheus-prometheus
+  ports:
+    - name: http-web
+      protocol: TCP
+      port: 9090
+      targetPort: http-web
+      nodePort: 30084
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: farm-prometheus-master-federation
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: farm-prometheus-master-federation
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: prometheus
+      operator.prometheus.io/name: monitoring-kube-prometheus-prometheus
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ailab-operation
+        - ipBlock:
+            cidr: 192.168.2.199/32
+      ports:
+        - protocol: TCP
+          port: 9090
