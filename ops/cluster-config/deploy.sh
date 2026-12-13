@@ -594,6 +594,10 @@ validate_lab_effective_rbac() {
     validate_lab_can_i "$identity" yes cluster "$verb" nodes
     validate_lab_can_i "$identity" yes all-namespaces "$verb" services
   done
+  # node_memory_room(): 노드 메모리 자리를 세려고 모든 namespace 의 Pod 를 읽는다.
+  for verb in get list; do
+    validate_lab_can_i "$identity" yes all-namespaces "$verb" pods
+  done
 
   for resource in secrets configmaps; do
     for verb in get list watch create update patch delete deletecollection; do
