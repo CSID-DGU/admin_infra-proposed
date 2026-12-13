@@ -770,11 +770,54 @@ def step_prepare_pod(ctx):
     _main.app.logger.info(f"[CREATE POD] candidate nodes: {node_list}")
     ctx["node_list"] = node_list
 
+def _memory_request_for(user_info, node_name):
+    """그 노드에 만들 Pod 의 메모리 request. WAS 가 노드별 값을 안 주면(예전 응답) 기본값을 쓴다."""
+    key = (node_name or "").lower()
+    for node in (user_info or {}).get("gpu_nodes") or []:
+        if isinstance(node, dict) and (node.get("node_name") or "").lower() == key:
+            return node.get("memory_request") or _main.app.config["DEFAULT_MEM_REQUEST"]
+    return _main.app.config["DEFAULT_MEM_REQUEST"]
+
+
+def _keep_nodes_with_memory_room(ctx):
+    """메모리 request 가 들어갈 자리가 없는 노드를 후보에서 뺀다. 자리를 못 세면 후보를 그대로 둔다."""
+    from kubernetes.utils import parse_quantity
+
+    request_id, username, pod_name = ctx["request_id"], ctx["username"], ctx["pod_name"]
+    node_list = ctx["node_list"]
+    try:
+        room = _main.node_memory_room(node_list)
+    except Exception as e:
+        _main.app.logger.warning(f"[CREATE POD] node memory room check skipped: {e}")
+        return
+    need = {n: int(parse_quantity(_memory_request_for(ctx.get("user_info"), n))) for n in node_list}
+    fitting = [n for n in node_list if n not in room or room[n] >= need[n]]
+    _main.app.logger.info(
+        "[CREATE POD] memory room GiB: "
+        + ", ".join(f"{n}={room[n] / 2**30:.1f}/need {need[n] / 2**30:.0f}" for n in node_list if n in room)
+    )
+    if fitting:
+        ctx["node_list"] = fitting
+        return
+    detail = "no candidate node has room for the memory request: " + ", ".join(
+        f"{n} free={room[n] / 2**30:.1f}GiB need={need[n] / 2**30:.0f}GiB" for n in node_list if n in room
+    )
+    _main.set_pod_creation_status(request_id, "failed", "노드에 메모리 자리가 없음")
+    _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
+                  action=Action.SELECT_NODE, phase=Phase.FAIL,
+                  error_code="NODE_MEMORY_FULL", error_detail=detail)
+    raise _main.StepFailed(_main.infra_error(
+        "SELECT_NODE", "NODE_MEMORY_FULL", detail, pod_name=pod_name,
+    ), 422, retry=False)
+
+
 def step_select_node(ctx):
     request_id, username, pod_name = ctx["request_id"], ctx["username"], ctx["pod_name"]
     _main.set_pod_creation_status(request_id, "selecting_node", "GPU 노드 선택 중")
     _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                   action=Action.SELECT_NODE, phase=Phase.START)
+
+    _keep_nodes_with_memory_room(ctx)
 
     try:
         best_node = _main.select_best_node_from_prometheus(
@@ -1380,6 +1423,8 @@ def build_pod_spec(
         _main.app.logger.info(f"[POD SPEC] allocated_ports={allocated_ports}")
         cpu_limit = _main.app.config["DEFAULT_CPU_LIMIT"]
         memory_limit = _main.app.config["DEFAULT_MEM_LIMIT"]
+        # 노드 크기에 맞춘 보장량. 노드가 메모리 부족에 몰리면 kubelet 은 request 를 많이 넘긴 Pod 부터 내보낸다.
+        memory_request = _main.app.config["DEFAULT_MEM_REQUEST"]
         num_gpu = 0
         gpu_models = []
     
@@ -1388,11 +1433,12 @@ def build_pod_spec(
             if (node.get("node_name") or "").lower() == tn_key:
                 cpu_limit = node.get("cpu_limit", cpu_limit)
                 memory_limit = node.get("memory_limit", memory_limit)
+                memory_request = node.get("memory_request") or memory_request
                 num_gpu = node.get("num_gpu", 0)
                 gpu_models = node.get("gpu_models") or []
                 break
     
-        _main.app.logger.info(f"[POD SPEC] resources cpu={cpu_limit} mem={memory_limit} gpu={num_gpu}")
+        _main.app.logger.info(f"[POD SPEC] resources cpu={cpu_limit} mem={memory_limit} mem_request={memory_request} gpu={num_gpu}")
         visible_gpus = _resolve_visible_gpus(target_node, num_gpu, gpu_models)
 
         # GPU 디바이스는 개별 hostPath로 수동 마운트하지 않는다. 노드의 기본 컨테이너 런타임
@@ -1592,7 +1638,7 @@ def build_pod_spec(
                                                 "resources": {
                                                     "requests": {
                                                         "cpu": _main.app.config["DEFAULT_CPU_REQUEST"],
-                                                        "memory": _main.app.config["DEFAULT_MEM_REQUEST"],
+                                                        "memory": memory_request,
                                                         "ephemeral-storage": _main.app.config["DEFAULT_EPHEMERAL_STORAGE_REQUEST"]
                                                     },
                                                     "limits": {
