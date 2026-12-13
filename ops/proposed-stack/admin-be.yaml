@@ -39,6 +39,10 @@ spec:
             - secretRef:
                 name: admin-be-config
           env:
+            # 운영/실험 FARM 배포는 실제 요청을 처리하는 활성 인스턴스다. admin_be의 새 런타임
+            # 안전장치는 값을 생략하면 기동을 거절하므로, Master shadow와 혼동되지 않게 명시한다.
+            - name: PROVI_RUNTIME_MODE
+              value: ACTIVE
             - name: SPRING_DATASOURCE_HIKARI_INITIALIZATION_FAIL_TIMEOUT
               value: "-1"
           # 운영과 같은 설정 파일(admin-prod-config 복사본). Spring Boot는 ./config/를 jar 안 설정보다 우선한다.
@@ -46,10 +50,16 @@ spec:
             - name: app-config
               mountPath: /app/config
               readOnly: true
+          # 뜨는 동안에는 2초마다 확인해 포트가 열리는 즉시 넘어간다(최대 320초 — 예전 준비 확인이 기다리던 만큼).
+          # 고정 지연(20초)을 두면 7초 만에 떠도 20초를 기다린다.
+          startupProbe:
+            tcpSocket:
+              port: 8080
+            periodSeconds: 2
+            failureThreshold: 160
           readinessProbe:
             tcpSocket:
               port: 8080
-            initialDelaySeconds: 20
             periodSeconds: 5
             failureThreshold: 60
           # readiness보다 한참 느긋하게 잡는다 — 뜨는 중에 liveness가 먼저 죽이면 안 된다.
@@ -63,8 +73,10 @@ spec:
             requests:
               cpu: 250m
               memory: 512Mi
+              ephemeral-storage: 1Gi
+            # CPU 한도는 두지 않는다. JVM 기동은 CPU를 몰아 쓰는데 1코어로 묶으면 배포마다 기동만 25초가 걸린다.
+            # 평소 몫은 requests로 보장되고, 메모리만 한도로 막는다.
             limits:
-              cpu: "1"
               memory: 1Gi
       volumes:
         - name: app-config
@@ -148,6 +160,8 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+    # 운영에서만 Alertmanager Slack 중계를 받는다(설치 스크립트가 채운다, 실험 스택은 빈 줄).
+__API_INGRESS__
 ---
 # 운영 이미지 안에는 운영 DB·config-server·Slack·메일 주소가 들어 있다. 덮어쓰기에서 하나라도 빠지면
 # 실험 admin_be가 운영에 닿을 수 있으므로, 같은 네임스페이스와 DNS 외의 모든 나가는 연결을 막는다.

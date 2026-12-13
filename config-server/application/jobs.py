@@ -13,7 +13,7 @@ from requests.exceptions import ReadTimeout
 from adapters import fault_injection, job_control
 from adapters.job_control import LeaseLost
 from adapters.operation_log import Action, Phase, current_job_id, current_attempt, current_step
-from lifecycle_steps import verify
+from lifecycle_steps import pod_resume, verify
 
 class _MainProxy:
     """main 속성의 늦은 바인딩. jobs를 먼저 import해도 순환이 성립하지 않도록
@@ -44,6 +44,9 @@ def _observe_account_created(ctx):
 
 def _observe_krb5_principal(ctx):
     """principal 단계의 마지막 효과인 keytab Secret 존재 여부로 판정한다."""
+    if ctx.get("legacy_identity"):
+        # A Secret from a previous import does not prove this export verified the current AD identity.
+        return False
     _main.load_k8s()
     try:
         client.CoreV1Api().read_namespaced_secret(
@@ -55,6 +58,8 @@ def _observe_krb5_principal(ctx):
         raise
 
 def _observe_pod_created(ctx):
+    if ctx.get("_pod_job_id") is not None:
+        return pod_resume.recover(ctx)
     _main.load_k8s()
     try:
         client.CoreV1Api().read_namespaced_pod(ctx["pod_name"], _main.app.config["NAMESPACE"])
@@ -74,28 +79,30 @@ RERUN_SAFE = {
     "step_fetch_user_config", "step_prepare_pod", "step_select_node", "step_build_pod_spec",
     "step_create_home", "step_wait_ready", "step_create_services",
     "step_delete_services", "step_release_nodeports", "step_delete_pod_k8s", "step_remove_node_image",
-    "step_cleanup_pod_node_krb5", "step_check_account_revocable",
+    "step_detach_pod_nfs", "step_cleanup_pod_node_krb5", "step_check_account_revocable",
     "step_delete_account", "step_remove_krb5",
     "step_migrate_select_target", "step_migrate_inherit_password", "step_migrate_commit_image",
     "step_migrate_cleanup_old",
-    "step_add_user_groups", "step_sync_ad_groups", "step_await_ad_replication",
-    "step_change_login_password",
-    "step_group_create", "step_group_add_member", "step_group_remove_member",
+    "step_add_user_groups", "step_sync_ad_groups", "step_await_ad_replication", "step_await_nas_groups",
+    "step_change_login_password", "step_delete_expired_home", "step_restore_missing_home",
+    "step_group_create", "step_group_add_member", "step_group_remove_member", "step_resolve_new_groups",
+    "step_change_ports", "step_set_account_access",
 }
 
 PRE_STEP = {
-    "step_build_pod_spec": lambda ctx: ctx.get("pod_name") and _main.release_nodeports(ctx["pod_name"]),
-    "step_create_services": lambda ctx: _main.delete_nodeport_services(ctx["pod_name"], _main.app.config["NAMESPACE"]),
+    "step_build_pod_spec": lambda ctx: ctx.get("_pod_job_id") is None and ctx.get("pod_name") and _main.release_nodeports(ctx["pod_name"]),
+    "step_create_services": lambda ctx: ctx.get("_pod_job_id") is None and _main.delete_nodeport_services(ctx["pod_name"], _main.app.config["NAMESPACE"]),
 }
 
-ALWAYS_RERUN = {"step_fetch_user_config", "step_migrate_inherit_password"}
+# step_resolve_new_groups: 새 공유 그룹에 정한 gid 는 이어하기 컨텍스트에 남지 않는다 — 매번 원장에서 다시 읽는다.
+ALWAYS_RERUN = {"step_verify_legacy_identity", "step_fetch_user_config", "step_migrate_inherit_password", "step_resolve_new_groups"}
 
 DEFER_DONE = {"step_build_pod_spec": "step_create_pod_k8s"}
 
 SAVED_CTX_KEYS = ("uid", "gid", "pod_name", "node", "allocated_ports", "pod_node_name",
                   "verify_ports", "verify_node", "home_created", "account_write_started",
                   "old_pod_name", "from_node", "skipped", "skip_reason", "old_pod_cleanup", "committed_image",
-                  "committed_image_node")
+                  "committed_image_node", "pod_nfs_node", "pod_spec", "pod_admission_id", "created_pod_uid", "created_secret_uid", "pod_cleanup_error")
 
 def _saved_ctx(ctx):
     return {k: ctx[k] for k in SAVED_CTX_KEYS if k in ctx}
@@ -164,7 +171,11 @@ def _judge_interrupted_account(ctx):
                 _main.app.logger.warning(
                     f"[JOB] 쓰기 시작 표시 uid {marker}와 다른 uid {entry['uid']}의 계정 {name} — 다른 신청이 만든 계정, 건드리지 않음")
                 return False
+            if ctx.get("expected_gid") is not None and entry["gid"] != ctx["expected_gid"]:
+                raise _StepDegraded("step_create_account", "EXISTING_IDENTITY_MISMATCH", "primary GID changed", unknowable=True)
             missing = _account_missing_parts(ctx, entry)
+            if missing and ctx.get("legacy_identity"):
+                raise _StepDegraded("step_create_account", "INCOMPLETE_LEGACY_LEDGER", "manual verification required", unknowable=True)
             if missing:
                 # 이 작업이 쓰다 만 계정이다. 치우고 처음부터 다시 쓴다. 앞선 시도의 uid를 후보로 두어, 그 번호의
                 # 홈이 이미 있으면 계정 단계가 같은 번호를 되돌려 준다(_returning_owner_uid).
@@ -229,7 +240,7 @@ def _execute_step(step, ctx, kind, request_id, username):
             if (x4 := fault_injection.armed(username, name, "X4", "response_loss")) and fault_injection.mark_fired(x4["id"]):
                 raise RuntimeError("fault X4 response_loss") from ReadTimeout("fault X4 response_loss")  # 효과는 적용, 응답만 유실
             return
-        except LeaseLost:
+        except (_StepDegraded, LeaseLost):
             raise  # 단계 안의 체크포인트가 소유권을 잃었다 — 재시도하지 않고 새 소유자에게 넘긴다
         except Exception as e:
             err = e
@@ -254,6 +265,8 @@ def _execute_step(step, ctx, kind, request_id, username):
                     if observer(ctx):
                         _main.app.logger.info(f"[JOB] {name} 결과 불명이었지만 효과 확인됨 — 성공으로 진행")
                         return
+                except _StepDegraded:
+                    raise
                 except Exception as oe:
                     raise _StepDegraded(name, "OBSERVE_FAILED", oe, unknowable=True) from err
             elif name not in _main.RERUN_SAFE and name not in verify.RERUN_SAFE_STEPS:
@@ -272,12 +285,14 @@ def _execute_step(step, ctx, kind, request_id, username):
             time.sleep(_main.RETRY_DELAY_SEC)
 
 JOB_ACTIONS = {"provision": Action.PROVISION, "revoke": Action.REVOKE, "migrate": Action.MIGRATE,
-               "password": Action.CHANGE_PASSWORD, "group": Action.CHANGE_GROUP}
+               "password": Action.CHANGE_PASSWORD, "group": Action.CHANGE_GROUP, "home": Action.PURGE_HOME,
+               "port": Action.CHANGE_PORT, "access": Action.CHANGE_ACCESS}
 
-# 작업 기록의 request_id 칸은 컨테이너 신청 번호다. 다른 번호(비밀번호 재설정 신청 번호, 그룹 작업 번호)로
+# 작업 기록의 request_id 칸은 컨테이너 신청 번호다. 다른 번호(비밀번호 재설정 신청 번호, 그룹 작업 번호, 홈 정리 번호, 포트 작업 번호, 접속 작업 번호)로
 # 등록하는 작업은 접두어를 붙여, 같은 숫자의 컨테이너 신청 기록과 섞이지 않게 한다 — 신청 번호만으로 기록을
 # 읽는 조회가 있다.
-JOB_KEY_PREFIX = {"password": "password-reset-", "group": "group-op-"}
+JOB_KEY_PREFIX = {"password": "password-reset-", "group": "group-op-", "home": "home-cleanup-",
+                  "port": "port-change-", "access": "access-op-"}
 
 
 def job_key(kind, request_id):
@@ -290,6 +305,12 @@ _JOB_KIND = {action.value: kind for kind, action in JOB_ACTIONS.items()}
 def _job_steps(kind, job):
     if kind == "password":
         return list(_main.PASSWORD_CHANGE_STEPS)
+    if kind == "home":
+        return list(_main.HOME_DELETE_STEPS)
+    if kind == "port":
+        return list(_main.PORT_CHANGE_STEPS)
+    if kind == "access":
+        return list(_main.ACCESS_CHANGE_STEPS)
     if kind == "group":
         return list(_main.GROUP_STEPS[job["op"]])
     if kind == "migrate":
@@ -302,11 +323,23 @@ def _job_steps(kind, job):
     if kind == "provision":
         if job.get("account"):
             steps = _main.ACCOUNT_CREATE_STEPS + _main.POD_CREATE_STEPS
+            supp_groups = job["account"].get("supp_groups") or []
         elif job.get("supp_groups_only"):
             # 기존 계정 재사용 시 그룹만 추가
-            steps = _main.SUPP_GROUPS_ONLY_STEPS + _main.POD_CREATE_STEPS
+            steps = _main.SUPP_GROUPS_ONLY_STEPS + [_main.step_restore_missing_home] + _main.POD_CREATE_STEPS
+            supp_groups = job["supp_groups_only"]
         else:
-            steps = _main.POD_CREATE_STEPS
+            # 기존 계정이라도 홈은 보존 기간이 지나 지워졌을 수 있다 — 컨테이너를 만들기 전에 확인한다.
+            steps = [_main.step_restore_missing_home] + _main.POD_CREATE_STEPS
+            supp_groups = []
+        if any(sg.get("gid") is None for sg in supp_groups):
+            # gid 없이 온 새 공유 그룹이 있다 — 뒤의 단계가 모두 gid 를 쓰므로 맨 앞에서 정한다.
+            steps = [_main.step_resolve_new_groups] + steps
+        if job.get("adopted_gid") is not None:
+            # Verify the reused ledger identity and its home before any group changes.
+            steps = [_main.step_restore_missing_home] + [step for step in steps if step is not _main.step_restore_missing_home]
+        if job.get("legacy_identity"):
+            steps = [_main.step_verify_legacy_identity] + steps
         if _main.VERIFY_MODE == "full":
             # 다섯 시험을 모두 통과해야 작업 SUCCESS 행이 남는다 — 통과 전엔 완료로 기록되지 않는다.
             steps = steps + verify.VERIFY_ACCESS_STEPS
@@ -326,13 +359,32 @@ def _job_ctx(kind, request_id, job):
     ctx = {"request_id": request_id, "username": job["username"]}
     if kind == "password":
         ctx["passwd_hash"] = job["passwd_hash"]
+    if kind == "home":
+        ctx["expected_uid"] = job["expected_uid"]
+    if kind == "port":
+        ctx.update(pod_name=job["pod_name"], wanted_ports=job["ports"])
+    if kind == "access":
+        ctx["blocked"] = bool(job["blocked"])
+        ctx["decided_at"] = int(job.get("decided_at") or 0)
+    if kind in ("migrate", "port"):
+        # 접속이 차단된 계정의 작업이다 — 이 작업이 만드는 Service 도 막힌 채로 만든다.
+        ctx["access_blocked"] = bool(job.get("access_blocked"))
+        ctx["access_decided_at"] = int(job.get("decided_at") or 0)
     if kind == "group":
         ctx.update(group_name=job.get("name"), group_requested_gid=job.get("gid"),
                    group_members=job.get("members") or [], group_names=job.get("groups") or [])
     if kind == "provision":
+        if job.get("legacy_identity"):
+            ctx["legacy_identity"] = job["legacy_identity"]
+        if job.get("adopted_gid") is not None:
+            ctx["expected_identity"] = (job["adopted_uid"], job["adopted_gid"])
+        if job.get("home_must_exist"):
+            ctx["home_must_exist"] = True
         ctx["config_by_request"] = True
         if job.get("account"):
             ctx.update(name=job["username"], **job["account"])
+            if job.get("new_home_only"):
+                ctx["new_home_only"] = True
         elif job.get("supp_groups_only"):
             # 기존 계정 재사용 시 그룹만 추가하는 경우
             ctx["supp_groups"] = job["supp_groups_only"]
@@ -343,7 +395,8 @@ def _job_ctx(kind, request_id, job):
         # 새 Pod 이름은 Pod 준비 단계가 정한다. 기존 Pod는 old_pod_name으로 따로 둔다.
         ctx.update(config_by_request=True, old_pod_name=job.get("pod_name"), nodes=job["nodes"],
                    min_ratio=job.get("min_improvement_ratio", 0.2), force=bool(job.get("force")),
-                   recreate=bool(job.get("recreate")), keep_changes=bool(job.get("keep_changes")))
+                   recreate=bool(job.get("recreate")), keep_changes=bool(job.get("keep_changes")),
+                   image=job.get("image"))
     return ctx
 
 def find_unfinished_jobs(limit=100):
@@ -400,6 +453,7 @@ def _finish_job(kind, request_id, username, phase, error_code=None, error_detail
                 _main.set_pod_creation_status(request_id, "failed", error_code or "작업 실패")
         except Exception:
             _main.app.logger.warning("[JOB] pod status update failed", exc_info=True)
+    result = None
     if phase == Phase.SUCCESS:
         if kind == "provision" and (ctx.get("uid") is None or ctx.get("gid") is None):
             # 계정을 재사용한 작업도 원장의 UID 를 실어 준다 — admin_be 가 계정 기록이 빠진 사용자를
@@ -420,16 +474,26 @@ def _finish_job(kind, request_id, username, phase, error_code=None, error_detail
             "pod_name": ctx.get("pod_name"), "node": ctx.get("node"),
             "ports": ctx.get("allocated_ports") or [],
         }
+        if kind == "provision":
+            # 이 작업의 보조 그룹과 그 gid. admin_be 는 gid 없이 보낸 새 그룹의 gid 를 이 값으로 채운다 — 빠지면
+            # 승인을 확정하지 않는다.
+            result["groups"] = [{"name": sg["name"], "gid": int(sg["gid"])}
+                                for sg in ctx.get("supp_groups") or [] if sg.get("gid") is not None]
         if kind == "password":
             result = {"secrets": ctx.get("password_secrets") or [], "pods": ctx.get("password_pods") or {}}
         if kind == "group":
             result = {"gid": ctx.get("group_gid"), "pods": ctx.get("group_pods") or {}}
+        if kind == "home":
+            # deleted 가 false 면 지울 홈이 이미 없었다는 뜻이다.
+            result = {"deleted": bool(ctx.get("home_deleted")), "size_bytes": ctx.get("home_size_bytes")}
+        if kind == "access":
+            result = {"blocked": bool(ctx.get("blocked")), "services": ctx.get("access_services") or 0}
         if kind == "migrate":
             skipped = bool(ctx.get("skipped"))
             result.update(status="skipped" if skipped else "migrated", reason=ctx.get("skip_reason"),
                           from_node=ctx.get("from_node"), to_node=None if skipped else ctx.get("node"),
                           old_pod_name=ctx.get("old_pod_name"), old_pod_cleanup=ctx.get("old_pod_cleanup"),
-                          changes_kept=bool(ctx.get("committed_image")))
+                          changes_kept=bool(ctx.get("committed_image")), image=None if skipped else ctx.get("image"))
             if skipped:
                 result.update(pod_name=None, node=None, ports=[])
         _main.save_job_result(JOB_ACTIONS[kind].value, request_id, result)
@@ -441,7 +505,9 @@ def _finish_job(kind, request_id, username, phase, error_code=None, error_detail
             except Exception:
                 _main.app.logger.warning("[JOB] pod status update failed", exc_info=True)
     _record_job_result(kind, request_id, username, {
-        "phase": phase.value, "error_code": error_code, "error_detail": error_detail,
+        "phase": phase.value, "error_code": error_code, "error_detail": error_detail, "resources": result if kind == "provision" else None,
+        "approval_token": ctx.get("approval_token"),
+        "approval_retry_safe": phase == Phase.FAIL and bool(ctx.get("approval_retry_safe")),
         "pod_name": ctx.get("pod_name"), "node_name": ctx.get("node") or ctx.get("pod_node_name"),
     })
 
@@ -450,20 +516,32 @@ def _record_job_result(kind, request_id, username, result):
     남겨 다음 바퀴에 결과 행만 다시 기록한다. 입력부터 지우면 제어기가 그 작업을 입력 없는 작업으로 보고
     실패로 기록해, 실제로 성공한 작업이 실패로 남는다."""
     action = JOB_ACTIONS[kind]
+    terminal = {}
+    if kind == "provision" and result.get("resources") is not None:
+        terminal["result"] = result["resources"]
+    if result.get("approval_retry_safe"):
+        terminal["approval_retry_safe"] = True
     try:
         _main.log_operation(request_id=request_id, username=username, action=action,
                       pod_name=result.get("pod_name"), node_name=result.get("node_name"),
                       phase=Phase(result["phase"]), error_code=result.get("error_code"),
-                      error_detail=result.get("error_detail"), raise_errors=True)
+                      error_detail=result.get("error_detail"), raise_errors=True,
+                      target_state=json.dumps(terminal, ensure_ascii=False) if terminal else None)
     except Exception:
         _main.app.logger.exception(f"[JOB] result row write failed, will retry: {kind} request_id={request_id}")
         try:
-            _main.mark_job_done(action.value, request_id, result)
+            if result.get("approval_token"):
+                _main.update_approval_input(action.value, request_id, result["approval_token"], "done", result)
+            else:
+                _main.mark_job_done(action.value, request_id, result)
         except Exception:
             _main.app.logger.exception("[JOB] job result save failed")
         return
     try:
-        _main.delete_job_input(action.value, request_id)
+        if result.get("approval_token"):
+            _main.update_approval_input(action.value, request_id, result["approval_token"], "delete")
+        else:
+            _main.delete_job_input(action.value, request_id)
     except Exception:
         _main.app.logger.warning("[JOB] job input delete failed", exc_info=True)
 
@@ -474,11 +552,18 @@ def _compensate_provision(kind, job, ctx, done):
     홈은 지우지 않는다(이전 회수에서 보존된 같은 이름의 홈일 수 있다). 결과는 작업 결과 행에 함께 남긴다."""
     if kind != "provision" or "step_create_krb5_principal" not in done:
         return None
+    if job.get("legacy_identity"):
+        return "preserved_existing_account"
     comp = {"request_id": ctx["request_id"], "username": job["username"],
             "node_name": ctx.get("node"), "pod_name": ctx.get("pod_name")}
     try:
         for step in (_main.step_check_account_revocable, _main.step_delete_account, _main.step_remove_krb5):
             try:
+                if step is _main.step_delete_account and (
+                    ctx.get("home_reused") is not False or
+                    (_main.app.config.get("KRB5_REALM") and ctx.get("ad_principal_created") is not True)
+                ):
+                    return "held:IDENTITY_ORIGIN_UNCONFIRMED"
                 step(comp)
             except _main.StepFailed as e:
                 # 원장에 계정이 이미 없으면 되돌릴 목표에 도달한 것이다. 멈추면 뒤의 Kerberos 정리가 빠진다.
@@ -552,16 +637,33 @@ def _run_job(kind, request_id, username, job_id=None):
                     "job input not found in Redis")
         _release_lease(job_id)
         return
+    approval_token = (stored.get("job") or {}).get("approval_token")
+    if approval_token and job_id is not None:
+        try:
+            matches = _main.is_open_approval(job_id, approval_token)
+        except Exception:
+            _main.app.logger.exception("[JOB] cannot verify approval generation")
+            _release_lease(job_id)
+            return
+        if not matches:
+            _release_lease(job_id)
+            return
     if stored.get("state") == "done":
         # 지난번에 끝났지만 결과 행 기록이 실패한 작업 — 단계는 다시 돌리지 않고 결과 행만 기록한다.
         _record_job_result(kind, request_id, username, stored["result"])
         _release_lease(job_id)
         return
-    _main.mark_job_running(action.value, request_id)
+    if approval_token:
+        if not _main.update_approval_input(action.value, request_id, approval_token, "running"):
+            _release_lease(job_id)
+            return
+    else:
+        _main.mark_job_running(action.value, request_id)
 
     job = stored["job"]
     ctx = _job_ctx(kind, request_id, job)
     ctx.update(saved)
+    ctx["approval_token"] = job.get("approval_token")
     done = list(done)
     if done and _is_baseline():
         _interrupt_baseline_job(kind, request_id, username, job, ctx, done)
@@ -576,6 +678,7 @@ def _run_job(kind, request_id, username, job_id=None):
         def _checkpoint():
             job_control.record_step(job_id, done, _saved_ctx(ctx), timeouts=job_control.CHECKPOINT_DB_TIMEOUTS)
         ctx["_checkpoint"] = _checkpoint
+        ctx["_pod_job_id"] = job_id
     if done:
         _main.app.logger.info(f"[JOB] resume {kind} request_id={request_id} after {done[-1]}")
     else:
@@ -585,6 +688,9 @@ def _run_job(kind, request_id, username, job_id=None):
     rewinds = 0
     i = 0
     try:
+        if ctx.get("pod_cleanup_error"):
+            from lifecycle_steps.provision import finish_failed_pod
+            finish_failed_pod(ctx)
         while i < len(steps):
             step = steps[i]
             i += 1
@@ -598,6 +704,12 @@ def _run_job(kind, request_id, username, job_id=None):
                     _execute_step(step, ctx, kind, request_id, username)
                     continue
                 partner = _main.DEFER_DONE.get(name)
+                if partner == "step_create_pod_k8s" and ctx.get("_pod_job_id") is not None:
+                    # The manifest and its ports are durably recorded before admission. Restoring them
+                    # also restores the API client omitted from saved_ctx when create is already done.
+                    if partner in done or ctx.get("pod_spec"):
+                        pod_resume.recover(ctx, required=partner in done)
+                        continue
                 if (partner in done) if partner else (name in done):
                     continue
                 # 완료 기록이 없는 단계라도 중단된 시도가 효과를 이미 남겼을 수 있다(#210). 판정할 수 있는
@@ -613,6 +725,9 @@ def _run_job(kind, request_id, username, job_id=None):
                 if rewinds >= _main.STEP_MAX_ATTEMPTS - 1:
                     raise _StepDegraded(rw.step_name, "RETRIES_EXHAUSTED", rw.err, unknowable=False) from rw.err
                 rewinds += 1
+                if rw.restart_from == "step_build_pod_spec":
+                    for key in ("pod_spec", "pod_admission_id", "created_pod_uid", "created_secret_uid", "allocated_ports"):
+                        ctx.pop(key, None)
                 i = names.index(rw.restart_from)
                 dropped = set(names[i:])
                 done = [d for d in done if d not in dropped]
@@ -636,6 +751,8 @@ def _run_job(kind, request_id, username, job_id=None):
         _main.app.logger.warning(f"[JOB] lease lost {kind} request_id={request_id} — 새 소유자가 이어간다")
         return
     except _StepDegraded as e:
+        ctx["approval_retry_safe"] = (bool(job.get("approval_identity")) and not e.unknowable and not done and
+                                      not ctx.get("account_write_started") and e.step_name == "step_verify_legacy_identity")
         cause = e.cause
         body = cause.body if isinstance(cause, _main.StepFailed) else {"error": str(cause)}
         # 판정 불능·재시도 소진 — 자원을 임의로 되돌리지 않고 근거를 남겨 관리자에게 넘긴다.
@@ -647,6 +764,8 @@ def _run_job(kind, request_id, username, job_id=None):
         return
     except _main.StepFailed as e:
         code = e.body.get("error") if isinstance(e.body, dict) else None
+        ctx["approval_retry_safe"] = (bool(job.get("approval_identity")) and not e.unknown and not done and
+                                      not ctx.get("account_write_started") and name == "step_verify_legacy_identity")
         detail = {"error": e.body, "compensation": _compensate_provision(kind, job, ctx, done)}
         if e.unknown:
             detail["unknown"] = True

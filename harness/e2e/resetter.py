@@ -24,7 +24,7 @@ def e2e_group_name(stack_prefix):
 
 
 def admin_email(run_id):
-    return f"e2e{safe(run_id)}-admin@example.com".lower()
+    return f"e2e{safe(run_id)}-admin@e2e.local".lower()
 
 
 class Resetter:
@@ -152,12 +152,14 @@ class Resetter:
     def _delete_rows(self):
         users = f"SELECT user_id FROM users WHERE ubuntu_username LIKE '{self.prefix}%' OR email = '{self.admin_email}'"
         reqs = f"SELECT request_id FROM requests WHERE user_id IN ({users})"
-        # 비밀번호 재설정 신청은 users를 가리킨다. 이 표가 생기기 전의 admin_be가 떠 있는 스택에서도 돌 수 있게
+        # 비밀번호 변경 요청은 change_request(종류 PASSWORD, 대상 신청 없음)와 그 요청을 가리키는
+        # password_reset_requests 두 곳에 있다. 이 표가 생기기 전의 admin_be가 떠 있는 스택에서도 돌 수 있게
         # 표가 있을 때만 지운다.
         has_resets = self.cluster.sql("SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() "
                                       "AND table_name = 'password_reset_requests';")
-        resets = (f"DELETE FROM password_reset_requests WHERE user_id IN (SELECT * FROM ({users}) t) "
-                  f"OR reviewed_by IN (SELECT * FROM ({users}) t);\n") if has_resets else ""
+        resets = (f"DELETE FROM password_reset_requests WHERE user_id IN (SELECT * FROM ({users}) t);\n"
+                  f"DELETE FROM change_request WHERE request_id IS NULL "
+                  f"AND requested_by IN (SELECT * FROM ({users}) t);\n") if has_resets else ""
         # 그룹 작업은 users·change_request·groups 를 가리킨다. E2E 공용 그룹은 admin_be 기록만 지운다 — 인프라의
         # 그룹(AD·원장·팀 디렉터리)은 지울 수단이 없어 남기고, 다음 실행의 생성 작업이 그대로 이어받는다.
         # 다른 실행의 사용자가 아직 속해 있으면 그 실행이 쓰는 중이므로 그룹 행은 두고 간다.
@@ -165,6 +167,14 @@ class Resetter:
                                          "AND table_name = 'group_operations';")
         group_ops = (f"DELETE FROM group_operations WHERE user_id IN (SELECT * FROM ({users}) t) "
                      f"OR requested_by IN (SELECT * FROM ({users}) t);\n") if has_group_ops else ""
+        # 홈 정리 기록은 users 를 가리킨다. 보존 기간을 줄여 홈 삭제까지 돌린 실행에서만 생긴다.
+        has_cleanups = self.cluster.sql("SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() "
+                                        "AND table_name = 'home_cleanups';")
+        cleanups = f"DELETE FROM home_cleanups WHERE user_id IN (SELECT * FROM ({users}) t);\n" if has_cleanups else ""
+        # 서버별 리눅스 계정 표(V23)는 users 를 가리킨다. 이 표가 없는 옛 admin_be 스택에서도 돌 수 있게 있을 때만 지운다.
+        has_accounts = self.cluster.sql("SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() "
+                                        "AND table_name = 'ubuntu_accounts';")
+        accounts = f"DELETE FROM ubuntu_accounts WHERE user_id IN (SELECT * FROM ({users}) t);\n" if has_accounts else ""
         e2e_group = f"SELECT group_id FROM `groups` WHERE group_name = '{safe(self.group_name)}'"
         group = (f"DELETE FROM `groups` WHERE group_name = '{safe(self.group_name)}' "
                  f"AND NOT EXISTS (SELECT 1 FROM user_groups WHERE group_id IN (SELECT * FROM ({e2e_group}) t)) "
@@ -175,6 +185,8 @@ class Resetter:
             "START TRANSACTION;\n"
             f"{resets}"
             f"{group_ops}"
+            f"{cleanups}"
+            f"{accounts}"
             f"DELETE FROM pod_external_ports WHERE request_id IN (SELECT * FROM ({reqs}) t);\n"
             f"DELETE FROM port_requests WHERE request_id IN (SELECT * FROM ({reqs}) t);\n"
             f"DELETE FROM change_request WHERE request_id IN (SELECT * FROM ({reqs}) t);\n"

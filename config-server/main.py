@@ -1,10 +1,12 @@
-from flask import Flask, request, jsonify, Blueprint
+from flask import Flask, request, jsonify, Blueprint, g
+from uuid import uuid4
 import fcntl
 import re
 import time
 from typing import List, Optional
-from kubernetes import client, config as k8s_config, watch
+from kubernetes import client, watch
 import pymysql
+from redis.exceptions import RedisError
 import os
 import requests
 import urllib3
@@ -15,6 +17,84 @@ from flasgger import Swagger
 from dotenv import load_dotenv
 load_dotenv()
 
+_CLUSTER_ID_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def _resolve_cluster_id(env=None):
+    """배포 대상 클러스터를 식별한다. 묵시적 FARM 기본값은 두 릴리스를 섞을 수 있어 허용하지 않는다."""
+    env = os.environ if env is None else env
+    configured_id = (env.get("CLUSTER_ID") or "").strip()
+    if not configured_id:
+        raise SystemExit("CLUSTER_ID is required")
+    if not _CLUSTER_ID_PATTERN.fullmatch(configured_id):
+        raise SystemExit(f"CLUSTER_ID must be a lowercase DNS label, got {configured_id!r}")
+    if configured_id not in ("farm", "lab"):
+        raise SystemExit(f"CLUSTER_ID must be farm or lab, got {configured_id!r}")
+    # Helm value와 Kubernetes label은 farm/lab 소문자로 유지한다. Admin BE의
+    # ResourceGroup.serverName 및 내부 API 계약은 FARM/LAB 대문자를 정본으로 쓰므로,
+    # 프로세스가 헤더와 JSON에 노출하는 런타임 식별자만 여기서 정규화한다.
+    return configured_id.upper()
+
+
+def _env_with_farm_fallback(name: str, legacy_name: str, default: str = "") -> str:
+    """새 INFRA_* 이름을 우선하고 FARM 런타임에서만 기존 FARM_* 이름을 읽는다."""
+    value = os.getenv(name)
+    if value:
+        return value
+    if CLUSTER_ID == "FARM":
+        return os.getenv(legacy_name, default)
+    return default
+
+
+CLUSTER_ID = _resolve_cluster_id()
+
+_PLACEMENT_NODE_PATTERN = re.compile(
+    r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$"
+)
+def _resolve_excluded_placement_nodes(env=None, cluster_id=None):
+    """새 Pod를 놓을 수 없는 노드를 기동 시점에 고정한다.
+
+    노드 이름은 비밀값이 아니므로 Helm의 ``phase7b.excludedNodes``가 유일한 정본이다.
+    저장공간·Docker 정리가 끝난 노드를 다시 편입할 때 코드를 되돌리지 않고 관련 Helm values만 바꿀 수 있다.
+    중복과 잘못된 이름은 설정 오타로 보고 기동 전에 거절한다.
+    """
+    env = os.environ if env is None else env
+    # cluster_id 인자는 설정 parser 단위 테스트와 호출 계약을 명시하는 데 쓴다. 실제 제외 목록은
+    # cluster별 Helm release가 주입하므로 여기서 특정 LAB 노드를 코드에 하드코딩하지 않는다.
+    cluster_id = CLUSTER_ID if cluster_id is None else str(cluster_id).strip().upper()
+    if cluster_id not in {"FARM", "LAB"}:
+        raise SystemExit(f"unsupported cluster_id for placement exclusions: {cluster_id!r}")
+    raw = env.get("EXCLUDED_PLACEMENT_NODES", "")
+    values = [value.strip().lower() for value in raw.split(",") if value.strip()]
+    if len(values) != len(set(values)):
+        raise SystemExit("EXCLUDED_PLACEMENT_NODES contains duplicate node names")
+    invalid = [value for value in values if not _PLACEMENT_NODE_PATTERN.fullmatch(value)]
+    if invalid:
+        raise SystemExit(f"EXCLUDED_PLACEMENT_NODES contains invalid node names: {invalid!r}")
+    return frozenset(values)
+
+
+EXCLUDED_PLACEMENT_NODES = _resolve_excluded_placement_nodes()
+
+
+def normalize_placement_node(node_name):
+    node_name = str(node_name or "").strip().lower()
+    return node_name if node_name and _PLACEMENT_NODE_PATTERN.fullmatch(node_name) else None
+
+
+def is_placement_node_allowed(node_name):
+    node_name = normalize_placement_node(node_name)
+    return node_name is not None and node_name not in EXCLUDED_PLACEMENT_NODES
+
+
+def require_placement_node(node_name):
+    node_name = normalize_placement_node(node_name)
+    if node_name is None:
+        raise ValueError(f"invalid kubernetes placement node: {node_name!r}")
+    if node_name in EXCLUDED_PLACEMENT_NODES:
+        raise ValueError(f"kubernetes placement node is excluded: {node_name}")
+    return node_name
+
 import base64
 import hmac
 import json
@@ -24,7 +104,8 @@ from datetime import datetime
 from error import infra_error, k8s_error_fields
 from request_models import (validate_body, check_values, swagger_definitions, ProvisionRequest, RevokeRequest,
                             DeletePodRequest, MigrateRequest, GroupJobRequest,
-                            PasswordChangeRequest, SHA512_CRYPT_RE)
+                            PasswordChangeRequest, HomeDeleteRequest, PortChangeRequest, AccessChangeRequest,
+                            SHA512_CRYPT_RE)
 from adapters.pod_status import (
     set_pod_creation_status, get_pod_creation_status,
     save_job_input, load_job_input, mark_job_running, mark_job_done, delete_job_input,
@@ -43,7 +124,8 @@ from utils import (
     get_existing_pod, generate_pod_name, delete_pod_util,
     LockedFile, ledger_lock, get_node_gpu_score,
     read_issued_id_max, record_issued_id,
-    ensure_etc_layout, ensure_sudoers_file,
+    ensure_etc_layout, ensure_sudoers_file, replace_file_atomically,
+    ssh_host_key_check_disabled,
     read_passwd_lines, write_passwd_lines,
     read_group_lines, write_group_lines,
     read_shadow_lines, write_shadow_lines,
@@ -52,24 +134,33 @@ from utils import (
     parse_shadow_line, format_shadow_entry,
     create_user_home_directory,
     user_home_owner_uid,
+    home_root_is_reachable,
     other_homes_owned_by,
     delete_user_home_directory,
+    user_home_size_bytes,
     HomeOwnerMismatch,
-    create_team_directory,
-    TeamDirGroupMismatch,
     sync_running_pod_groups,
     remove_running_pod_groups,
     sync_running_pod_password,
     update_account_secrets,
     select_best_node_from_prometheus,
+    node_memory_room,
     list_node_gpus,
     normalize_gpu_model,
     resolve_k8s_node_name,
-    resolve_farm_home_mount_root,
+    resolve_home_mount_root,
+    resolve_kubernetes_client as _resolve_kubernetes_client,
+    load_k8s,
     load_user_image,
     commit_and_save_user_image,
     create_nodeport_services,
     delete_nodeport_services,
+    nas_shared_gids_for_users,
+)
+
+KUBERNETES_CLIENT_MODE, KUBECONFIG_PATH = _resolve_kubernetes_client()
+KUBERNETES_CLIENT_VALIDATE_AT_STARTUP = (
+    os.getenv("KUBERNETES_CLIENT_VALIDATE_AT_STARTUP", "").strip().lower() == "true"
 )
 
 app = Flask(__name__)
@@ -79,7 +170,16 @@ from flask.logging import default_handler  # noqa: E402
 app.logger.removeHandler(default_handler)
 handler = logging.StreamHandler(sys.stdout)
 handler.setLevel(logging.DEBUG)
-formatter = logging.Formatter("[%(asctime)s] %(levelname)s in %(module)s: %(message)s")
+
+
+class _ClusterLogFilter(logging.Filter):
+    def filter(self, record):
+        record.cluster_id = CLUSTER_ID
+        return True
+
+
+handler.addFilter(_ClusterLogFilter())
+formatter = logging.Formatter("[%(asctime)s] %(levelname)s cluster=%(cluster_id)s in %(module)s: %(message)s")
 handler.setFormatter(formatter)
 app.logger.addHandler(handler)
 app.logger.setLevel(logging.DEBUG)
@@ -103,6 +203,35 @@ SHARED_GID_MAX = int(os.getenv("SHARED_GID_MAX", "0")) or None
 # 사용자 Pod NodePort 대역 — 클러스터 전체에서 공유되므로 스택끼리 같은 순간 같은 포트를 고르지 않게 나눈다.
 NODEPORT_MIN = int(os.getenv("NODEPORT_MIN", "30000"))
 NODEPORT_MAX = int(os.getenv("NODEPORT_MAX", "32767"))
+# 대역 안이지만 사용자 Pod에 주지 않는 포트(쉼표 구분). LAB은 공인 9000번대를 노드로 그대로 넘기므로 노드가 이미 쓰는
+# 9099·9100·9400처럼 호스트·모니터링 포트와 같은 번호를 피한다.
+NODEPORT_RESERVED = frozenset(int(p) for p in os.getenv("NODEPORT_RESERVED", "").replace(" ", "").split(",") if p)
+# Pod마다 SSH·Jupyter·신청 포트 외에 더 여는 여유 포트 수. 여유 포트는 컨테이너 안 번호가 외부 번호와 같아서
+# 사용자가 안에서 그 번호로 서비스를 열면 그대로 밖에서 닿는다. 안내 메일에는 적지 않는다(usage_purpose "spare").
+SPARE_PORTS_PER_POD = int(os.getenv("SPARE_PORTS_PER_POD", "0"))
+# 노드별 대역 "lab1=9000-9099,lab2=9100-9199". LAB 방화벽은 공인 포트를 노드마다 100개씩 그 노드로 넘기므로
+# Pod가 놓인 노드의 대역에서 주어야 그 노드만 살아 있으면 접속된다. 적지 않은 노드는 NODEPORT_MIN~MAX를 쓴다.
+
+
+def _parse_nodeport_ranges(raw):
+    ranges = {}
+    for item in (raw or "").replace(" ", "").split(","):
+        if not item:
+            continue
+        node, span = item.split("=", 1)
+        lo, hi = (int(x) for x in span.split("-", 1))
+        if lo > hi:
+            raise ValueError(f"NODEPORT_NODE_RANGES: {item} has min > max")
+        ranges[node.lower()] = (lo, hi)
+    return ranges
+
+
+NODEPORT_NODE_RANGES = _parse_nodeport_ranges(os.getenv("NODEPORT_NODE_RANGES", ""))
+
+
+def nodeport_range_for(node_name):
+    return NODEPORT_NODE_RANGES.get((node_name or "").lower(), (NODEPORT_MIN, NODEPORT_MAX))
+SPARE_PORT_PURPOSE = "spare"
 # 실행 방식(baseline | noprobe | full). 세 방식은 같은 제어기·같은 단계 함수를 쓰고 이 값 하나로만 갈린다.
 # baseline: 재시도·결과 확인·이어하기 없이 운영과 같은 뒷정리 후 종료 / noprobe: 복구 기능 /
 # full: noprobe + 실제 접근 시험. 이름은 RUN_MODE 가 정본이고 VERIFY_MODE 는 기존 배포 호환용 별칭이다.
@@ -119,6 +248,51 @@ def _resolve_run_mode(env=None):
 
 
 VERIFY_MODE = _resolve_run_mode()
+
+
+def _resolve_api_read_only(env=None):
+    """API 쓰기 차단은 명시적인 true/false만 받는다.
+
+    오타를 false로 접으면 LAB 부트스트랩 배포가 쓰기 API를 열 수 있으므로 프로세스를
+    시작하지 않는다. 값이 없을 때 false인 것은 기존 FARM 런타임 호환을 위한 기본값이다.
+    """
+    env = os.environ if env is None else env
+    raw = (env.get("CONFIG_API_READ_ONLY") or "false").strip().lower()
+    if raw not in ("true", "false"):
+        raise SystemExit(f"CONFIG_API_READ_ONLY must be true or false, got {raw!r}")
+    return raw == "true"
+
+
+API_READ_ONLY = _resolve_api_read_only()
+
+
+def _resolve_api_maintenance(env=None):
+    """FARM controlled deployment의 임시 쓰기 차단도 엄격한 boolean만 받는다."""
+    env = os.environ if env is None else env
+    raw = (env.get("CONFIG_API_MAINTENANCE") or "false").strip().lower()
+    if raw not in ("true", "false"):
+        raise SystemExit(f"CONFIG_API_MAINTENANCE must be true or false, got {raw!r}")
+    return raw == "true"
+
+
+API_MAINTENANCE = _resolve_api_maintenance()
+
+
+def _resolve_api_canary_only(env=None):
+    """Phase 7-B에서 명시적인 canary header 하나만 쓰기를 열도록 한다."""
+    env = os.environ if env is None else env
+    raw = (env.get("CONFIG_API_CANARY_ONLY") or "false").strip().lower()
+    if raw not in ("true", "false"):
+        raise SystemExit(f"CONFIG_API_CANARY_ONLY must be true or false, got {raw!r}")
+    enabled = raw == "true"
+    token = env.get("CONFIG_API_CANARY_TOKEN", "")
+    if enabled and not token:
+        raise SystemExit("CONFIG_API_CANARY_TOKEN is required when CONFIG_API_CANARY_ONLY=true")
+    return enabled
+
+
+API_CANARY_ONLY = _resolve_api_canary_only()
+API_CANARY_TOKEN = os.getenv("CONFIG_API_CANARY_TOKEN", "")
 # 실험 스택은 AD·Kerberos, NAS 홈, farm keytab을 운영과 같이 쓰고 이것들은 이름으로 식별된다.
 # 접두어를 주면 그 접두어로 시작하지 않는 이름은 받지 않아, 운영 계정을 덮어쓰거나 지우지 못하게 한다.
 # 비워 두면(운영) 제한 없음.
@@ -126,19 +300,23 @@ ACCOUNT_PREFIX = os.getenv("ACCOUNT_PREFIX", "")
 
 
 # 내부 API 토큰. config-server에는 사용자 인증이 없으므로 admin_be만 부르도록 공유 토큰을 요구한다.
-# 상태 확인과 진행 상황 조회(화면이 nginx를 거쳐 GET으로 부름), API 문서만 토큰 없이 연다.
+# 상태 확인(kubelet probe)만 토큰 없이 연다. 진행 상황 조회는 admin_be가 토큰을 붙여 부르고, API 문서는
+# 경로와 요청 형식이 그대로 드러나므로 토큰을 가진 쪽에만 보여 준다(Service가 NodePort라 노드 밖에서도 닿는다).
 # 토큰이 비어 있으면 나머지 요청을 모두 거절한다. Secret이 빠진 채 배포되면 계정·Pod API가 통째로
 # 열리던 것을 막기 위해서다. 로컬 개발에서만 CONFIG_API_AUTH_DISABLED=true로 검사를 끈다.
 API_TOKEN = os.getenv("CONFIG_API_TOKEN", "")
 API_AUTH_DISABLED = os.getenv("CONFIG_API_AUTH_DISABLED", "").lower() == "true"
 if not API_TOKEN and not API_AUTH_DISABLED:
     app.logger.error("[AUTH] CONFIG_API_TOKEN이 비어 있어 공개 경로 외 요청을 모두 거절합니다")
-_TOKEN_FREE_GET = re.compile(r"^/(health|requests/[^/]+/status|apispec_1\.json|apidocs/.*|flasgger_static/.*)$")
+_TOKEN_FREE_GET = re.compile(r"^/health$")
 
 
 def admin_be_headers():
     """admin_be의 내부 전용 API(/api/requests/config/**, /api/internal/**)도 같은 토큰으로 호출자를 확인한다."""
-    return {"X-Internal-Token": API_TOKEN} if API_TOKEN else {}
+    headers = {"X-Cluster-Id": CLUSTER_ID}
+    if API_TOKEN:
+        headers["X-Internal-Token"] = API_TOKEN
+    return headers
 
 
 @app.before_request
@@ -153,10 +331,78 @@ def _require_api_token():
     # 헤더 값과 토큰을 바이트로 맞춰 비교한다. 문자열끼리 비교하면 헤더에 비ASCII 문자가 섞였을 때
     # 예외가 나서 401 대신 500이 나갔다 — 바깥에서 쉽게 유발할 수 있는 경로다.
     sent = request.headers.get("X-Internal-Token", "").encode("utf-8", "surrogateescape")
-    if hmac.compare_digest(sent, API_TOKEN.encode("utf-8")):
+    if not hmac.compare_digest(sent, API_TOKEN.encode("utf-8")):
+        app.logger.warning(f"[AUTH] 내부 API 토큰 없음 또는 불일치: {request.method} {request.path}")
+        return jsonify(infra_error("AUTHENTICATE", "UNAUTHORIZED", "내부 API 토큰이 없거나 틀립니다")), 401
+    sent_cluster = request.headers.get("X-Cluster-Id", "")
+    if sent_cluster != CLUSTER_ID:
+        app.logger.warning("[AUTH] 클러스터 식별자 불일치: expected=%s actual=%r path=%s",
+                           CLUSTER_ID, sent_cluster, request.path)
+        return jsonify(infra_error(
+            "AUTHENTICATE", "CLUSTER_ID_MISMATCH",
+            f"요청 대상 클러스터 식별자가 {CLUSTER_ID!r}와 일치하지 않습니다")), 409
+    return None
+
+
+@app.before_request
+def _reject_mutating_request_in_read_only_mode():
+    """LAB API 부트스트랩 동안 HTTP 쓰기 진입점을 구조적으로 닫는다.
+
+    인증 검사 뒤에 등록해 인증되지 않은 호출자에게 운영 모드를 먼저 노출하지 않는다.
+    GET/HEAD/OPTIONS는 health, 작업 상태 및 API 문서 조회를 위해 유지한다.
+    """
+    if not API_READ_ONLY or request.method not in ("POST", "PUT", "PATCH", "DELETE"):
         return None
-    app.logger.warning(f"[AUTH] 내부 API 토큰 없음 또는 불일치: {request.method} {request.path}")
-    return jsonify(infra_error("AUTHENTICATE", "UNAUTHORIZED", "내부 API 토큰이 없거나 틀립니다")), 401
+    app.logger.warning("[READ_ONLY] 쓰기 요청 거절: cluster=%s method=%s path=%s",
+                       CLUSTER_ID, request.method, request.path)
+    response = jsonify(infra_error(
+        "CHECK_API_MODE", "CONFIG_API_READ_ONLY",
+        "이 Config Server는 읽기 전용 부트스트랩 모드입니다",
+    ))
+    response.status_code = 403
+    response.headers["X-Config-Read-Only"] = "true"
+    return response
+
+
+@app.before_request
+def _reject_mutating_request_in_maintenance_mode():
+    """FARM chart/image 검증 중 새 작업이 들어와 rollback과 충돌하지 않게 한다."""
+    if not API_MAINTENANCE or request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+        return None
+    app.logger.warning("[MAINTENANCE] 쓰기 요청 거절: cluster=%s method=%s path=%s",
+                       CLUSTER_ID, request.method, request.path)
+    response = jsonify(infra_error(
+        "CHECK_API_MODE", "CONFIG_API_MAINTENANCE",
+        "이 Config Server는 배포 검증을 위한 maintenance 모드입니다",
+    ))
+    response.status_code = 503
+    response.headers["Retry-After"] = "30"
+    response.headers["X-Config-Maintenance"] = "true"
+    return response
+
+
+@app.before_request
+def _require_phase7b_canary_token_for_mutations():
+    """Canary revision에서는 일반 Admin BE 토큰만으로 쓰기를 열지 않는다.
+
+    활성화 workflow가 가진 별도 일회성 Secret header가 일치하는 요청만 통과시켜,
+    canary 검증 중 기존 Admin BE가 LAB 쓰기를 조기에 시작하지 못하게 한다.
+    """
+    if not API_CANARY_ONLY or request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+        return None
+    sent = request.headers.get("X-Activation-Canary-Token", "").encode(
+        "utf-8", "surrogateescape"
+    )
+    if not hmac.compare_digest(sent, API_CANARY_TOKEN.encode("utf-8")):
+        app.logger.warning("[CANARY_ONLY] canary header 없음 또는 불일치: path=%s", request.path)
+        response = jsonify(infra_error(
+            "CHECK_API_MODE", "CONFIG_API_CANARY_ONLY",
+            "Phase 7-B canary 검증 요청만 허용됩니다",
+        ))
+        response.status_code = 403
+        response.headers["X-Config-Canary-Only"] = "true"
+        return response
+    return None
 
 
 @app.before_request
@@ -168,8 +414,9 @@ def _enforce_account_prefix():
         names.append(request.view_args["username"])
     body = request.get_json(silent=True)
     if isinstance(body, dict):
-        if request.path in ("/operations/migrate", "/operations/provision", "/operations/revoke",
-                            "/operations/password"):
+        if request.path in ("/operations/migrate", "/operations/provision", "/operations/provision/existing-home", "/operations/revoke",
+                            "/operations/password", "/operations/home", "/operations/port",
+                            "/operations/access"):
             names.append(body.get("username"))
         if request.path == "/operations/group":
             names.append(body.get("username"))
@@ -184,12 +431,14 @@ def _enforce_account_prefix():
                                    f"이 환경은 '{ACCOUNT_PREFIX}'로 시작하는 계정만 다룹니다")), 403
     return None
 app.config.from_mapping({
+    "CLUSTER_ID": CLUSTER_ID,
+    "EXCLUDED_PLACEMENT_NODES": EXCLUDED_PLACEMENT_NODES,
     # Namespace
     # 사용자 Pod·Service·keytab 시크릿을 만들고 지우는 네임스페이스. 차트가 config.namespace를 넣어 준다.
     "NAMESPACE": os.getenv("NAMESPACE", "ailab-infra"),
 
     # External endpoints & timeouts
-    "PROM_URL": "http://monitoring-kube-prometheus-prometheus.monitoring:9090",
+    "PROM_URL": os.getenv("PROMETHEUS_URL", "http://monitoring-kube-prometheus-prometheus.monitoring:9090"),
     "WAS_URL_TEMPLATE": ADMIN_BE_INTERNAL_URL + "/api/requests/config/{username}",
     "HTTP_TIMEOUT_SEC": 3.0,
     # 타임아웃 체인은 안쪽 레이어가 바깥쪽보다 항상 짧아야 한다 (그래야 바깥쪽이
@@ -221,6 +470,7 @@ app.config.from_mapping({
     "IMAGE_HELPER_IMAGE": os.getenv("IMAGE_HELPER_IMAGE", ""),
     "CONTAINERD_SOCKET": os.getenv("CONTAINERD_SOCKET", "/run/containerd/containerd.sock"),
     "IMAGE_HELPER_TIMEOUT_SEC": int(os.getenv("IMAGE_HELPER_TIMEOUT_SEC", "900")),
+    "IMAGE_FREEZE_WAIT_SEC": int(os.getenv("IMAGE_FREEZE_WAIT_SEC", "60")),
     # 구운 변경분의 누적 상한(압축 기준). 구우면 컨테이너의 임시 저장 사용량이 이미지로 옮겨 가 한도가
     # 0부터 다시 시작하므로, 상한이 없으면 재생성을 반복해 DEFAULT_EPHEMERAL_STORAGE_LIMIT을 넘겨 쌓을 수 있다.
     "USER_IMAGE_MAX_ADDED_BYTES": int(os.getenv("USER_IMAGE_MAX_ADDED_BYTES", str(50 * 1024 ** 3))),
@@ -231,15 +481,18 @@ app.config.from_mapping({
     # Kerberos (비어있으면 비활성)
     "KRB5_REALM":           os.getenv("KRB5_REALM", ""),
 
-    # farm 노드 keytab/timer 자동 배포용 SSH (전용 서비스 계정)
-    "FARM_SSH_USER":     os.getenv("FARM_SSH_USER", ""),
-    "FARM_SSH_KEY_PATH": os.getenv("FARM_SSH_KEY_PATH", ""),
-    "FARM_NODES":        json.loads(os.getenv("FARM_NODES_JSON", "[]")),
+    # 클러스터 노드 keytab/timer 자동 배포용 SSH. FARM_*는 기존 배포 호환용 fallback이다.
+    "INFRA_SSH_USER": _env_with_farm_fallback("INFRA_SSH_USER", "FARM_SSH_USER"),
+    "INFRA_SSH_KEY_PATH": _env_with_farm_fallback("INFRA_SSH_KEY_PATH", "FARM_SSH_KEY_PATH"),
+    "INFRA_SSH_COMMAND_PROFILE": os.getenv("INFRA_SSH_COMMAND_PROFILE", "").strip(),
+    "INFRA_NODES": json.loads(_env_with_farm_fallback("INFRA_NODES_JSON", "FARM_NODES_JSON", "[]")),
 
-    # AD 계정 생성/삭제용 SSH (전용 서비스 계정, 별도 DC 노드 세트에만 배포됨)
-    "FARM_AD_SSH_USER":     os.getenv("FARM_AD_SSH_USER", ""),
-    "FARM_AD_SSH_KEY_PATH": os.getenv("FARM_AD_SSH_KEY_PATH", ""),
-    "FARM_AD_DC_NODES":     json.loads(os.getenv("FARM_AD_DC_NODES_JSON", "[]")),
+    # AD 계정 생성/삭제용 SSH. DC는 클러스터별 values가 독립적으로 지정한다.
+    "INFRA_AD_SSH_USER": _env_with_farm_fallback("INFRA_AD_SSH_USER", "FARM_AD_SSH_USER"),
+    "INFRA_AD_SSH_KEY_PATH": _env_with_farm_fallback("INFRA_AD_SSH_KEY_PATH", "FARM_AD_SSH_KEY_PATH"),
+    "INFRA_AD_SSH_COMMAND_PROFILE": os.getenv("INFRA_AD_SSH_COMMAND_PROFILE", "").strip(),
+    "INFRA_AD_DC_NODES": json.loads(_env_with_farm_fallback(
+        "INFRA_AD_DC_NODES_JSON", "FARM_AD_DC_NODES_JSON", "[]")),
 
     # GPU 유실 점검(check_gpu_pods.py)이 admin_be 내부 API(/api/internal/slack/notify)로
     # 보낼 때 지정할 Slack webhook URL. 비어있으면 알림을 스킵하고 로그만 남긴다.
@@ -265,6 +518,51 @@ app.config.from_mapping({
     "ISSUED_ID_MAX_PATH": BASE_ETC_DIR + "/issued_id_max.json",
 })
 
+# 기존 시험·운영 확장 코드가 읽는 키도 같은 객체를 가리키게 유지한다. 새 코드는 INFRA_*를 사용한다.
+app.config.update({
+    "FARM_SSH_USER": app.config["INFRA_SSH_USER"],
+    "FARM_SSH_KEY_PATH": app.config["INFRA_SSH_KEY_PATH"],
+    "FARM_NODES": app.config["INFRA_NODES"],
+    "FARM_AD_SSH_USER": app.config["INFRA_AD_SSH_USER"],
+    "FARM_AD_SSH_KEY_PATH": app.config["INFRA_AD_SSH_KEY_PATH"],
+    "FARM_AD_DC_NODES": app.config["INFRA_AD_DC_NODES"],
+})
+app.logger.info("[CONFIG] config-server identity initialized: cluster_id=%s namespace=%s",
+                CLUSTER_ID, app.config["NAMESPACE"])
+
+
+def _infra_setting(name: str):
+    """새 INFRA_* 설정을 읽되 FARM 런타임에서만 기존 FARM_* 키를 호환용으로 사용한다."""
+    value = app.config.get(f"INFRA_{name}")
+    if value not in (None, "", []):
+        return value
+    if CLUSTER_ID == "FARM":
+        return app.config.get(f"FARM_{name}")
+    return None
+
+
+def _infra_nodes() -> list:
+    return _infra_setting("NODES") or []
+
+
+_REMOTE_COMMAND_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+
+
+def _profiled_remote_command(profile_name: str, remote_command: str) -> str:
+    """forced-command helper가 LAB/FARM 요청 계약을 혼동하지 않게 profile을 앞에 붙인다.
+
+    기존 FARM은 profile이 비어 있어 wire format이 바뀌지 않는다. LAB은 chart가 세 개의
+    전용 profile을 강제하고, 런타임에서도 임의의 셸 fragment가 profile 자리에 오지 못하게
+    DNS-label 형태만 허용한다.
+    """
+    profile = (_infra_setting(profile_name) or "").strip()
+    if not profile:
+        return remote_command
+    if not _REMOTE_COMMAND_PROFILE_RE.fullmatch(profile):
+        raise RuntimeError(f"invalid remote command profile for INFRA_{profile_name}")
+    return f"{profile} {remote_command}"
+
+
 @app.route("/health", methods=["GET"])
 def health():
     """
@@ -282,13 +580,15 @@ def health():
         description: 서버 정상. run_mode 는 실행 중인 조건.
         schema:
           type: object
-          example: {"status": "OK", "run_mode": "noprobe"}
+          example: {"status": "OK", "run_mode": "noprobe", "cluster_id": "FARM"}
     """
     # 이 응답은 준비 상태 점검(5초)이 읽는다. 그래서 이 프로세스가 요청을 받을 수 있는지만 답하고
     # 바깥 자원은 건드리지 않는다. 예전에는 작업 이력 기록 실패 건수를 Redis에서 함께 읽었는데,
     # Redis가 사라지자 그 조회가 17초씩 걸려 준비 상태 점검이 계속 실패했고, 설치가 대기 한도
     # 10분을 채우고 중단됐다. 부가 정보는 /health/details 로 옮겼다.
-    return jsonify(status="OK", run_mode=VERIFY_MODE), 200
+    return jsonify(status="OK", run_mode=VERIFY_MODE, cluster_id=CLUSTER_ID,
+                   read_only=API_READ_ONLY, maintenance=API_MAINTENANCE,
+                   canary_only=API_CANARY_ONLY), 200
 
 
 @app.route("/health/details", methods=["GET"])
@@ -309,17 +609,23 @@ def health_details():
           (조회 불능이면 null — 0 과 구분).
         schema:
           type: object
-          example: {"status": "OK", "run_mode": "noprobe", "oplog_write_failures": 0}
+          example: {"status": "OK", "run_mode": "noprobe", "cluster_id": "FARM", "oplog_write_failures": 0}
     """
     # 부가 저장소를 조회하므로 저장소가 멈추면 이 경로도 함께 느려진다. 준비 상태 점검에는 쓰지 않는다.
-    return jsonify(status="OK", run_mode=VERIFY_MODE,
+    return jsonify(status="OK", run_mode=VERIFY_MODE, cluster_id=CLUSTER_ID,
+                   read_only=API_READ_ONLY, maintenance=API_MAINTENANCE,
+                   canary_only=API_CANARY_ONLY,
                    oplog_write_failures=write_failure_count()), 200
 
-def load_k8s():
-    try:
-        k8s_config.load_incluster_config()
-    except:
-        k8s_config.load_kube_config()
+def _reject_farm_only_operation(kind: str):
+    """계정 전역 상태를 한 클러스터에서만 바꾸는 작업을 LAB Config Server에서 막는다."""
+    if CLUSTER_ID == "FARM":
+        return None
+    app.logger.warning("[CLUSTER] FARM 전용 작업 거절: cluster=%s kind=%s", CLUSTER_ID, kind)
+    return jsonify(infra_error(
+        "CHECK_CLUSTER_OPERATION", "CLUSTER_OPERATION_UNSUPPORTED",
+        f"{kind} 작업은 FARM Config Server에서만 실행할 수 있습니다",
+    )), 409
 
 
 def wait_for_pod_deleted(v1, pod_name, namespace, timeout_sec=60):
@@ -354,7 +660,8 @@ class PodSpecBuildError(Exception):
 def node_image_settings():
     return node_image.HelperSettings(
         namespace=app.config["NAMESPACE"], image=app.config["IMAGE_HELPER_IMAGE"],
-        socket=app.config["CONTAINERD_SOCKET"], timeout_sec=app.config["IMAGE_HELPER_TIMEOUT_SEC"])
+        socket=app.config["CONTAINERD_SOCKET"], timeout_sec=app.config["IMAGE_HELPER_TIMEOUT_SEC"],
+        freeze_wait_sec=app.config["IMAGE_FREEZE_WAIT_SEC"])
 
 
 def remove_node_image_quietly(node, ref):
@@ -404,9 +711,12 @@ def _fail_phase(e):
 
 # reconcile 쓰로틀: 마지막 실행 시각(Unix timestamp). 앱 시작 시 0으로 초기화.
 _last_reconcile_ts: float = 0.0
-# 최소 실행 간격(초). allocate_nodeports() 호출 시 in-flight pod 오탐을 방지하기 위해
-# 5분 간격으로 제한한다. (allocate -> Service 생성까지 통상 30초 이내이므로 충분한 여유)
+# 최소 실행 간격(초). k8s·DB 조회 부하를 줄이는 용도다. 프로세스마다 따로 세므로
+# in-flight pod 보호 수단이 아니다(그건 아래 _NODEPORT_STALE_GRACE_SEC).
 _RECONCILE_INTERVAL_SEC: int = 300
+# 배정 행을 stale로 볼 최소 나이(초). 행 삽입 → Service 생성 사이에 Pod 준비 대기
+# (POD_READY_MAX_WAIT_SEC=500)가 끼므로 그보다 넉넉히 길어야 한다.
+_NODEPORT_STALE_GRACE_SEC: int = 900
 
 
 
@@ -510,7 +820,7 @@ def get_pod_status(request_id):
 # //////////////////////// Pod 삭제 //////////////////////
 
 # ---------- Pod 회수 단계 (v2.0) ----------
-# 순서: NodePort Service 삭제 → NodePort 반환 → k8s Pod 삭제 → 그 노드의 keytab 정리
+# 순서: NodePort Service 삭제 → NodePort 반환 → k8s Pod 삭제 → 그 Pod 전용 NFS client 정리 → 그 노드의 keytab 정리
 
 
 
@@ -591,8 +901,8 @@ def _pod_username(pod_name: str) -> str:
 
 # ---- SSH 호스트 키 ----
 # farm·AD·NAS 접속은 배포 때 수집한 호스트 키(known_hosts, Secret)로 상대 서버를 확인한다. 확인하지 않으면
-# 중간에 끼어든 서버가 keytab(deploy 입력)이나 계정 명령을 받아 갈 수 있다. 파일이 없는 환경(수집 전)은
-# 예전처럼 확인하지 않고 경고만 남긴다.
+# 중간에 끼어든 서버가 keytab(deploy 입력)이나 계정 명령을 받아 갈 수 있다. 파일이 없으면 접속을 거절한다 —
+# 수집 전 환경에서만 SSH_HOST_KEY_CHECK_DISABLED=true로 확인을 끈다.
 SSH_KNOWN_HOSTS_FILE = os.getenv("SSH_KNOWN_HOSTS_FILE", "/etc/ssh-known-hosts/known_hosts")
 
 
@@ -601,10 +911,13 @@ def _known_hosts_available() -> bool:
 
 
 def _ssh_host_key_options() -> list:
-    if _known_hosts_available():
-        return ["-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={SSH_KNOWN_HOSTS_FILE}"]
-    app.logger.warning(f"[SSH] 호스트 키 파일이 없어 상대 서버를 확인하지 않음: {SSH_KNOWN_HOSTS_FILE}")
-    return ["-o", "StrictHostKeyChecking=no"]
+    if not _known_hosts_available():
+        if ssh_host_key_check_disabled():
+            app.logger.warning(f"[SSH] 호스트 키 확인이 꺼져 있어 상대 서버를 확인하지 않음: {SSH_KNOWN_HOSTS_FILE}")
+            return ["-o", "StrictHostKeyChecking=no"]
+        # 파일이 없는 채로 확인을 켜 두면 ssh가 모르는 호스트로 보고 접속을 거절한다.
+        app.logger.error(f"[SSH] 호스트 키 파일이 없어 접속을 거절함: {SSH_KNOWN_HOSTS_FILE}")
+    return ["-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={SSH_KNOWN_HOSTS_FILE}"]
 
 
 # ---- Kerberos AD helpers ----
@@ -618,19 +931,19 @@ def _farm_ad_ssh(remote_command: str, stdin_data: str = "", timeout: float = 30)
     """전용 서비스 계정으로 AD DC에 접속한다. forced-command가 걸려 있어 remote_command는
     그대로 실행되지 않고 원격 스크립트가 참고하는 값으로만 쓰인다.
     DC 하나가 실패하면 다음 DC로 넘어간다."""
-    nodes = app.config["FARM_AD_DC_NODES"]
+    nodes = _infra_setting("AD_DC_NODES") or []
     if not nodes:
-        raise RuntimeError("FARM_AD_DC_NODES가 설정되지 않음")
+        raise RuntimeError("INFRA_AD_DC_NODES가 설정되지 않음")
     last_error: Exception | None = None
     for node in nodes:
         cmd = ["ssh",
-               "-i", app.config["FARM_AD_SSH_KEY_PATH"],
+               "-i", _infra_setting("AD_SSH_KEY_PATH"),
                *_ssh_host_key_options(),
                "-o", "BatchMode=yes",
                "-o", "ConnectTimeout=10",
                "-p", str(node["port"]),
-               f"{app.config['FARM_AD_SSH_USER']}@{node['host']}",
-               remote_command]
+               f"{_infra_setting('AD_SSH_USER')}@{node['host']}",
+               _profiled_remote_command("AD_SSH_COMMAND_PROFILE", remote_command)]
         try:
             result = subprocess.run(cmd, input=stdin_data, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired as e:
@@ -652,20 +965,51 @@ def _farm_ad_ssh(remote_command: str, stdin_data: str = "", timeout: float = 30)
     raise last_error or RuntimeError("모든 AD DC 접속 실패")
 
 
-def _create_krb5_principal_and_secret(username: str, uid: int, gid: int) -> None:
-    keytab_b64 = _farm_ad_ssh(f"create {username} {uid} {gid}").strip()
-    if not keytab_b64:
-        raise RuntimeError(f"AD 계정 생성 결과 keytab이 비어 있음: {username}")
+def _legacy_lab_id(number):
+    return 10000 <= number < 20000
+
+
+def _create_krb5_principal_and_secret(username: str, uid: int, gid: int, *, request_id: str, legacy_group=None) -> bool:
+    if CLUSTER_ID == "LAB" and any(_legacy_lab_id(i) for i in (uid, gid)):
+        if not legacy_group or not all(_legacy_lab_id(i) for i in (uid, gid)):
+            raise ValueError("legacy LAB keytabs require a verified existing private group")
+        command = f"export-existing {username} {uid} {gid} {legacy_group}"
+    else:
+        command = f"prepare {username} {uid} {gid}"
+    reply = _farm_ad_ssh(command).strip()
+    origin, _, keytab_b64 = reply.partition(" ")
+    if origin not in ({"existing"} if legacy_group else {"created", "existing"}) or not keytab_b64:
+        raise RuntimeError(f"invalid AD prepare response for {username}")
     load_k8s()  # 계정 CRUD 경로는 load_k8s()를 안 거쳐 k8s 기본값 localhost:80으로 붙음 → in-cluster config 보장
     v1 = client.CoreV1Api()
     secret = client.V1Secret(
         metadata=client.V1ObjectMeta(
             name=f"krb5-keytab-{username}",
+            annotations={"provi/request-id": str(request_id), "provi/uid": str(uid), "provi/gid": str(gid)},
             namespace=app.config["NAMESPACE"],
         ),
         data={"krb5.keytab": keytab_b64},
     )
-    v1.create_namespaced_secret(namespace=app.config["NAMESPACE"], body=secret)
+    try:
+        v1.create_namespaced_secret(namespace=app.config["NAMESPACE"], body=secret)
+    except client.exceptions.ApiException as error:
+        if error.status != 409:
+            raise
+        previous = v1.read_namespaced_secret(secret.metadata.name, app.config["NAMESPACE"])
+        previous_data = (previous.data or {}).get("krb5.keytab")
+        annotations = previous.metadata.annotations or {}
+        if previous_data == keytab_b64:
+            return False
+        if previous_data and all(annotations.get(k) == v for k, v in secret.metadata.annotations.items()):
+            # This request published the Secret before losing its reply. Preserve metadata
+            # and guard the update against replacement between the read and patch.
+            v1.patch_namespaced_secret(secret.metadata.name, app.config["NAMESPACE"], {
+                "metadata": {"resourceVersion": previous.metadata.resource_version}, "data": secret.data,
+            })
+            return False
+        raise RuntimeError(f"existing keytab Secret conflicts with request for {username}") from error
+    return origin == "created"
+
 
 # DC 스크립트는 최대 45초 기다리고 마지막 조회에 15초를 더 쓸 수 있다. 그보다 먼저 끊으면 다음 DC 에서
 # 같은 대기를 처음부터 다시 한다.
@@ -728,14 +1072,6 @@ def _remove_ad_group_member(groupname: str, username: str) -> None:
     _farm_ad_ssh(f"group-removemember {groupname} {username}")
 
 
-def _ensure_team_dir(name: str, gid: int) -> None:
-    """팀 공유 디렉터리를 만든다(#154). NAS 가 AD 그룹으로 권한을 판정하므로 AD 연동이
-    꺼진 환경에서는 만들어도 팀에게 열리지 않는다 — 그룹 동기화와 같은 조건으로 건너뛴다."""
-    if not _ad_enabled():
-        return
-    create_team_directory(name, int(gid))
-
-
 def _set_group_membership(groupnames, username: str, member: bool) -> None:
     """group 파일에서 username의 멤버십을 더하거나 뺀다. AD 호출 동안 원장 잠금을 쥐지 않도록
     호출자가 앞서 읽은 내용을 쓰지 않고 잠금 안에서 다시 읽어, 그 사이 다른 Pod가 쓴 줄을 덮어쓰지 않는다."""
@@ -757,13 +1093,14 @@ def _set_group_membership(groupnames, username: str, member: bool) -> None:
 
 
 def _get_farm_node_info(node_name: str) -> dict:
-    for node in app.config["FARM_NODES"]:
+    for node in _infra_nodes():
         if node["name"] == node_name:
             return node
     raise ValueError(f"unknown farm node: {node_name!r}")
 
 
-FARM_SSH_TIMEOUT_SEC = float(os.getenv("FARM_SSH_TIMEOUT_SEC", "150"))
+INFRA_SSH_TIMEOUT_SEC = float(_env_with_farm_fallback("INFRA_SSH_TIMEOUT_SEC", "FARM_SSH_TIMEOUT_SEC", "150"))
+FARM_SSH_TIMEOUT_SEC = INFRA_SSH_TIMEOUT_SEC
 
 
 def _farm_ssh(host: str, port: str, remote_command: str, stdin_data: str = "") -> str:
@@ -776,19 +1113,19 @@ def _farm_ssh(host: str, port: str, remote_command: str, stdin_data: str = "") -
     명시적으로 꺼서 재시도에 의존하지 않고 매번 빠르게 붙도록 한다."""
     cmd = ["ssh",
            "-v",
-           "-i", app.config["FARM_SSH_KEY_PATH"],
+           "-i", _infra_setting("SSH_KEY_PATH"),
            *_ssh_host_key_options(),
            "-o", "BatchMode=yes",
            "-o", "GSSAPIAuthentication=no",
            "-o", "ConnectTimeout=10",
            "-p", str(port),
-           f"{app.config['FARM_SSH_USER']}@{host}",
-           remote_command]
+           f"{_infra_setting('SSH_USER')}@{host}",
+           _profiled_remote_command("SSH_COMMAND_PROFILE", remote_command)]
 
     result = None
     last_error = None
     for attempt in range(2):
-        app.logger.info(f"[FARM SSH] {host}:{port} 접속 시도 {attempt+1}/2")
+        app.logger.info(f"[INFRA SSH:{CLUSTER_ID}] {host}:{port} 접속 시도 {attempt+1}/2")
         start = time.monotonic()
         try:
             # 원격 ailab-krb5-admin 스크립트는 systemd 호출을 최대 120초까지 기다린다(노드에
@@ -796,9 +1133,9 @@ def _farm_ssh(host: str, port: str, remote_command: str, stdin_data: str = "") -
             # 멈출 수 있다). 클라이언트가 그보다 먼저 끊으면 원격은 계속 일하는데 우리만
             # 재시도해 같은 대기를 두 번 겪는다. 원격 한도보다 넉넉한 150초로 둔다.
             result = subprocess.run(
-                cmd, input=stdin_data, capture_output=True, text=True, timeout=FARM_SSH_TIMEOUT_SEC,
+                cmd, input=stdin_data, capture_output=True, text=True, timeout=INFRA_SSH_TIMEOUT_SEC,
             )
-            app.logger.info(f"[FARM SSH] {host}:{port} 접속 성공, {time.monotonic() - start:.1f}초 소요")
+            app.logger.info(f"[INFRA SSH:{CLUSTER_ID}] {host}:{port} 접속 성공, {time.monotonic() - start:.1f}초 소요")
             break
         except subprocess.TimeoutExpired as e:
             last_error = e
@@ -807,7 +1144,7 @@ def _farm_ssh(host: str, port: str, remote_command: str, stdin_data: str = "") -
             # 다음에 같은 증상이 재발했을 때 원인 후보를 추론이 아니라 로그로 확인할 수 있다.
             trace = (e.stderr or "").strip()
             app.logger.warning(
-                f"[FARM SSH] {host}:{port} 타임아웃, 재시도 {attempt+1}/2, "
+                f"[INFRA SSH:{CLUSTER_ID}] {host}:{port} 타임아웃, 재시도 {attempt+1}/2, "
                 f"{time.monotonic() - start:.1f}초 경과 시점 ssh 트레이스 마지막 부분:\n"
                 f"{trace[-2000:]}"
             )
@@ -815,7 +1152,11 @@ def _farm_ssh(host: str, port: str, remote_command: str, stdin_data: str = "") -
         raise last_error
 
     if result.returncode != 0:
-        raise RuntimeError(f"farm SSH 실패 ({host}:{port}): {result.stderr.strip()}")
+        err = RuntimeError(f"farm SSH 실패 ({host}:{port}): {result.stderr.strip()}")
+        # 원격 스크립트가 실패하면서도 표준출력에 결과를 남기는 경우가 있다(예: idmap-group-sync 는 일부 그룹이
+        # 거절되면 종료 코드 1이지만 그룹별 결과를 출력한다). 메시지는 그대로 두고 출력만 예외에 붙여 전달한다.
+        err.stdout = result.stdout
+        raise err
     return result.stdout
 
 
@@ -832,11 +1173,12 @@ class NodeIdentityTimeout(RuntimeError):
     """노드가 한도 안에 사용자와 홈 소유자를 기대한 uid로 보지 못함."""
 
 
-def _wait_node_identity(node: dict, username: str, uid: int) -> None:
+def _wait_node_identity(node: dict, username: str, uid: int, gid: int | None = None) -> None:
+    identity = f"{username} {int(uid)}" if gid is None else f"{username} {int(uid)} {int(gid)}"
     deadline = time.monotonic() + NODE_IDENTITY_WAIT_SEC
     last = None
     while True:
-        out = _farm_ssh(node["host"], node["port"], f"check-identity {username} {int(uid)}")
+        out = _farm_ssh(node["host"], node["port"], f"check-identity {identity}")
         state = next((line.strip() for line in out.splitlines() if line.startswith("identity_state=")), "")
         if state == "identity_state=ready":
             return
@@ -851,7 +1193,49 @@ def _wait_node_identity(node: dict, username: str, uid: int) -> None:
         time.sleep(NODE_IDENTITY_POLL_SEC)
 
 
-def _deploy_krb5_to_farm(username: str, uid: int, node_name: str) -> None:
+# NAS 는 한 계정의 그룹 목록을 한 번 조회하면 약 300초 동안 같은 답을 준다(NAS smb.conf 에 winbind cache time
+# 설정이 없어 기본값 300초, 2026-11-13 실측 281~309초). AD 그룹에 넣은 변경이 NAS 가 조회하는 DC 에 복제되기
+# 전에 NAS 에 조회하면 그 조회 때문에 NAS 가 옛 답을 300초 유지한다. 그래서 첫 조회 전에 복제될 시간을 먼저
+# 기다린다 — DC 사이 복제는 5초 주기로 나가므로 변경이 다른 DC 에 나타나기까지 최대 5초쯤 걸린다(같은 날
+# 실측: 다른 DC 에 변경이 나타난 시각 14건이 모두 5초 간격에 맞음). 주기 두 번을 넘기도록 10초로 잡는다.
+# 이 대기가 모자라거나 다른 프로그램이 먼저 조회했더라도 아래 반복 조회가 NAS 의 답이 바뀔 때까지 기다리므로
+# 결과는 같고 시간만 더 걸린다. 한도는 NAS 캐시 수명 한 번(300초)과 조회 간격을 넘기도록 잡는다.
+NAS_GROUP_SETTLE_SEC = float(os.getenv("NAS_GROUP_SETTLE_SEC", "10"))
+NAS_GROUP_WAIT_SEC = float(os.getenv("NAS_GROUP_WAIT_SEC", "420"))
+NAS_GROUP_POLL_SEC = float(os.getenv("NAS_GROUP_POLL_SEC", "20"))
+
+
+class NasGroupsTimeout(RuntimeError):
+    """NAS 가 한도 안에 사용자의 보조 그룹을 기대한 gid 로 답하지 않음."""
+
+
+def _wait_nas_groups(username: str, gids) -> int:
+    """NAS 가 이 사용자의 보조 그룹으로 gids 를 모두 답할 때까지 기다린다. 읽기만 한다.
+    답을 받기까지 NAS 에 조회한 횟수를 돌려준다(1이면 기다리지 않고 바로 답한 것)."""
+    wanted = {int(g) for g in gids}
+    if not wanted:
+        return 0
+    time.sleep(NAS_GROUP_SETTLE_SEC)
+    deadline = time.monotonic() + NAS_GROUP_WAIT_SEC
+    polls = 0
+    while True:
+        polls += 1
+        # 조회 범위를 기다리는 gid 에 맞춘다. 공용 대역 설정(SHARED_GID_MIN/MAX)과 어긋난 gid 가 와도
+        # NAS 가 답한 값이 걸러져 끝까지 기다리는 일이 없다.
+        seen = nas_shared_gids_for_users([username], min(wanted), max(wanted)).get(username)
+        if seen is not None and wanted <= seen:
+            return polls
+        if polls == 1:
+            missing = "계정을 조회하지 못함" if seen is None else f"없는 gid {sorted(wanted - seen)}"
+            app.logger.info(f"[NAS 그룹 대기] {username}: NAS 가 아직 공용 그룹을 답하지 않음({missing})")
+        if time.monotonic() >= deadline:
+            raise NasGroupsTimeout(
+                f"NAS 가 {username}의 보조 그룹 {sorted(wanted)}을 {int(NAS_GROUP_WAIT_SEC)}초 안에 답하지 않음"
+                f"(마지막 답: {'계정을 조회하지 못함' if seen is None else sorted(seen)}, 조회 {polls}회)")
+        time.sleep(NAS_GROUP_POLL_SEC)
+
+
+def _deploy_krb5_to_farm(username: str, uid: int, node_name: str, gid: int | None = None) -> None:
     """k8s Secret에서 keytab을 꺼내 원격 관리 스크립트의 deploy 액션으로 전달한다.
     keytab/env 작성, timer 기동, TGT 발급 확인까지 전부 원격에서 끝난다."""
     node = _get_farm_node_info(node_name)
@@ -863,8 +1247,15 @@ def _deploy_krb5_to_farm(username: str, uid: int, node_name: str) -> None:
     )
     keytab_b64 = secret.data["krb5.keytab"]
 
-    _wait_node_identity(node, username, uid)
-    _farm_ssh(node["host"], node["port"], f"deploy {username} {uid}", stdin_data=keytab_b64)
+    identity = f"{username} {int(uid)}"
+    if gid is not None and (gid != uid or _legacy_lab_id(uid)):
+        if CLUSTER_ID != "LAB":
+            raise RuntimeError("node helper does not support a separate primary GID")
+        _wait_node_identity(node, username, uid, gid)
+        identity += f" {int(gid)}"
+    else:
+        _wait_node_identity(node, username, uid)
+    _farm_ssh(node["host"], node["port"], f"deploy {identity}", stdin_data=keytab_b64)
     app.logger.info(f"[KRB5] farm 배포 완료 + TGT 확인됨: {username} → {node_name}")
     try:
         _clear_krb5_cleanup_pending(username, node_name)
@@ -931,12 +1322,157 @@ def _clear_krb5_cleanup_pending(username: str, node_name: str) -> None:
 
 
 def _remove_krb5_from_all_farms(username: str) -> None:
-    for node in app.config["FARM_NODES"]:
+    for node in _infra_nodes():
         try:
             _remove_krb5_from_farm(username, node["name"])
         except Exception as e:
             app.logger.warning(f"[KRB5] farm 정리 실패, 재조정 잡에 위임: {node['name']} — {e}")
             _record_krb5_cleanup_pending(username, node["name"])
+
+
+# ---- Pod 별 독립 NFS client ----
+# 노드가 NAS 를 한 번 마운트한 것을 그 노드의 Pod 가 모두 함께 쓰면, Pod 들이 NFS client 하나와 TCP 연결 하나를
+# 나눠 쓴다. 한 Pod 의 대량 쓰기가 같은 연결을 쓰는 다른 Pod 의 요청을 늦춘다. 리눅스의 NFS client 는 네트워크
+# 네임스페이스마다 따로 생기므로, 노드의 provi-pod-nfs 가 Pod 마다 네트워크 네임스페이스를 만들어 그 안에서 NAS 를
+# 마운트한다(admin_infra_server kerberos-nfs/script/farm/provi-pod-nfs). 여기서는 그 스크립트를
+# ailab-krb5-admin 의 nfs-attach·nfs-detach·nfs-list 로 부르기만 한다.
+#
+# 노드 NFS helper 의 런타임 루트. FARM의 기존 helper는 이 루트 바로 아래에 마운트하지만, LAB 전용 helper는
+# 같은 루트 아래에서 mounts·pipefs를 분리하므로 실제 Pod 마운트는 mounts/<namespace>/<pod>에 둔다. 노드가
+# 답한 경로가 이 계약과 다르면 Pod를 만들지 않는다. /run 아래라 노드가 재부팅하면 경로가 사라지고,
+# hostPath(type: Directory)로 받는 Pod는 그때 시작되지 않는다 — 마운트 없는 빈 디렉터리를 /home으로 받는 일이 없다.
+def _resolve_pod_nfs_mount_root(env=None) -> str:
+    env = os.environ if env is None else env
+    raw = (env.get("POD_NFS_MOUNT_ROOT") or "/run/provi/nfs").strip()
+    normalized = os.path.normpath(raw)
+    if not raw.startswith("/") or normalized != raw or raw == "/":
+        raise SystemExit(f"POD_NFS_MOUNT_ROOT must be a normalized absolute path, got {raw!r}")
+    if CLUSTER_ID == "LAB" and (
+        raw == "/run/provi/nfs" or not raw.startswith("/run/provi/lab-")
+    ):
+        raise SystemExit("LAB POD_NFS_MOUNT_ROOT must use a dedicated /run/provi/lab-* root")
+    return raw
+
+
+POD_NFS_MOUNT_ROOT = _resolve_pod_nfs_mount_root()
+# Pod 삭제를 요청한 뒤 컨테이너가 끝날 때까지 노드는 "아직 사용 중"(busy)이라고 답한다. 사용자 컨테이너는 종료
+# 신호를 받고 끝나기까지 유예 시간 30초를 다 쓰는 일이 많아 그보다 길게 기다린다. 그 뒤에도 busy 면 그대로 두고
+# krb5-reconcile(reconcile_pod_nfs)이 다시 지운다.
+POD_NFS_DETACH_WAIT_SEC = float(os.getenv("POD_NFS_DETACH_WAIT_SEC", "60"))
+POD_NFS_DETACH_POLL_SEC = float(os.getenv("POD_NFS_DETACH_POLL_SEC", "3"))
+
+
+class PodNfsError(RuntimeError):
+    """노드가 Pod 전용 NFS client 를 만들거나 지우지 못함. 메시지는 노드 스크립트가 답한 이유다."""
+
+
+def pod_nfs_enabled() -> bool:
+    """새로 만드는 Pod 에 Pod 별 독립 NFS client 를 붙이는가. Kerberos 를 쓰는 환경이면 항상 붙인다 — Pod 를 만들기
+    직전에 노드가 그 Pod 전용 NFS client 로 NAS 를 따로 마운트하고, Pod 는 그 마운트를 /home 으로 받는다
+    (_attach_pod_nfs). Kerberos 가 꺼진 환경에서는 노드의 NFS client(노드가 마운트해 둔 것)를 쓴다.
+    이미 만든 Pod 를 지울 때는 이 값이 아니라 그 Pod 의 설정(pod_uses_nfs_client)을 본다."""
+    return bool(app.config["KRB5_REALM"])
+
+
+def pod_nfs_path(pod_name: str) -> str:
+    mount_root = f"{POD_NFS_MOUNT_ROOT}/mounts" if CLUSTER_ID == "LAB" else POD_NFS_MOUNT_ROOT
+    return f"{mount_root}/{app.config['NAMESPACE']}/{pod_name}"
+
+
+def pod_uses_nfs_client(pod) -> bool:
+    """이 Pod 가 /home 을 Pod 전용 NFS client 의 마운트로 받았는가. 지울 때 노드 정리가 필요한지를 이 값으로
+    정한다 — 이 기능을 넣기 전에 노드의 NFS client 로 만든 Pod 는 노드에서 정리할 것이 없다."""
+    for volume in getattr(pod.spec, "volumes", None) or []:
+        host_path = getattr(volume, "host_path", None)
+        if volume.name == "nfs-home" and host_path is not None \
+                and str(host_path.path).startswith(POD_NFS_MOUNT_ROOT + "/"):
+            return True
+    return False
+
+
+def _pod_nfs_answer(text) -> dict:
+    """노드 스크립트 출력의 마지막 nfs_state 줄을 {이름: 값}으로. 예: nfs_state=busy reason=holders=1(pid=7:/home)"""
+    for line in reversed((text if isinstance(text, str) else "").splitlines()):
+        if line.startswith("nfs_state="):
+            return dict(part.split("=", 1) for part in line.split() if "=" in part)
+    return {}
+
+
+def _pod_nfs_call(node_name: str, command: str) -> dict:
+    """노드 스크립트를 한 번 부르고 답을 돌려준다. 스크립트는 busy(종료 코드 75)·failed(1)일 때도 표준출력에
+    상태 줄을 남기고, _farm_ssh 는 그 출력을 예외에 붙여 준다. 상태 줄이 없으면(접속 실패, 스크립트 없음) 예외를 그대로 올린다."""
+    node = _get_farm_node_info(node_name)
+    try:
+        return _pod_nfs_answer(_farm_ssh(node["host"], node["port"], command))
+    except RuntimeError as e:
+        answer = _pod_nfs_answer(getattr(e, "stdout", None))
+        if not answer:
+            raise
+        return answer
+
+
+def _attach_pod_nfs(username: str, uid: int, node_name: str, pod_name: str) -> str:
+    """노드에 이 Pod 전용 NFS client 를 만들고, Pod 가 /home 으로 받을 노드 경로를 돌려준다. _deploy_krb5_to_farm
+    뒤에 부른다 — 노드는 그때 받은 사용자 티켓으로 마운트한다. 같은 Pod 이름으로 다시 부르면 노드는 이미 만든
+    것을 그대로 답하므로, Pod 생성을 다시 시도할 때 그대로 불러도 된다."""
+    ns = app.config["NAMESPACE"]
+    answer = _pod_nfs_call(node_name, f"nfs-attach {username} {int(uid)} {ns} {pod_name}")
+    path = pod_nfs_path(pod_name)
+    if answer.get("nfs_state") != "ready":
+        raise PodNfsError(f"{node_name}: {answer.get('reason') or answer or '노드 스크립트가 상태를 답하지 않음'}")
+    if answer.get("path") != path:
+        raise PodNfsError(f"{node_name}: 노드가 답한 경로 {answer.get('path')!r} 가 {path!r} 와 다름")
+    app.logger.info(f"[POD NFS] 준비됨: {pod_name} @ {node_name} (slot={answer.get('slot')}, reused={answer.get('reused')})")
+    return path
+
+
+def _detach_pod_nfs(node_name: str, pod_name: str, wait_sec: float = 0.0, min_age_sec: int = 0) -> dict:
+    """노드에서 이 Pod 전용 NFS client 를 지우고 노드의 답을 돌려준다. nfs_state 는 removed(지움)·absent(없었음)·
+    busy(지우지 않음) 중 하나다. 그 밖의 답과 접속 실패는 예외로 올린다.
+
+    busy 는 그 마운트를 잡은 컨테이너나 NAS 로 가는 연결이 아직 있다는 뜻이고, 노드는 그때 아무것도 지우지 않는다
+    (NAS 가 응답하지 않는 동안 지우면 그 NFS client 가 복구되지 못한다). wait_sec 를 주면 그동안 다시 부른다.
+    min_age_sec 를 주면 노드는 마지막 nfs-attach 뒤 그 시간이 지나지 않은 것도 busy 로 답하고 그대로 둔다."""
+    ns = app.config["NAMESPACE"]
+    command = f"nfs-detach {ns} {pod_name}" + (f" {int(min_age_sec)}" if min_age_sec else "")
+    deadline = time.monotonic() + wait_sec
+    while True:
+        answer = _pod_nfs_call(node_name, command)
+        state = answer.get("nfs_state")
+        if state in ("removed", "absent"):
+            return answer
+        if state != "busy":
+            raise PodNfsError(f"{node_name}: {answer.get('reason') or answer or '노드 스크립트가 상태를 답하지 않음'}")
+        if time.monotonic() >= deadline:
+            return answer
+        time.sleep(POD_NFS_DETACH_POLL_SEC)
+
+
+def release_pod_nfs(node_name, pod_name, request_id=None, username=None) -> str:
+    """Pod 삭제를 요청한 뒤 그 Pod 전용 NFS client 를 노드에서 지운다. 지우지 못해도 예외를 올리지 않는다 — 남은 것은
+    krb5-reconcile(reconcile_pod_nfs)이 다시 지운다. 결과(removed·absent·busy·failed)를 돌려준다.
+    request_id 를 주면 작업 이력에 단계로 남긴다."""
+    def record(phase, **extra):
+        if request_id is not None:
+            log_operation(request_id=request_id, username=username, pod_name=pod_name, node_name=node_name,
+                          resource_type="pod_nfs", action=Action.DETACH_POD_NFS, phase=phase, **extra)
+
+    record(Phase.START)
+    try:
+        answer = _detach_pod_nfs(node_name, pod_name, wait_sec=POD_NFS_DETACH_WAIT_SEC)
+    except Exception as e:
+        app.logger.warning(f"[POD NFS] 정리 실패, krb5-reconcile 에 맡김: {pod_name} @ {node_name} — {str(e)[-500:]}")
+        record(_fail_phase(e), error_code="POD_NFS_DETACH_FAILED", error_detail=str(e)[-1000:])
+        return "failed"
+    state = answer["nfs_state"]
+    if state == "busy":
+        app.logger.warning(
+            f"[POD NFS] 아직 사용 중이라 남겨 둠, krb5-reconcile 에 맡김: {pod_name} @ {node_name} — {answer.get('reason')}")
+        record(Phase.FAIL, error_code="POD_NFS_BUSY", error_detail=answer.get("reason"))
+        return state
+    app.logger.info(f"[POD NFS] 정리됨({state}): {pod_name} @ {node_name}")
+    record(Phase.SUCCESS, error_detail=json.dumps({"nfs_state": state}))
+    return state
 
 
 accounts_bp = Blueprint("accounts", __name__)
@@ -1026,9 +1562,7 @@ def set_ledger_password(username: str, passwd_hash: str):
                 old_hash = rec["passwd"]
                 rec["passwd"], rec["lastchg"] = passwd_hash, int(time.time() // 86400)
                 sh_lines[i] = format_shadow_entry(rec)
-                f.seek(0)
-                f.write("\n".join(sh_lines) + "\n")
-                f.truncate()
+                replace_file_atomically(app.config["SHADOW_PATH"], "\n".join(sh_lines) + "\n")
                 return old_hash
     return None
 
@@ -1135,12 +1669,12 @@ from lifecycle_steps.provision import (  # noqa: E402
     step_create_services, POD_CREATE_STEPS, build_pod_spec, _normalize_gid_list,
     _resolve_primary_group, _build_user_groups_env, _get_sudo_allowed_commands,
     _build_sudoers_policy, _rollback_user, _allocate_next_uid, _allocate_next_gid,
-    step_create_account, step_create_home, step_create_krb5_principal, ACCOUNT_CREATE_STEPS,
+    step_verify_legacy_identity, step_create_account, step_create_home, step_create_krb5_principal, ACCOUNT_CREATE_STEPS,
     step_add_user_groups, step_sync_ad_groups, SUPP_GROUPS_ONLY_STEPS,
     account_secret_name, ensure_account_secret, own_account_secret, delete_account_secret,
     LoginPasswordMissing, decode_login_password, login_password_for_recreate, login_password_hash)
 from lifecycle_steps.revoke import (  # noqa: E402
-    step_delete_services, step_release_nodeports, step_delete_pod_k8s,
+    step_delete_services, step_release_nodeports, step_delete_pod_k8s, step_detach_pod_nfs,
     step_cleanup_pod_node_krb5, _new_delete_rollback, POD_DELETE_STEPS,
     step_check_account_revocable, step_delete_account, step_remove_krb5,
 )
@@ -1150,8 +1684,12 @@ from lifecycle_steps.migrate import (  # noqa: E402
     step_migrate_cleanup_old, MIGRATE_STEPS,
 )
 from lifecycle_steps.password import step_change_login_password, PASSWORD_CHANGE_STEPS  # noqa: E402
+from lifecycle_steps.home import (  # noqa: E402
+    step_delete_expired_home, step_restore_missing_home, HOME_DELETE_STEPS)
+from lifecycle_steps.port import step_change_ports, PORT_CHANGE_STEPS  # noqa: E402
+from lifecycle_steps.access import step_set_account_access, ACCESS_CHANGE_STEPS  # noqa: E402
 from lifecycle_steps.group import (  # noqa: E402
-    step_group_create, step_group_add_member, step_group_remove_member, GROUP_STEPS,
+    step_group_create, step_group_add_member, step_group_remove_member, GROUP_STEPS, step_resolve_new_groups,
     check_create as check_group_create, check_add as check_group_add, check_remove as check_group_remove,
 )
 
@@ -1167,11 +1705,35 @@ from application.jobs import (  # noqa: E402
 )
 
 
+def _now_ms():
+    """작업 등록 시각. 접속 차단 여부를 정하는 작업(access·migrate·port)이 입력에 남겨, 다시 실행돼도 같은 값으로
+    결정의 순서를 견준다(lifecycle_steps/access.py)."""
+    return int(time.time() * 1000)
+
+
+from adapters.pod_status import update_approval_input
+from adapters.provision_admission import approval_identity, document, is_open_approval, locked_provision_start, prior_approval
+
+
+def _approval_conflict():
+    return jsonify(infra_error("REGISTER_JOB", "APPROVAL_IDENTITY_CONFLICT",
+                               "request ID already belongs to another or unverifiable approval")), 409
+
+
+def _accepted_job(request_id, job_id):
+    return jsonify({"request_id": request_id, "job_id": job_id, "status": "accepted"}), 202
+
+
 def _register_job(kind, request_id, username, job):
     action = JOB_ACTIONS[kind]
     key = job_key(kind, request_id)
+    identity = getattr(g, "provision_approval", None) if kind == "provision" else None
+    if identity and not getattr(g, "repair_strict_input", False):
+        job["approval_identity"] = identity
+        job["approval_token"] = uuid4().hex
+        job["retry_after_job_id"] = g.provision_retry_after
     try:
-        if not save_job_input(action.value, key, job):
+        if not getattr(g, "repair_strict_input", False) and not save_job_input(action.value, key, job):
             return jsonify(infra_error(
                 "REGISTER_JOB", "JOB_ALREADY_REGISTERED",
                 f"{kind} job for request {request_id} is already registered and not finished",
@@ -1188,27 +1750,36 @@ def _register_job(kind, request_id, username, job):
     try:
         job_id = log_operation(request_id=key, username=username, action=action,
                                phase=Phase.START, target_state=json.dumps(target, ensure_ascii=False),
-                               start_job=True, raise_errors=True)
+                               start_job=True, raise_errors=True, **(
+                                   {"connection": g.provision_connection} if kind == "provision" and
+                                   getattr(g, "provision_connection", None) is not None else {}))
     except Exception as e:
-        delete_job_input(action.value, key)
+        # A commit may have reached MySQL even if its reply was lost. The next
+        # strict POST recovers the saved input or returns the committed receipt.
+        if identity is None:
+            delete_job_input(action.value, key)
         return jsonify(infra_error("REGISTER_JOB", "JOB_LOG_UNAVAILABLE", str(e))), 503
 
     if kind in ("provision", "migrate"):
         set_pod_creation_status(request_id, "started", "요청 접수")
     app.logger.info(f"[JOB] registered {kind} request_id={request_id} job_id={job_id} username={username}")
-    return jsonify({"request_id": request_id, "job_id": job_id, "status": "accepted"}), 202
+    return _accepted_job(request_id, job_id)
 
 
-def _adoptable_account_uid(username: str, expected_uid):
+def _adoptable_account_uid(username: str, expected_uid, expected_gid=None):
     """원장에 같은 이름의 계정이 있고 UID 가 expected_uid 와 같으면 그 UID. 아니면 None.
     UID 가 다르면 같은 이름을 쓰던 다른 사람의 계정일 수 있어 이어받지 않는다(새로 만들려다 막힌다)."""
     if expected_uid is None:
         return None
-    for line in read_passwd_lines():
-        rec = parse_passwd_line(line)
-        if rec and rec["name"] == username:
-            return rec["uid"] if rec["uid"] == expected_uid else None
-    return None
+    users = [u for line in read_passwd_lines() if (u := parse_passwd_line(line))]
+    named = [u for u in users if u["name"] == username]
+    if not named:
+        return None
+    if expected_gid is not None:
+        if (len(named) != 1 or (named[0]["uid"], named[0]["gid"]) != (expected_uid, expected_gid)
+                or any(u["name"] != username and u["uid"] == expected_uid for u in users)):
+            raise ValueError("existing ledger UID/GID differs from requested identity or UID is ambiguous")
+    return expected_uid if named[0]["uid"] == expected_uid else None
 
 
 def _username_group_conflict(username: str) -> Optional[str]:
@@ -1227,6 +1798,7 @@ def _username_group_conflict(username: str) -> Optional[str]:
     return None
 
 
+@app.route("/operations/provision/existing-home", methods=["POST"])
 @app.route("/operations/provision", methods=["POST"])
 @validate_body(ProvisionRequest)
 def register_provision(body: ProvisionRequest):
@@ -1251,13 +1823,103 @@ def register_provision(body: ProvisionRequest):
       400: {description: 입력 오류}
       409: {description: 같은 신청의 생성 작업이 아직 끝나지 않음}
     """
+    strict = request.path.endswith("/existing-home")
+    if body.retry_after_job_id is not None and not strict:
+        return jsonify(infra_error("PROVISION", "INVALID_APPROVAL_RETRY", "retry requires existing-home")), 400
+    if strict and not (body.home_must_exist and body.account and body.account.expected_uid is not None
+                       and body.account.expected_gid is not None):
+        return jsonify(infra_error("PROVISION", "EXISTING_IDENTITY_REQUIRED",
+                                   "existing-home requires home_must_exist and the exact account UID/GID")), 400
+    try:
+        identity = approval_identity(body) if strict else None
+    except ValueError as error:
+        return jsonify(infra_error("PROVISION", "CONFLICTING_GROUPS", str(error))), 400
+    try:
+        with locked_provision_start(CLUSTER_ID, body.request_id) as (connection, previous):
+            g.provision_connection = connection
+            g.provision_approval = identity
+            retry_after = g.provision_retry_after = body.retry_after_job_id
+            if previous:
+                job_id, target, phase, outcome = previous
+                if strict or prior_approval(target):
+                    prior = target.get("approval_identity")
+                    if strict and identity == prior and retry_after == target.get("retry_after_job_id"):
+                        return _accepted_job(body.request_id, job_id)
+                    if not (strict and prior and retry_after == job_id and phase == "FAIL" and
+                            outcome.get("approval_retry_safe") is True and prior["username"] == body.username):
+                        return _approval_conflict()
+            elif retry_after is not None:
+                return _approval_conflict()
+            if previous is None or retry_after is not None:
+                # A dead writer may have left a queued input without a START.
+                # An old worker can also die after its terminal SQL commit.
+                pending = load_job_input(Action.PROVISION.value, body.request_id) or {}
+                queued = pending.get("job") or {}
+                if pending and (strict or prior_approval(queued)):
+                    if (retry_after is not None and previous and target.get("approval_token")
+                            and queued.get("approval_token") == target["approval_token"]):
+                        update_approval_input(Action.PROVISION.value, body.request_id, target["approval_token"], "delete")
+                    elif (strict and queued.get("approval_identity") == identity and
+                          queued.get("retry_after_job_id") == retry_after and pending.get("state") == "queued"):
+                        g.repair_strict_input = True
+                        return _register_job("provision", body.request_id, body.username, queued)
+                    else:
+                        return _approval_conflict()
+            return _register_provision_input(body)
+    except (pymysql.MySQLError, RedisError, TimeoutError, ValueError, OSError):
+        app.logger.exception("[JOB] provision admission lookup failed")
+        return jsonify(infra_error("REGISTER_JOB", "APPROVAL_STORE_UNAVAILABLE", "cannot verify approval journal")), 503
+
+
+def _register_provision_input(body):
     username = body.username
     job = {"username": username}
-    adopted_uid = _adoptable_account_uid(username, body.account.expected_uid) if body.account else None
+    if body.home_must_exist:
+        job["home_must_exist"] = True
+    account = body.account
+    strict_route = request.path.endswith("/existing-home")
+    if body.account_must_exist:
+        if not (body.home_must_exist and account and account.expected_uid is not None and account.expected_gid is not None):
+            return jsonify(infra_error("PROVISION", "EXISTING_IDENTITY_REQUIRED",
+                                       "existing-home requires home_must_exist and the exact account UID/GID")), 400
+    if account and account.expected_gid is not None:
+        if username in RESERVED_ACCOUNT_NAMES or account.primary_group_name in RESERVED_ACCOUNT_NAMES:
+            return jsonify(infra_error("PROVISION", "RESERVED_IDENTITY", "reserved username or primary group")), 400
+        upper = min(UID_MAX or SHARED_GID_MIN - 1, SHARED_GID_MIN - 1)
+        ids = (account.expected_uid, account.expected_gid)
+        if CLUSTER_ID == "LAB" and any(_legacy_lab_id(i) for i in ids):
+            if not (strict_route and all(_legacy_lab_id(i) for i in ids)
+                    and account.primary_group_name and _ad_enabled()):
+                return jsonify(infra_error("PROVISION", "LEGACY_IDENTITY_REQUIRED",
+                                           "legacy LAB IDs require strict existing-home, AD and a named primary group")), 400
+            if account.supplementary_groups or body.supplementary_groups:
+                return jsonify(infra_error("PROVISION", "LEGACY_GROUP_CHANGE",
+                                           "request group membership separately from a legacy import")), 400
+            job["legacy_identity"] = {"uid": ids[0], "gid": ids[1], "group": account.primary_group_name}
+        elif any(number == 65534 or not UID_MIN <= number <= upper for number in ids):
+            return jsonify(infra_error("PROVISION", "IDENTITY_OUT_OF_RANGE", "UID/GID outside private account range")), 400
+        if account.expected_gid != account.expected_uid and CLUSTER_ID != "LAB":
+            return jsonify(infra_error("PROVISION", "SEPARATE_GID_UNSUPPORTED", "LAB node helper is required")), 400
+    if (CLUSTER_ID == "LAB" and account and account.expected_gid is None and account.expected_uid is not None
+            and _legacy_lab_id(account.expected_uid)):
+        return jsonify(infra_error("PROVISION", "LEGACY_IDENTITY_REQUIRED", "explicit legacy UID/GID approval required")), 400
+    try:
+        adopted_uid = _adoptable_account_uid(username, account.expected_uid, account.expected_gid) if account else None
+    except ValueError as error:
+        return jsonify(infra_error("PROVISION", "EXISTING_IDENTITY_MISMATCH", str(error))), 409
+    if body.account_must_exist and adopted_uid is None:
+        return jsonify(infra_error("PROVISION", "EXISTING_ACCOUNT_REQUIRED", "existing matching ledger account required")), 409
     if adopted_uid is not None:
         # admin_be 의 계정 기록만 빠진 경우다(실패 작업이 계정을 남겼거나 수동 정리). 새로 만들면
         # USER_ALREADY_EXISTS 로 막히므로, 이 사용자가 쓰던 바로 그 계정이면 재사용 경로로 돌린다.
-        set_ledger_password(username, body.account.password_hash())
+        if account.expected_gid is not None:
+            groups_by_gid = [g["name"] for line in read_group_lines()
+                             if (g := parse_group_line(line)) and g["gid"] == account.expected_gid]
+            if len(groups_by_gid) != 1 or (account.primary_group_name and groups_by_gid != [account.primary_group_name]):
+                return jsonify(infra_error("PROVISION", "EXISTING_IDENTITY_MISMATCH", "existing primary group differs")), 409
+            job["adopted_gid"] = account.expected_gid
+        elif not body.home_must_exist:
+            set_ledger_password(username, account.password_hash())
         groups = {g.name: g.model_dump() for g in [*body.account.supplementary_groups, *body.supplementary_groups]}
         job["adopted_uid"] = adopted_uid
         if groups:
@@ -1272,6 +1934,9 @@ def register_provision(body: ProvisionRequest):
             # 409 는 admin_be 가 "같은 신청의 작업이 진행 중"으로 읽으므로 400 으로 돌려준다.
             return jsonify(infra_error("PROVISION", "USERNAME_CONFLICTS_GROUP", conflict)), 400
         account = body.account
+        if account.expected_uid is None:
+            # Stored on new jobs; old interrupted requests keep their recovery semantics.
+            job["new_home_only"] = True
         job["account"] = {
             "pg_name": account.primary_group_name or username,
             "supp_groups": [group.model_dump() for group in account.supplementary_groups],
@@ -1279,6 +1944,7 @@ def register_provision(body: ProvisionRequest):
             "passwd_hash": account.password_hash(),
             # 원장엔 없지만 이 사람이 예전에 쓰던 uid — 계정 단계가 NAS 홈 소유자와 맞춰 보고 되돌려 준다.
             "expected_uid": account.expected_uid,
+            "expected_gid": account.expected_gid,
         }
 
     # supplementary_groups는 account가 없을 때도 처리 (기존 계정 재사용 경로)
@@ -1330,6 +1996,7 @@ def register_migrate(body: MigrateRequest):
     recreate가 true면 노드를 고르지 않고 현재 노드에서 Pod를 다시 만든다(GPU 목록 갱신·재시작). 이때
     keep_changes(기본 true)면 컨테이너 변경분을 그 노드의 이미지로 구워 새 Pod에 이어 준다. 실행 중이던
     프로세스는 이어지지 않는다. 굽지 못하면 작업은 실패하고 기존 Pod는 그대로 남는다.
+    image를 주면(recreate=true, keep_changes=false일 때만) 새 Pod를 그 이미지로 만들고 결과의 image에 돌려준다.
     ---
     tags:
     - Operations
@@ -1348,6 +2015,11 @@ def register_migrate(body: MigrateRequest):
            "recreate": bool(body.recreate), "keep_changes": body.keep_changes is not False}
     if body.min_improvement_ratio is not None:
         job["min_improvement_ratio"] = body.min_improvement_ratio
+    if body.image:
+        job["image"] = body.image
+    if body.access_blocked:
+        job["access_blocked"] = True
+    job["decided_at"] = _now_ms()
     return _register_job("migrate", body.request_id, body.username, job)
 
 
@@ -1375,8 +2047,105 @@ def register_password_change(body: PasswordChangeRequest):
       400: {description: 입력 오류}
       409: {description: 같은 신청의 비밀번호 교체 작업이 아직 끝나지 않음}
     """
+    rejected = _reject_farm_only_operation("password")
+    if rejected:
+        return rejected
     job = {"username": body.username, "passwd_hash": body.passwd_hash}
     return _register_job("password", body.request_id, body.username, job)
+
+
+@app.route("/operations/home", methods=["POST"])
+@validate_body(HomeDeleteRequest)
+def register_home_delete(body: HomeDeleteRequest):
+    """
+    보존 기간이 지난 홈 삭제 작업 등록
+
+    사용이 끝난 계정의 홈을 NAS 에서 지우는 작업을 등록하고 바로 202를 돌려준다. 그 계정의 컨테이너가
+    남아 있거나, 생성·이동 작업이 돌고 있거나, 홈 소유자가 expected_uid 와 다르면 지우지 않고 작업을
+    실패로 끝낸다. 홈이 이미 없으면 성공이다(result.deleted 가 false). 계정과 uid 는 그대로 둔다.
+    결과는 GET /operations/home/<request_id>로 조회한다.
+    ---
+    tags:
+    - Operations
+    parameters:
+      - in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/HomeDeleteRequest'
+    responses:
+      202: {description: 등록됨}
+      400: {description: 입력 오류}
+      409: {description: 같은 번호의 홈 삭제 작업이 아직 끝나지 않음}
+    """
+    rejected = _reject_farm_only_operation("home")
+    if rejected:
+        return rejected
+    job = {"username": body.username, "expected_uid": body.expected_uid}
+    return _register_job("home", body.request_id, body.username, job)
+
+
+@app.route("/operations/port", methods=["POST"])
+@validate_body(PortChangeRequest)
+def register_port_change(body: PortChangeRequest):
+    """
+    추가 포트 변경 작업 등록
+
+    떠 있는 Pod 의 추가 포트를 ports(바뀐 뒤 전체 목록)에 맞추는 작업을 등록하고 바로 202를 돌려준다.
+    Pod 는 다시 만들지 않는다 — 빠진 포트의 Service 와 외부 포트를 놓고, 새 포트의 외부 포트를 잡아 Service 를
+    만든다. 기본 포트(ssh·jupyter)와 noVNC 포트는 건드리지 않는다. 이미 맞춰진 조각은 그대로 두므로 실패한
+    작업은 다시 등록하면 이어서 끝난다.
+    결과는 GET /operations/port/<request_id>로 조회한다(result.ports 는 기본 포트를 포함한 전체 목록).
+    ---
+    tags:
+    - Operations
+    parameters:
+      - in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/PortChangeRequest'
+    responses:
+      202: {description: 등록됨}
+      400: {description: 입력 오류(예약 포트, 중복, 개수 초과 포함)}
+      409: {description: 같은 번호의 포트 변경 작업이 아직 끝나지 않음}
+    """
+    job = {"username": body.username, "pod_name": body.pod_name,
+           "ports": [p.model_dump() for p in body.ports]}
+    if body.access_blocked:
+        job["access_blocked"] = True
+    job["decided_at"] = _now_ms()
+    return _register_job("port", body.request_id, body.username, job)
+
+
+@app.route("/operations/access", methods=["POST"])
+@validate_body(AccessChangeRequest)
+def register_access_change(body: AccessChangeRequest):
+    """
+    계정 접속 차단·해제 작업 등록
+
+    계정의 모든 Pod 의 모든 접속 포트(ssh·jupyter·추가 포트)를 막거나 푸는 작업을 등록하고 바로 202를 돌려준다.
+    Pod 와 외부 포트 배정은 건드리지 않는다 — Service 가 Pod 를 가리키지 않게만 바꾸므로, 풀면 같은 포트로
+    다시 접속된다. 계정에 Pod 가 없으면 할 일 없이 성공으로 끝난다. 이미 맞춰진 Service 는 그대로 두므로
+    실패한 작업은 다시 등록하면 이어서 끝난다. 더 나중에 등록된 작업이 이미 반대 상태로 맞춰 놓았으면 아무것도
+    바꾸지 않고 ACCESS_SUPERSEDED 실패로 끝난다.
+    결과는 GET /operations/access/<request_id>로 조회한다(result.services 는 대상 Service 수).
+    ---
+    tags:
+    - Operations
+    parameters:
+      - in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/AccessChangeRequest'
+    responses:
+      202: {description: 등록됨}
+      400: {description: 입력 오류}
+      409: {description: 같은 번호의 접속 작업이 아직 끝나지 않음}
+    """
+    job = {"username": body.username, "blocked": body.blocked, "decided_at": _now_ms()}
+    return _register_job("access", body.request_id, body.username, job)
 
 
 @app.route("/operations/group", methods=["POST"])
@@ -1386,7 +2155,7 @@ def register_group_change(body: GroupJobRequest):
     공용 그룹 작업 등록
 
     그룹 생성(op=create), 사용자의 그룹 추가(op=add)·제거(op=remove)를 작업으로 등록하고 바로 202를
-    돌려준다. 제어기가 AD · 계정 원장 · NAS 팀 디렉터리 · 떠 있는 Pod 를 차례로 맞춘다. 이미 맞춰진 조각은
+    돌려준다. 제어기가 AD · 계정 원장 · 떠 있는 Pod 를 차례로 맞춘다. 이미 맞춰진 조각은
     그대로 두므로 실패한 작업은 다시 등록하면 이어서 끝난다. 이름 충돌·없는 사용자나 그룹처럼 다시 해도
     같은 결과인 입력은 등록하지 않고 바로 거절한다.
     결과는 GET /operations/group/<request_id>로 조회한다(create 는 result.gid 에 배정된 번호).
@@ -1405,6 +2174,9 @@ def register_group_change(body: GroupJobRequest):
       404: {description: 사용자 또는 그룹 없음}
       409: {description: 이름·번호 충돌, 기본 그룹 제거, 또는 같은 번호의 작업이 아직 끝나지 않음}
     """
+    rejected = _reject_farm_only_operation("group")
+    if rejected:
+        return rejected
     try:
         if body.op == "create":
             check_group_create(body.name, body.gid, body.members)
@@ -1434,7 +2206,7 @@ def get_job_result(kind, request_id):
     tags:
     - Operations
     parameters:
-      - {in: path, name: kind, required: true, type: string, enum: [provision, revoke, migrate, password, group]}
+      - {in: path, name: kind, required: true, type: string, enum: [provision, revoke, migrate, password, group, home, port, access]}
       - {in: path, name: request_id, required: true, type: string}
     responses:
       200: {description: 조회 성공}
@@ -1447,20 +2219,52 @@ def get_job_result(kind, request_id):
     conn = get_log_db_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT phase, error_code, created_at, job_id FROM operation_log "
-                "WHERE request_id=%s AND action=%s ORDER BY id DESC LIMIT 1",
-                (str(key), action.value),
-            )
+            if kind == "provision":
+                query = ("SELECT op.phase, op.error_code, op.created_at, op.job_id, op.username, "
+                         "op.target_state, origin.target_state FROM operation_log op "
+                         "LEFT JOIN operation_log origin ON origin.id=op.job_id "
+                         "WHERE op.request_id=%s AND op.action=%s ORDER BY op.id DESC LIMIT 1")
+            else:
+                query = ("SELECT phase, error_code, created_at, job_id FROM operation_log "
+                         "WHERE request_id=%s AND action=%s ORDER BY id DESC LIMIT 1")
+            cur.execute(query, (str(key), action.value))
             row = cur.fetchone()
     finally:
         conn.close()
     if row is None:
         return jsonify({"request_id": request_id, "kind": kind, "phase": "none"}), 200
-    phase, error_code, created_at, job_id = row
-    return jsonify({"request_id": request_id, "kind": kind, "job_id": job_id, "phase": phase,
+    if kind != "provision":
+        phase, error_code, created_at, job_id = row
+        return jsonify({"request_id": request_id, "kind": kind, "job_id": job_id, "phase": phase,
+                        "error_code": error_code, "updated_at": str(created_at),
+                        "result": load_job_result(action.value, key)}), 200
+    phase, error_code, created_at, job_id, username, terminal, origin = row
+    result = None
+    stored = document(terminal)
+    receipt = document(origin)
+    if phase == Phase.SUCCESS.value:
+        if "result" in stored:
+            result = stored["result"]
+        else:
+            # Old releases cached by request alone; only an unambiguous,
+            # single-attempt result can be assigned to a pre-upgrade job.
+            old = load_job_result(action.value, key)
+            if old is not None:
+                conn = get_log_db_connection()
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT COUNT(*), MAX(id) FROM operation_log WHERE request_id=%s "
+                                    "AND action=%s AND phase='START' AND job_id=id", (str(key), action.value))
+                        count, only = cur.fetchone()
+                        if count == 1 and only == job_id:
+                            result = old
+                finally:
+                    conn.close()
+    return jsonify({"request_id": request_id, "kind": kind, "job_id": job_id, "username": username, "phase": phase,
                     "error_code": error_code, "updated_at": str(created_at),
-                    "result": load_job_result(action.value, key)}), 200
+                    "approval_identity": receipt.get("approval_identity"), "retry_after_job_id": receipt.get("retry_after_job_id"),
+                    "approval_retry_safe": phase == "FAIL" and stored.get("approval_retry_safe") is True,
+                    "result": result}), 200
 
 
 # 한 신청에서 돌려줄 최근 작업 수. 재승인·재회수가 반복돼도 응답이 커지지 않게 한다.
@@ -1565,11 +2369,20 @@ def get_job_steps(kind, request_id):
             "probe": resource_type if act in probe_actions else None,
             # 재시도 행의 resource_type은 다시 돌린 단계 이름이다
             "step": resource_type if phase == Phase.RETRY.value else None,
+            # 그 밖의 행은 단계가 다룬 대상(account·groups·new_groups·replication 등) — 같은 action 이라도
+            # 화면이 계정 생성과 공유 그룹 반영을 가려 보여 줄 수 있게 한다.
+            "resource": resource_type if act not in probe_actions and phase != Phase.RETRY.value else None,
             "error_code": error_code, "summary": _step_summary(detail),
         })
     return jsonify({"request_id": str(request_id), "kind": kind,
                     "jobs": [jobs[job_id] for job_id in job_ids]}), 200
 
+
+
+if KUBERNETES_CLIENT_VALIDATE_AT_STARTUP:
+    # Helm 배포는 이 검사를 켠다. ServiceAccount 토큰/CA가 잘못된 Pod가 readiness만
+    # 통과한 뒤 첫 사용자 작업에서야 실패하지 않도록 프로세스 시작 자체를 중단한다.
+    load_k8s()
 
 
 if __name__ == "__main__":

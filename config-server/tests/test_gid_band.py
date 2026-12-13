@@ -122,3 +122,79 @@ def test_corrupt_record_stops_allocation(etc, group_job):
     r = group_job("create", **{"name": "teamx"})
     assert r.phase == "FAIL" and r.error == "ISSUED_ID_RECORD_FAILED"
     assert "teamx" not in _gids()
+
+
+@pytest.mark.parametrize("occupied", ["", "group", "other_primary", "missing_home", "foreign_home"])
+def test_register_legacy_numeric_pair_preserves_private_gid_and_rejects_collisions(etc, logs, monkeypatch, occupied):
+    etc(passwd=["other:x:30008:30005::/home/other:/bin/bash"] if occupied == "other_primary" else [],
+        group=["othergroup:x:30005:"] if occupied == "group" else [])
+    old_pw, old_groups = main.read_passwd_lines(), main.read_group_lines()
+    monkeypatch.setattr(main, "user_home_owner_uid", lambda _name: {"missing_home": None, "foreign_home": 30099}.get(occupied, 30006))
+    monkeypatch.setattr(main, "other_homes_owned_by", lambda *_: [])
+    ctx = {"request_id": "15", "name": "newbie", "pg_name": "primary", "expected_gid": 30005,
+           "expected_uid": 30006, "home_must_exist": True, "supp_groups": [], "gecos": "", "plaintext_pw": "test"}
+    if occupied:
+        with pytest.raises(main.StepFailed) as caught:
+            provision.step_create_account(ctx)
+        expected = "EXPECTED_GID_CONFLICT" if occupied in ("group", "other_primary") else "HOME_OWNER_MISMATCH"
+        assert caught.value.body["error"] == expected
+        assert main.read_passwd_lines() == old_pw
+        assert main.read_group_lines() == old_groups
+        return
+    provision.step_create_account(ctx)
+    assert (ctx["uid"], ctx["gid"]) == (30006, 30005)
+    assert _gids()["primary"] == 30005
+    assert main.read_issued_id_max("uid") == 30006
+
+
+@pytest.mark.parametrize("problem", ["", "ad_missing", "lost_home", "shared_home", "ledger_collision"])
+def test_legacy_lab_import_only_registers_a_proved_external_identity(etc, logs, monkeypatch, problem):
+    etc(passwd=["other:x:10104:11000::/home/other:/bin/bash"] if problem == "ledger_collision" else [])
+    before_pw, before_group = main.read_passwd_lines(), main.read_group_lines()
+    before_issued = main.read_issued_id_max("uid")
+    monkeypatch.setattr(main, "CLUSTER_ID", "LAB")
+    monkeypatch.setitem(main.app.config, "KRB5_REALM", "LAB.TEST")
+    calls = []
+    def read_only(command):
+        calls.append(command)
+        assert command == "verify-existing newbie 10104 10103 primary"
+        return "" if problem == "ad_missing" else "existing"
+    monkeypatch.setattr(main, "_farm_ad_ssh", read_only)
+    monkeypatch.setattr(main, "user_home_owner_uid", lambda _: None if problem == "lost_home" else 10104)
+    monkeypatch.setattr(main, "other_homes_owned_by", lambda *_, **opts: ["other"] if problem == "shared_home" else [])
+    identity = {"uid": 10104, "gid": 10103, "group": "primary"}
+    ctx = dict(_account_ctx("newbie"), username="newbie", pg_name="primary", expected_uid=10104,
+               expected_gid=10103, home_must_exist=True, legacy_identity=identity)
+    if problem:
+        with pytest.raises(main.StepFailed):
+            provision.step_create_account(ctx)
+        assert main.read_passwd_lines() == before_pw and main.read_group_lines() == before_group
+    else:
+        provision.step_create_account(ctx)
+        assert (ctx["uid"], ctx["gid"]) == (10104, 10103) and _gids()["primary"] == 10103
+        assert main.read_issued_id_max("uid") == before_issued
+        provision.step_create_account(_account_ctx("fresh"))
+        assert _uids()["fresh"] >= 21000
+    assert calls and set(calls) == {"verify-existing newbie 10104 10103 primary"}
+
+
+def test_untrusted_uid_never_claims_an_existing_home_even_during_publish(etc, logs, monkeypatch):
+    etc()
+    monkeypatch.setattr(main, "user_home_owner_uid", lambda _: 21000)
+    ctx = dict(_account_ctx("newbie"), new_home_only=True)
+    with pytest.raises(main.StepFailed) as rejected:
+        provision.step_create_account(ctx)
+    assert rejected.value.body["error"] == "HOME_OWNER_MISMATCH"
+    assert "newbie" not in _uids()
+    monkeypatch.setattr(main, "create_user_home_directory", lambda *_: False)
+    monkeypatch.setattr(main, "_rollback_user", lambda *_: pytest.fail("unconfirmed home must preserve the ledger"))
+    with pytest.raises(main.StepFailed) as failed:
+        provision.step_create_home(dict(ctx, uid=21000, gid=21000))
+    assert failed.value.body["error"] == "HOME_CREATION_UNCONFIRMED"
+
+
+def test_legacy_retry_never_infers_ownership_from_existing_secret_or_removes_external_resources():
+    from application import jobs
+    ctx = {"legacy_identity": {"uid": 10104, "gid": 10103, "group": "primary"}}
+    assert jobs._observe_krb5_principal(ctx) is False
+    assert jobs._compensate_provision("provision", ctx, ctx, {"step_create_krb5_principal"}) == "preserved_existing_account"

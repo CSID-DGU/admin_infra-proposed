@@ -39,16 +39,20 @@ def _request_id(value):
     return str(int(text))
 
 
+# 접속이 차단된 계정의 작업이 새로 만드는 Service 도 막힌 채로 만들게 하는 표시(이동·포트 변경 공통). 생성 작업에는
+# 없다 — 접속이 차단된 계정에는 컨테이너를 새로 만들지 않는다(admin_be 가 승인을 거절한다).
+ACCESS_BLOCKED_DESCRIPTION = "true면 이 작업이 만드는 접속 포트를 막힌 채로 만든다(접속이 차단된 계정)"
+
 _VALID_UNIX_NAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 
 
 def is_valid_unix_name(value: str) -> bool:
     """본문이 아닌 경로로 받은 사용자·그룹 이름을 같은 규칙으로 거를 때 쓴다."""
-    return bool(_VALID_UNIX_NAME_RE.match(value))
+    return bool(_VALID_UNIX_NAME_RE.fullmatch(value))
 
 
 def _unix_name(value: str) -> str:
-    if not _VALID_UNIX_NAME_RE.match(value):
+    if not _VALID_UNIX_NAME_RE.fullmatch(value):
         raise ValueError("이름은 [a-z_]로 시작하는 32자 이하의 소문자·숫자·_·- 여야 합니다")
     return value
 
@@ -70,7 +74,10 @@ def _pod_name(value):
 
 class SupplementaryGroup(RequestBody):
     name: UnixName = Field(examples=["ascp"])
-    gid: int = Field(examples=[20004])
+    # 비어 있으면 아직 인프라에 없는 새 공유 그룹이다(admin_be 의 승인 대기 그룹). 생성 작업이 이 이름으로
+    # gid 를 정해 그룹을 만들고, 정한 gid 를 작업 결과(result.groups)로 돌려준다.
+    gid: Optional[int] = Field(default=None, ge=1, examples=[20004],
+                               description="생략하면 새 그룹 — 생성 작업이 gid 를 발급한다")
 
 
 class ProvisionAccount(RequestBody):
@@ -87,6 +94,9 @@ class ProvisionAccount(RequestBody):
         default=None, ge=1,
         description="이 사용자가 예전에 쓰던 UID. 원장에 같은 이름·UID의 계정이 남아 있으면 새로 만들지 않고 이어받는다. "
                     "원장에 없으면 NAS 홈 소유자가 이 값과 같을 때 새 번호 대신 이 번호로 계정을 만든다")
+
+    expected_gid: Optional[int] = Field(default=None, ge=1, strict=True,
+                                         description="expected_uid와 함께 보낼 정확한 기본 GID. 홈 디렉터리 그룹과 별개다.")
 
     @field_validator("passwd_hash")
     @classmethod
@@ -116,6 +126,8 @@ class ProvisionAccount(RequestBody):
 
     @model_validator(mode="after")
     def _exactly_one_password(self):
+        if self.expected_gid is not None and self.expected_uid is None:
+            raise ValueError("expected_gid requires expected_uid")
         if (self.passwd_hash is None) == (self.passwd_base64 is None):
             raise ValueError("passwd_hash와 passwd_base64 중 하나만 보내야 합니다")
         return self
@@ -128,6 +140,10 @@ class ProvisionAccount(RequestBody):
 
 
 class ProvisionRequest(RequestBody):
+    retry_after_job_id: Optional[int] = Field(default=None, strict=True, ge=1, le=2**63 - 1,
+        description="관리자의 명시 재승인. 쓰기 전 실패가 확인된 직전 기존 홈 승인 작업 번호.")
+    account_must_exist: bool = Field(default=False, description="기존 대장 계정의 동일한 UID/GID가 없으면 중단한다.")
+    home_must_exist: bool = Field(default=False, description="기존 NAS 홈 연결. 홈이 없으면 생성을 중단한다.")
     request_id: str = Field(description="admin_be 신청 번호(양의 정수)", examples=["4821"])
     username: UnixName = Field(examples=["exp-np-001"])
     account: Optional[ProvisionAccount] = None
@@ -194,11 +210,23 @@ class MigrateRequest(RequestBody):
     recreate: Optional[bool] = Field(default=None, description="true면 현재 노드에서 Pod를 다시 만든다")
     keep_changes: Optional[bool] = Field(default=None, description="recreate일 때 컨테이너 변경분을 구워 유지(기본 true). "
                                                                    "false면 기본 이미지로 초기화")
+    image: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$",
+                                 description="recreate이면서 keep_changes=false일 때 새 Pod를 이 이미지로 만든다. "
+                                             "생략하면 신청에 묶인 이미지", examples=["dguailab/decs:2"])
     nodes: List[str] = Field(default_factory=list, validate_default=True,
                              description="후보 노드 목록(현재 노드 포함). recreate면 쓰지 않는다",
                              examples=[["farm1", "farm2"]])
     min_improvement_ratio: Optional[float] = Field(default=None, ge=0, le=1, description="생략하면 기본값 0.2")
     force: Optional[bool] = Field(default=None, description="true면 개선 비율을 보지 않고 가장 여유 있는 노드로 이전")
+    access_blocked: Optional[bool] = Field(default=None, description=ACCESS_BLOCKED_DESCRIPTION)
+
+    @field_validator("image")
+    @classmethod
+    def _image_only_on_reset_recreate(cls, value, info):
+        # 구운 변경분은 옛 이미지 위에 쌓여 있어 이미지를 바꾸면 이어 줄 수 없다. 노드를 옮길 때는 쓰지 않는다.
+        if value is not None and not (info.data.get("recreate") and info.data.get("keep_changes") is False):
+            raise ValueError("image requires recreate=true and keep_changes=false")
+        return value
 
     @field_validator("nodes")
     @classmethod
@@ -282,8 +310,86 @@ class PasswordChangeRequest(RequestBody):
         return value
 
 
+class HomeDeleteRequest(RequestBody):
+    """보존 기간이 지난 홈 삭제 작업 등록. 홈 소유자가 expected_uid 와 다르면 지우지 않는다."""
+    request_id: str = Field(description="admin_be 홈 정리 번호(양의 정수)", examples=["7"])
+    username: UnixName = Field(examples=["exp-np-001"])
+    expected_uid: int = Field(gt=0, description="admin_be 가 아는 이 계정의 uid", examples=[50001])
+
+    @field_validator("request_id", mode="before")
+    @classmethod
+    def _rid(cls, value):
+        return _request_id(value)
+
+
+# 포트 변경이 건드리지 않는 포트: 모든 Pod 의 기본 포트(ssh·jupyter)와 Pod 기동 때만 켤 수 있는 noVNC.
+PROTECTED_PORTS = frozenset({22, 8888, 6080})
+# 용도 이름으로 기본 포트를 찾고(ssh·jupyter) noVNC 를 켜므로(novnc·vnc), 추가 포트의 용도로는 받지 않는다.
+RESERVED_PURPOSES = frozenset({"ssh", "jupyter", "novnc", "vnc"})
+MAX_EXTRA_PORTS = 10
+
+
+class PortSpec(RequestBody):
+    internal_port: int = Field(ge=1, le=65535, examples=[3000])
+    # nodeport_allocations.purpose 가 255자다.
+    usage_purpose: str = Field(default="custom", min_length=1, max_length=255, examples=["웹 서버"])
+
+    @field_validator("internal_port", mode="before")
+    @classmethod
+    def _port(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("internal_port는 정수여야 합니다")
+        return value
+
+    @field_validator("usage_purpose")
+    @classmethod
+    def _purpose(cls, value):
+        if value.lower() in RESERVED_PURPOSES:
+            raise ValueError(f"usage_purpose로 쓸 수 없는 이름입니다: {value}")
+        return value
+
+
+class PortChangeRequest(RequestBody):
+    """떠 있는 Pod 의 추가 포트 변경 작업 등록. ports 는 바뀐 뒤 추가 포트 전체 목록이다(빈 목록이면 모두 뺀다)."""
+    request_id: str = Field(description="admin_be 포트 작업 번호(양의 정수)", examples=["7"])
+    username: UnixName = Field(examples=["exp-np-001"])
+    pod_name: str = Field(examples=["ailab-exp-np-001-7f3a9c21"])
+    ports: List[PortSpec] = Field(max_length=MAX_EXTRA_PORTS)
+    access_blocked: Optional[bool] = Field(default=None, description=ACCESS_BLOCKED_DESCRIPTION)
+
+    @field_validator("request_id", mode="before")
+    @classmethod
+    def _rid(cls, value):
+        return _request_id(value)
+
+    @model_validator(mode="after")
+    def _ports(self):
+        if not self.pod_name.startswith(POD_NAME_PREFIX):
+            raise ValueError(f"pod_name은 {POD_NAME_PREFIX}로 시작해야 합니다")
+        numbers = [p.internal_port for p in self.ports]
+        if len(set(numbers)) != len(numbers):
+            raise ValueError("같은 internal_port를 두 번 보낼 수 없습니다")
+        reserved = sorted(PROTECTED_PORTS.intersection(numbers))
+        if reserved:
+            raise ValueError(f"기본 포트·noVNC 포트는 바꿀 수 없습니다: {reserved}")
+        return self
+
+
+class AccessChangeRequest(RequestBody):
+    """계정의 접속 차단·해제 작업 등록. 그 계정의 모든 Pod 의 모든 접속 포트가 대상이다."""
+    request_id: str = Field(description="admin_be 접속 작업 번호(양의 정수)", examples=["7"])
+    username: UnixName = Field(examples=["exp-np-001"])
+    blocked: bool = Field(description="true면 차단, false면 해제")
+
+    @field_validator("request_id", mode="before")
+    @classmethod
+    def _rid(cls, value):
+        return _request_id(value)
+
+
 REQUEST_MODELS = (ProvisionRequest, RevokeRequest, DeletePodRequest, MigrateRequest,
-                  GroupJobRequest, PasswordChangeRequest)
+                  GroupJobRequest, PasswordChangeRequest, HomeDeleteRequest, PortChangeRequest,
+                  AccessChangeRequest)
 
 
 def _errors(exc: ValidationError):

@@ -1,11 +1,16 @@
+{{- if .Values.cronjobs.gpuCheck.enabled }}
+{{- $disk := .Values.cronjobs.gpuCheck.diskUsage | default dict }}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
   name: {{ include "containerssh-config-server.fullname" . }}-gpu-check
   namespace: {{ .Values.config.namespace }}
   labels:
+    {{- include "containerssh-config-server.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gpu-check
     app: containerssh-config-server
 spec:
+  suspend: {{ .Values.cronjobs.gpuCheck.suspend }}
   # GPU 유실은 발견이 늦어질수록 사용자가 오래 방치되므로 krb5-reconcile(30분)보다 짧게 잡는다.
   schedule: "*/10 * * * *"
   # 앞 실행이 끝나지 않았으면 새로 만들지 않고, 끝나지 않는 실행은 제한 시간에 끊는다. 둘 다 없으면
@@ -18,29 +23,62 @@ spec:
       template:
         metadata:
           labels:
+            {{- include "containerssh-config-server.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: gpu-check
             app: containerssh-config-server
         spec:
-          serviceAccountName: config-server
+          serviceAccountName: {{ include "containerssh-config-server.serviceAccountName" . }}
           restartPolicy: OnFailure
+          # API·제어기 및 krb5-reconcile과 같은 클러스터 관리 데스크톱에서 실행한다.
+          # 클러스터별 nodeSelector/toleration은 FARM/LAB values가 각각 지정한다.
+          {{- with .Values.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           containers:
             - name: gpu-check
-              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              image: {{ include "containerssh-config-server.image" . | quote }}
               imagePullPolicy: {{ .Values.image.pullPolicy }}
               command: ["python", "check_gpu_pods.py"]
+              # check_gpu_pods.py imports main.py. Keep its cluster identity, storage safety,
+              # credentials, and callback settings on the same contract as the API/controller.
               env:
-                - name: NAMESPACE
-                  value: "{{ .Values.config.namespace }}"
-                - name: ADMIN_BE_INTERNAL_URL
-                  value: "{{ .Values.infra.adminBeInternalUrl }}"
-                # admin_be /api/internal/** 호출에 필요한 내부 API 토큰
-                - name: CONFIG_API_TOKEN
-                  valueFrom:
-                    secretKeyRef:
-                      name: "{{ .Values.apiToken.secretName }}"
-                      key: token
+                {{- include "containerssh-config-server.env" . | nindent 16 }}
                 - name: INFRA_SLACK_WEBHOOK_URL
                   valueFrom:
                     secretKeyRef:
-                      name: config-server-infra-slack-secret
+                      name: {{ include "containerssh-config-server.slackSecretName" . | quote }}
                       key: webhookUrl
                       optional: true
+                {{- with $disk }}
+                {{- if .enabled }}
+                - name: DISK_WARN_RATIO
+                  value: {{ .warnRatio | quote }}
+                - name: DISK_CRIT_RATIO
+                  value: {{ .critRatio | quote }}
+                - name: DISK_NOTICE_INTERVAL_SEC
+                  value: {{ .intervalSec | quote }}
+                - name: DISK_STATS_TOKEN_PATH
+                  value: /var/run/secrets/provi-disk-stats/token
+                {{- end }}
+                {{- end }}
+              {{- if $disk.enabled }}
+              volumeMounts:
+                - name: disk-stats-token
+                  mountPath: /var/run/secrets/provi-disk-stats
+                  readOnly: true
+              {{- end }}
+          {{- if $disk.enabled }}
+          volumes:
+            - name: disk-stats-token
+              secret:
+                secretName: {{ include "containerssh-config-server.fullname" . }}-disk-stats-token
+                items:
+                  - key: token
+                    path: token
+          {{- end }}
+{{- end }}

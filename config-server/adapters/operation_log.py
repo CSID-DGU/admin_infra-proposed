@@ -95,12 +95,23 @@ class Action(str, Enum):
     CHANGE_PASSWORD = "CHANGE_PASSWORD"
     # 공용 그룹 생성·멤버 추가·제거. admin_be 그룹 작업 번호에 딸린 작업이라 request_id에 접두어가 붙는다.
     CHANGE_GROUP = "CHANGE_GROUP"
+    # 보존 기간이 지난 홈 삭제. admin_be 홈 정리 번호에 딸린 작업이라 request_id에 접두어가 붙는다.
+    # 실제로 지운 단계는 DELETE_HOME 으로 따로 남는다(홈이 이미 없으면 남지 않는다).
+    PURGE_HOME = "PURGE_HOME"
+    # 떠 있는 Pod 의 추가 포트 변경. admin_be 포트 작업 번호에 딸린 작업이라 request_id에 접두어가 붙는다.
+    CHANGE_PORT = "CHANGE_PORT"
+    # 계정의 접속 차단·해제. admin_be 접속 작업 번호에 딸린 작업이라 request_id에 접두어가 붙는다.
+    CHANGE_ACCESS = "CHANGE_ACCESS"
     # 컨테이너 준비 대기(WAIT_READY) 안의 세부 단계. Pod 이벤트로 판정하며 다른 단계와 같이 START/SUCCESS/FAIL로 남는다.
     PULL_IMAGE = "PULL_IMAGE"            # 노드에 이미지를 받는 중 (이미 있으면 기록되지 않음)
     START_CONTAINER = "START_CONTAINER"  # 이미지 준비 뒤 컨테이너 생성·시작·준비 확인
     MOUNT_VOLUME = "MOUNT_VOLUME"        # 볼륨 마운트 재시도 중
     # 같은 노드에서 Pod를 다시 만들기 전에 컨테이너 변경분을 그 노드의 이미지로 굽는다.
     COMMIT_IMAGE = "COMMIT_IMAGE"
+    # Pod 별 독립 NFS client. Pod 를 만들기 전에 노드가 그 Pod 전용 NFS client 로 NAS 를 마운트하고(ATTACH),
+    # Pod 를 지운 뒤 노드에서 지운다(DETACH). Kerberos 를 쓰는 환경에서 기록된다.
+    ATTACH_POD_NFS = "ATTACH_POD_NFS"
+    DETACH_POD_NFS = "DETACH_POD_NFS"
 
 
 class Phase(str, Enum):
@@ -150,6 +161,7 @@ def log_operation(
     job_id=None,
     target_state=None,
     start_job=False,
+    connection=None,
     timeouts=None,
 ):
     """
@@ -185,7 +197,7 @@ def log_operation(
 
     conn = None
     try:
-        conn = get_log_db_connection(**(timeouts or {}))
+        conn = connection if connection is not None else get_log_db_connection(**(timeouts or {}))
 
         if duration_ms is None and phase_value in (Phase.SUCCESS.value, Phase.FAIL.value, Phase.UNKNOWN.value):
             duration_ms = _lookup_elapsed_ms(conn, request_id, action_value, attempt)
@@ -217,5 +229,5 @@ def log_operation(
         if raise_errors:
             raise
     finally:
-        if conn is not None:
+        if conn is not None and connection is None:
             conn.close()

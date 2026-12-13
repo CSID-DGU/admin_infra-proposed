@@ -81,7 +81,7 @@ def provision(e, rid, username):
 
 def keytab_secret_too(e, monkeypatch):
     """principal 생성 대역이 keytab Secret 도 남기게 해서 관찰기가 효과를 확인할 수 있게 한다."""
-    def create(name, uid, gid):
+    def create(name, uid, gid, *, request_id):
         e.calls.append(("krb5_principal", (name,)))
         e.v1.secrets[f"krb5-keytab-{name}"] = {"data": {}, "owners": []}
     monkeypatch.setattr(main, "_create_krb5_principal_and_secret", create)

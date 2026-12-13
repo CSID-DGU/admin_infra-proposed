@@ -1,0 +1,195 @@
+# This chart is a singleton. Install it as release `master-admin` in namespace
+# `provi-admin`. Its defaults intentionally describe a non-public, non-writing
+# shadow. Image digests and source provenance are required at render time.
+# RESTORE is the only mode allowed to initialize empty PVs. It keeps both
+# application replicas at zero and creates no ingress. SHADOW and ACTIVE refuse
+# to start either datastore without verified restore receipts.
+dataMode: SHADOW
+runtimeMode: SHADOW
+
+activation:
+  # ACTIVE is rejected unless the deployment workflow has proved that the old
+  # writer is stopped and the final database/Redis synchronization completed.
+  confirmSingleWriter: false
+
+provenance:
+  infraSha: ""
+  # MySQL/Redis는 애플리케이션 차트 변경만으로 재기동하지 않는다. 비워 두면
+  # infraSha를 따르지만, ACTIVE 정본은 현재 데이터스토어 Pod template의 SHA를
+  # 명시적으로 고정한다.
+  datastoreInfraSha: ""
+  backendSha: ""
+  frontendSha: ""
+
+adminBackend:
+  replicas: 1
+  service:
+    # LAB Config Server must call the backend-only lifecycle endpoints without
+    # passing through the public frontend nginx, which deliberately rejects
+    # /api/internal and config mutation paths. Keep this private by default;
+    # ACTIVE explicitly enables the reviewed LAB-facing NodePort.
+    type: ClusterIP
+    nodePort: null
+    externalTrafficPolicy: ""
+  # The Master-local monitoring service is fixed so ACTIVE cannot silently
+  # inherit FARM's former localhost Prometheus endpoint.
+  prometheusBaseUrl: http://master-monitoring-prometheus.provi-monitoring.svc.cluster.local:9090
+  image:
+    repository: ""
+    digest: ""
+    pullPolicy: IfNotPresent
+  # Created outside Helm after secret-safe configuration synthesis. Helm never
+  # creates, prints, or adopts application credentials.
+  applicationSecretName: master-admin-be-config
+  farmReadOnlyCredential:
+    # A namespace-scoped, read-only FARM kubeconfig can be mounted for SHADOW
+    # validation and ACTIVE lifecycle reads.
+    enabled: false
+    secretName: master-admin-farm-readonly
+    key: kubeconfig
+    mountPath: /etc/provi/kubeconfigs/farm-readonly.yaml
+  labReadOnlyCredential:
+    # ACTIVE Backend가 LAB Config Server와 API를 조회할 때 사용하는 LAB
+    # namespace 한정 읽기 전용 kubeconfig다. Secret 값은 Helm이 만들거나
+    # release history에 저장하지 않는다.
+    enabled: false
+    secretName: master-admin-lab-readonly
+    key: kubeconfig
+    mountPath: /etc/provi/kubeconfigs/lab-readonly.yaml
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+      ephemeralStorage: 1Gi
+    limits:
+      memory: 1Gi
+
+adminFrontend:
+  replicas: 1
+  image:
+    repository: ""
+    digest: ""
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+      ephemeralStorage: 256Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+database:
+  # This Secret is also created outside Helm and is never included in release
+  # history. It contains only the Admin MySQL/Redis credentials.
+  secretName: master-admin-database
+  name: web_admin
+  keys:
+    mysqlRootPassword: mysql-root-password
+    mysqlUsername: mysql-username
+    mysqlPassword: mysql-password
+    redisPassword: redis-password
+
+mysql:
+  image:
+    repository: ""
+    digest: ""
+    pullPolicy: IfNotPresent
+  # SHADOW requires true; ACTIVE requires false. A restored clone therefore
+  # cannot become a second writer merely because a Pod starts.
+  readOnly: true
+  expectedReceiptSha256: ""
+  resources:
+    requests:
+      cpu: 250m
+      memory: 1Gi
+      ephemeralStorage: 1Gi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+redis:
+  image:
+    repository: ""
+    digest: ""
+    pullPolicy: IfNotPresent
+  # In SHADOW the Redis ACL allows only read-category commands.
+  readOnly: true
+  expectedReceiptSha256: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+      ephemeralStorage: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+storage:
+  mysql:
+    size: 100Gi
+  redis:
+    size: 10Gi
+  backup:
+    size: 100Gi
+
+ingress:
+  # No public route is created during shadow validation.
+  enabled: false
+  className: nginx
+  host: ""
+  # The production entry point is also used as https://<public-ip>:30081,
+  # which has no stable Host header.  Keep hostless routing an explicit
+  # ACTIVE-only choice instead of making it the default.
+  allowHostless: false
+  annotations: {}
+  tls:
+    enabled: false
+    secretName: ""
+
+networkPolicy:
+  enabled: true
+  ingressController:
+    namespaceSelector:
+      kubernetes.io/metadata.name: ingress-nginx
+    podSelector:
+      app.kubernetes.io/component: controller
+  # Paired with adminBackend.service.type=NodePort in ACTIVE. The two source
+  # ranges cover the LAB management node after egress SNAT and the LAB Pod
+  # CIDR when source addresses are preserved. LAB5/LAB10 host addresses are
+  # not admitted.
+  # The FARM controller reaches the NodePort through the management node SNAT.
+  allowFarmConfigCallback: false
+  backendLabIngress:
+    enabled: false
+    cidrs:
+      - 10.240.0.0/16
+      - 192.168.1.198/32
+      - 192.168.1.199/32
+  # Optional, explicit read-only dependency destinations (for example a FARM
+  # API reached with a read-only credential). Broad CIDRs are rejected.
+  backendExtraEgress: []
+  # - cidr: 192.168.2.198/32
+  #   ports: [6443]
+  # SHADOW Admin BE reads only the dedicated Prometheus Pod in the separate
+  # provi-monitoring namespace.  Keep this disabled during RESTORE, where the
+  # application replicas are zero.
+  backendMonitoringEgress:
+    enabled: false
+    namespace: provi-monitoring
+    prometheusLabel: master-monitoring-prometheus
+    port: 9090
+  # ACTIVE needs the same Google/Slack HTTPS and SMTP submission paths as the
+  # FARM Admin backend.  This rule excludes all private/link-local ranges and
+  # opens only TCP 443 and 587; FARM and in-cluster paths stay separately
+  # allowlisted above.
+  backendExternalEgress:
+    enabled: false
+    cidr: 0.0.0.0/0
+    except:
+      - 10.0.0.0/8
+      - 100.64.0.0/10
+      - 169.254.0.0/16
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+    ports: [443, 587]

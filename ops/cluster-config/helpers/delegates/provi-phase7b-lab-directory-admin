@@ -1,0 +1,429 @@
+#!/bin/bash
+# /usr/local/sbin/decs-ad-admin
+# decs-ad-admin 계정의 authorized_keys forced-command로만 실행됨. 직접 호출 금지.
+# AD DC에만 배포한다 — samba-tool은 로컬 samdb에 직접 쓴다.
+#
+# 액션:
+#   create <username> <uid> <gid>      AD 유저+전용 그룹(<username>_gid) 생성/갱신, keytab을 base64로 stdout에 출력
+#   delete <username>                  AD 유저만 삭제, 그룹은 보존
+#   group-create <그룹명> <gid>         공용(팀) 그룹 생성/확인. 이미 있고 gid가 다르거나 다른 그룹이 그 gid를 쓰면 실패
+#   group-addmember <그룹명> <username> 공용 그룹에 사용자를 멤버로 추가(멱등)
+#   group-removemember <그룹명> <username> 공용 그룹에서 사용자를 뺀다(멱등). 개인 그룹(_gid)은 거부
+#   await-replicated <username> <uid> 도메인의 모든 DC가 이 사용자를 uid로 돌려줄 때까지 기다린다(읽기 전용)
+#
+# create의 groupname을 username과 같게 하면 sAMAccountName 유일성 제약에 걸려 생성이 실패한다.
+# 그래서 groupname은 인자로 안 받고 <username>_gid로 고정 계산한다.
+#
+# 공용 그룹이 필요한 이유: 홈은 sec=krb5로 마운트되어 그룹 권한을 NAS가 AD 기준으로 판정한다.
+# 그룹 파일에만 써 두면 컨테이너 안에서만 보이고 NFS에는 아무 효력이 없다
+# (admin_infra-proposed#146). 보조 그룹 멤버십으로 접근이 되는 것은 2026-09-22에 실측 확인했다.
+
+set -eu
+
+CONFIG=/etc/provi/phase7b-lab-directory.env
+[ -f "$CONFIG" ] && [ ! -L "$CONFIG" ] || { echo "unsafe LAB helper config" >&2; exit 1; }
+[ "$(stat -c '%U:%G:%a:%h' "$CONFIG")" = 'root:root:644:1' ] \
+  || { echo "unsafe LAB helper config metadata" >&2; exit 1; }
+# The installer emits only validated shell assignment literals into this root-owned file.
+. "$CONFIG"
+printf '%s' "${LAB_KRB5_REALM:-}" | grep -Eq '^[A-Z0-9][A-Z0-9.-]{1,126}$' \
+  || { echo "invalid LAB realm" >&2; exit 1; }
+[[ "${LAB_NIS_DOMAIN:-}" == lab ]] \
+  || { echo "LAB NIS domain must be exact lowercase lab" >&2; exit 1; }
+
+VALID_NAME_RE='^[a-z_][a-z0-9_-]{0,31}$'
+VALID_ID_RE='^[0-9]+$'
+REALM="$LAB_KRB5_REALM"
+NIS_DOMAIN="$LAB_NIS_DOMAIN"
+# config-server의 SSH 한도(75초)보다 짧아야 한다. 마지막 조회 한 번(최대 15초)까지 더해도 넘지 않게 둔다.
+REPLICATION_WAIT_SECONDS=45
+
+read -r ACTION ARG1 ARG2 ARG3 ARG4 EXTRA <<< "${SSH_ORIGINAL_COMMAND:-}"
+
+# 2번째 인자는 액션에 따라 사용자명이거나 그룹명이다. 문자 규칙은 같다 —
+# 이 값이 samba-tool 인자와 LDAP 검색식에 들어가므로 여기서 먼저 막는다.
+[[ "$ARG1" =~ $VALID_NAME_RE ]] || { echo "invalid name" >&2; exit 1; }
+
+# 그룹의 gidNumber/msSFU30 속성을 맞춘다.
+# 세 번째 인자가 strict 면 이미 다른 gid가 박혀 있을 때 덮어쓰지 않고 실패한다. 공용 그룹은
+# 그 gid로 소유된 파일이 이미 있을 수 있어 말없이 바꾸면 전부 주인을 잃기 때문이다.
+# create(개인 그룹)는 strict를 쓰지 않는다 — 삭제된 계정을 같은 이름으로 다시 만들 때
+# 남아 있던 <사용자>_gid를 새 uid에 맞추는 기존 동작을 유지해야 한다.
+set_group_unix_attrs() {
+  DECS_AD_GROUPNAME="$1" DECS_AD_GROUP_GID="$2" DECS_AD_STRICT="${3:-}" DECS_AD_NIS_DOMAIN="$NIS_DOMAIN" python3 - <<'PY'
+import os
+from samba.auth import system_session
+from samba.param import LoadParm
+from samba.samdb import SamDB
+from ldb import FLAG_MOD_REPLACE, Message, MessageElement
+groupname = os.environ['DECS_AD_GROUPNAME']
+gid_value = os.environ['DECS_AD_GROUP_GID']
+nis_domain = os.environ['DECS_AD_NIS_DOMAIN']
+lp = LoadParm(); lp.load_default()
+samdb = SamDB(url=lp.private_path('sam.ldb'), session_info=system_session(), lp=lp)
+result = samdb.search(expression=f'(&(sAMAccountName={groupname})(objectClass=group))',
+                      attrs=['distinguishedName', 'gidNumber'])
+if not result:
+    raise SystemExit(f'AD group not found: {groupname}')
+current = result[0].get('gidNumber')
+if os.environ.get('DECS_AD_STRICT') == 'strict' and current is not None \
+        and str(current[0], 'utf-8') != gid_value:
+    raise SystemExit(
+        f'refusing to change gidNumber of {groupname}: '
+        f'{str(current[0], "utf-8")} -> {gid_value}')
+message = Message(result[0].dn)
+message['gidNumber'] = MessageElement(gid_value, FLAG_MOD_REPLACE, 'gidNumber')
+message['msSFU30NisDomain'] = MessageElement(nis_domain, FLAG_MOD_REPLACE, 'msSFU30NisDomain')
+message['msSFU30Name'] = MessageElement(groupname, FLAG_MOD_REPLACE, 'msSFU30Name')
+samdb.modify(message)
+PY
+}
+
+# 다른 그룹(사용자 개인 그룹 포함)이 이미 이 gid를 쓰고 있으면 실패한다. NAS는 gid를 먼저
+# 만들어진 그룹으로 풀기 때문에 같은 gid 그룹이 둘이면 나중 그룹의 권한이 옛 그룹 기준으로
+# 판정된다(admin_infra-proposed#180). 그룹을 만들기 전에 불러야 고아 그룹이 남지 않는다.
+assert_gid_unused_by_others() {
+  DECS_AD_GROUPNAME="$1" DECS_AD_GROUP_GID="$2" python3 - <<'PY'
+import os
+from samba.auth import system_session
+from samba.param import LoadParm
+from samba.samdb import SamDB
+groupname = os.environ['DECS_AD_GROUPNAME']
+gid_value = os.environ['DECS_AD_GROUP_GID']
+lp = LoadParm(); lp.load_default()
+samdb = SamDB(url=lp.private_path('sam.ldb'), session_info=system_session(), lp=lp)
+result = samdb.search(expression=f'(&(objectClass=group)(gidNumber={gid_value}))',
+                      attrs=['sAMAccountName'])
+others = sorted(str(r['sAMAccountName'][0], 'utf-8') for r in result
+                if str(r['sAMAccountName'][0], 'utf-8') != groupname)
+if others:
+    raise SystemExit(f'gid {gid_value} already used by AD group: {", ".join(others)}')
+PY
+}
+
+# 이미 멤버면 addmembers가 0이 아닌 코드로 끝난다 — 멤버 목록을 직접 확인해 멱등으로 만든다.
+ensure_group_member() {
+  local groupname="$1" username="$2"
+  if ! samba-tool group addmembers "$groupname" "$username" >/dev/null 2>&1; then
+    local members
+    members="$(samba-tool group listmembers "$groupname")"
+    grep -qFx "$username" <<< "$members"
+  fi
+}
+
+# 멤버가 아니면 removemembers가 0이 아닌 코드로 끝난다 — 추가와 같은 방식으로 멱등으로 만든다.
+ensure_not_group_member() {
+  local groupname="$1" username="$2"
+  if ! samba-tool group removemembers "$groupname" "$username" >/dev/null 2>&1; then
+    local members
+    members="$(samba-tool group listmembers "$groupname")"
+    ! grep -qFx "$username" <<< "$members"
+  fi
+}
+
+export_user_keytab() (
+  set -e
+  local dir
+  dir="$(mktemp -d)"
+  trap 'rm -rf -- "$dir"' EXIT
+  samba-tool domain exportkeytab "$dir/keytab" --principal="${USERNAME}@${REALM}" >/dev/null
+  if [[ "$ACTION" == prepare || "$ACTION" == export-existing ]]; then printf '%s ' "$1"; fi
+  base64 -w0 "$dir/keytab"
+)
+
+case "$ACTION" in
+  verify-existing|export-existing)
+    USERNAME="$ARG1"; UID_ARG="$ARG2"; GID_ARG="$ARG3"; GROUPNAME="$ARG4"
+    [[ -z "$EXTRA" && "$UID_ARG" =~ ^1[0-9]{4}$ && "$GID_ARG" =~ ^1[0-9]{4}$ && "$GROUPNAME" =~ $VALID_NAME_RE ]] || exit 64
+    # The Unix primary group read by NSS/NFS can differ from the Windows primaryGroupID.
+    verified_ad_objects() {
+      python3 - "$USERNAME" "$UID_ARG" "$GID_ARG" "$GROUPNAME" <<'PY'
+import sys
+from samba.auth import system_session
+from samba.param import LoadParm
+from samba.samdb import SamDB
+
+name, uid, gid, group = sys.argv[1:]
+lp = LoadParm()
+lp.load_default()
+db = SamDB(url=lp.private_path('sam.ldb'), session_info=system_session(), lp=lp)
+
+def attr(row, field):
+    return [bytes(value).decode() for value in row.get(field, [])]
+
+ids = f'(uidNumber={uid})(uidNumber={gid})(gidNumber={uid})(gidNumber={gid})'
+users = db.search(expression=f'(&(objectClass=user)(|(sAMAccountName={name}){ids}))',
+                  attrs=['sAMAccountName', 'uidNumber', 'gidNumber', 'distinguishedName', 'userAccountControl', 'adminCount', 'servicePrincipalName',
+                         'objectGUID', 'msDS-KeyVersionNumber'])
+if len(users) != 1:
+    raise SystemExit('legacy UID and private GID must belong to exactly one AD user')
+user = users[0]
+if (attr(user, 'sAMAccountName'), attr(user, 'uidNumber'), attr(user, 'gidNumber')) != ([name], [uid], [gid]):
+    raise SystemExit('existing AD user name, UID and primary GID must match')
+flags = int(attr(user, 'userAccountControl')[0])
+if not flags & 0x200 or flags & (0x2 | 0x800 | 0x1000 | 0x2000) or attr(user, 'adminCount') == ['1'] or attr(user, 'servicePrincipalName'):
+    raise SystemExit('service, disabled and protected accounts cannot be imported')
+group_ids = f'(gidNumber={gid})(gidNumber={uid})'
+groups = db.search(expression=f'(&(objectClass=group)(|(sAMAccountName={group})(msSFU30Name={group}){group_ids}))',
+                   attrs=['sAMAccountName', 'msSFU30Name', 'gidNumber', 'adminCount', 'objectGUID', 'member'])
+primary = [row for row in groups if attr(row, 'gidNumber') == [gid]]
+if len(primary) != 1 or group not in (attr(primary[0], 'sAMAccountName') + attr(primary[0], 'msSFU30Name')):
+    raise SystemExit('existing AD Unix group name and GID must match uniquely')
+if any(attr(row, 'adminCount') == ['1'] for row in groups):
+    raise SystemExit('protected groups cannot be imported')
+extra = [row for row in groups if attr(row, 'gidNumber') != [gid]]
+if extra:
+    # uidctl creates this private user_gid group before selecting the actual Unix primary group.
+    # It may be unused or list the owner. Do not grant membership in it or modify it.
+    own_dn = {dn.casefold() for dn in attr(user, 'distinguishedName')}
+    if (uid == gid or len(extra) != 1 or attr(extra[0], 'gidNumber') != [uid]
+            or attr(extra[0], 'sAMAccountName') != [f'{name}_gid']
+            or group in attr(extra[0], 'msSFU30Name')
+            or not {dn.casefold() for dn in attr(extra[0], 'member')}.issubset(own_dn)):
+        raise SystemExit('unexpected or shared group with the legacy UID')
+guids = [bytes(row['objectGUID'][0]) for row in [user, *primary, *extra]]
+if any(len(guid) != 16 for guid in guids):
+    raise SystemExit('missing object identifiers')
+print(*(guid.hex() for guid in guids), *attr(user, 'msDS-KeyVersionNumber'))
+PY
+    }
+    snapshot="$(verified_ad_objects)"
+    if [[ "$ACTION" == verify-existing ]]; then
+      printf 'existing\n'
+    else
+      # Resolve again after key extraction. Never publish a keytab from an account replaced during the export.
+      payload="$(export_user_keytab existing)"
+      current="$(verified_ad_objects)"
+      [[ "$current" == "$snapshot" ]] || { echo "AD identity changed during key export" >&2; exit 1; }
+      printf '%s' "$payload"
+    fi
+    ;;
+  create|prepare)
+    [[ -z "$ARG4$EXTRA" ]] || exit 64
+    # A legacy account can only be read. Ordinary prepare never creates it, even after a concurrent deletion.
+    [[ ! "$ARG2" =~ ^0*1[0-9]{4}$ && ! "$ARG3" =~ ^0*1[0-9]{4}$ ]] || exit 64
+    USERNAME="$ARG1"; UID_ARG="$ARG2"; GID_ARG="$ARG3"
+    GROUPNAME="${USERNAME}_gid"
+    [[ "$UID_ARG" =~ $VALID_ID_RE ]] || { echo "invalid uid" >&2; exit 1; }
+    [[ "$GID_ARG" =~ $VALID_ID_RE ]] || { echo "invalid gid" >&2; exit 1; }
+
+    if user_info="$(samba-tool user show "$USERNAME" 2>/dev/null)"; then
+      existing_uid="$(awk '/^uidNumber:/ {print $2}' <<< "$user_info")"
+      existing_gid="$(awk '/^gidNumber:/ {print $2}' <<< "$user_info")"
+      if [[ "$existing_uid" != "$UID_ARG" || "$existing_gid" != "$GID_ARG" ]]; then
+        echo "existing AD identity does not match requested UID/GID: $USERNAME" >&2
+        exit 1
+      fi
+      export_user_keytab existing
+      exit 0
+    fi
+
+    assert_gid_unused_by_others "$GROUPNAME" "$GID_ARG"
+    if group_info="$(samba-tool group show "$GROUPNAME" 2>/dev/null)"; then
+      [[ "$(awk '/^gidNumber:/ {print $2}' <<< "$group_info")" == "$GID_ARG" ]] || {
+        echo "existing AD group does not match requested GID: $GROUPNAME" >&2
+        exit 1
+      }
+    else
+      samba-tool group add "$GROUPNAME" >/dev/null
+      set_group_unix_attrs "$GROUPNAME" "$GID_ARG" strict
+    fi
+
+    new_password="Krb!$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+    samba-tool user create "$USERNAME" "$new_password" >/dev/null
+    samba-tool user setexpiry "$USERNAME" --noexpiry >/dev/null 2>&1 || true
+
+    user_info="$(samba-tool user show "$USERNAME")"
+    if ! grep -q '^uidNumber:' <<< "$user_info"; then
+      samba-tool user addunixattrs "$USERNAME" "$UID_ARG" --gid-number="$GID_ARG" \
+        --unix-home="/home/${USERNAME}" --login-shell=/bin/bash --uid="$USERNAME" >/dev/null
+    fi
+
+    DECS_KRB_USERNAME="$USERNAME" DECS_KRB_UID="$UID_ARG" DECS_KRB_GID="$GID_ARG" DECS_KRB_NIS_DOMAIN="$NIS_DOMAIN" python3 - <<'PY'
+import os
+from samba.auth import system_session
+from samba.param import LoadParm
+from samba.samdb import SamDB
+from ldb import FLAG_MOD_REPLACE, Message, MessageElement
+username = os.environ['DECS_KRB_USERNAME']
+uid_value = os.environ['DECS_KRB_UID']
+gid_value = os.environ['DECS_KRB_GID']
+nis_domain = os.environ['DECS_KRB_NIS_DOMAIN']
+home = f'/home/{username}'
+lp = LoadParm(); lp.load_default()
+samdb = SamDB(url=lp.private_path('sam.ldb'), session_info=system_session(), lp=lp)
+result = samdb.search(expression=f'(sAMAccountName={username})', attrs=['distinguishedName'])
+if not result:
+    raise SystemExit(f'AD user not found: {username}')
+message = Message(result[0].dn)
+message['uidNumber'] = MessageElement(uid_value, FLAG_MOD_REPLACE, 'uidNumber')
+message['gidNumber'] = MessageElement(gid_value, FLAG_MOD_REPLACE, 'gidNumber')
+message['unixHomeDirectory'] = MessageElement(home, FLAG_MOD_REPLACE, 'unixHomeDirectory')
+message['loginShell'] = MessageElement('/bin/bash', FLAG_MOD_REPLACE, 'loginShell')
+message['msSFU30NisDomain'] = MessageElement(nis_domain, FLAG_MOD_REPLACE, 'msSFU30NisDomain')
+message['msSFU30Name'] = MessageElement(username, FLAG_MOD_REPLACE, 'msSFU30Name')
+samdb.modify(message)
+PY
+
+    ensure_group_member "$GROUPNAME" "$USERNAME"
+    samba-tool user setprimarygroup "$USERNAME" "$GROUPNAME" >/dev/null
+
+    export_user_keytab created
+    ;;
+  delete)
+    USERNAME="$ARG1"
+    delete_state="$(DECS_AD_USERNAME="$USERNAME" python3 - <<'PY'
+import os
+import ldb
+from samba.auth import system_session
+from samba.param import LoadParm
+from samba.samdb import SamDB
+
+username = os.environ['DECS_AD_USERNAME']
+lp = LoadParm(); lp.load_default()
+samdb = SamDB(url=lp.private_path('sam.ldb'), session_info=system_session(), lp=lp)
+
+def attr(row, field):
+    return [bytes(value).decode('utf-8') for value in row.get(field, [])]
+
+samdb.transaction_start()
+try:
+    result = samdb.search(
+        base=samdb.domain_dn(),
+        scope=ldb.SCOPE_SUBTREE,
+        expression=f'(&(objectClass=user)(sAMAccountName={username}))',
+        attrs=['sAMAccountName', 'sAMAccountType', 'objectClass', 'uidNumber',
+               'gidNumber', 'userAccountControl', 'adminCount', 'servicePrincipalName',
+               'unixHomeDirectory', 'loginShell', 'msSFU30Name', 'msSFU30NisDomain'])
+    if not result:
+        state = 'absent'
+    else:
+        if len(result) != 1 or attr(result[0], 'sAMAccountName') != [username]:
+            raise SystemExit('refusing ambiguous AD identity deletion')
+        row = result[0]
+        account_type = attr(row, 'sAMAccountType')
+        object_classes = {value.casefold() for value in attr(row, 'objectClass')}
+        uac_values = attr(row, 'userAccountControl')
+        uid_values = attr(row, 'uidNumber')
+        gid_values = attr(row, 'gidNumber')
+        if account_type != ['805306368'] or 'computer' in object_classes:
+            raise SystemExit('refusing machine or domain-controller account deletion')
+        if len(uac_values) != 1 or not uac_values[0].isdigit():
+            raise SystemExit('refusing account with invalid control flags')
+        flags = int(uac_values[0])
+        if not flags & 0x200 or flags & (0x800 | 0x1000 | 0x2000):
+            raise SystemExit('refusing machine or domain-controller account deletion')
+        if flags & 0x2:
+            raise SystemExit('refusing disabled account deletion')
+        if attr(row, 'adminCount') == ['1']:
+            raise SystemExit('refusing protected account deletion')
+        if attr(row, 'servicePrincipalName'):
+            raise SystemExit('refusing service account deletion')
+        if (len(uid_values) != 1 or not uid_values[0].isdigit()
+                or len(gid_values) != 1 or not gid_values[0].isdigit()
+                or int(uid_values[0]) < 20000 or int(gid_values[0]) < 20000):
+            raise SystemExit('refusing legacy or unmanaged Unix identity deletion')
+        if (attr(row, 'unixHomeDirectory') != [f'/home/{username}']
+                or attr(row, 'loginShell') != ['/bin/bash']
+                or attr(row, 'msSFU30Name') != [username]
+                or attr(row, 'msSFU30NisDomain') != ['lab']):
+            raise SystemExit('refusing identity without Config Server managed markers')
+        private_group = f'{username}_gid'
+        groups = samdb.search(
+            base=samdb.domain_dn(),
+            scope=ldb.SCOPE_SUBTREE,
+            expression=(f'(&(objectClass=group)(|(sAMAccountName={private_group})'
+                        f'(gidNumber={gid_values[0]})))'),
+            attrs=['sAMAccountName', 'gidNumber', 'msSFU30Name',
+                   'msSFU30NisDomain', 'member', 'adminCount'])
+        if len(groups) != 1:
+            raise SystemExit('refusing identity without unique managed private group')
+        group = groups[0]
+        if (attr(group, 'sAMAccountName') != [private_group]
+                or attr(group, 'gidNumber') != gid_values
+                or attr(group, 'msSFU30Name') != [private_group]
+                or attr(group, 'msSFU30NisDomain') != ['lab']
+                or attr(group, 'adminCount') == ['1']):
+            raise SystemExit('refusing identity with mismatched managed private group')
+        member_dns = {value.casefold() for value in attr(group, 'member')}
+        if member_dns != {str(row.dn).casefold()}:
+            raise SystemExit('refusing identity without exact private-group membership')
+        samdb.delete(row.dn)
+        state = 'deleted'
+except BaseException:
+    samdb.transaction_cancel()
+    raise
+else:
+    samdb.transaction_commit()
+
+print(state)
+PY
+)"
+    [[ "$delete_state" == deleted || "$delete_state" == absent ]] \
+      || { echo "unexpected AD delete state" >&2; exit 1; }
+    echo "decs_ad_identity_deleted username=${USERNAME}"
+    ;;
+  group-create)
+    [[ ! "$ARG2" =~ ^0*1[0-9]{4}$ ]] || exit 64
+    GROUPNAME="$ARG1"; GID_ARG="$ARG2"
+    [[ "$GID_ARG" =~ $VALID_ID_RE ]] || { echo "invalid gid" >&2; exit 1; }
+    # <사용자>_gid 는 create가 만드는 개인 그룹 이름이다. 공용 그룹이 그 이름을 쓰면
+    # 나중에 같은 이름의 사용자가 생길 때 create가 이 그룹의 gidNumber를 덮어쓴다.
+    [[ "$GROUPNAME" != *_gid ]] || { echo "group name must not end with _gid" >&2; exit 1; }
+
+    assert_gid_unused_by_others "$GROUPNAME" "$GID_ARG"
+    samba-tool group show "$GROUPNAME" >/dev/null 2>&1 || samba-tool group add "$GROUPNAME" >/dev/null
+    set_group_unix_attrs "$GROUPNAME" "$GID_ARG" strict
+    echo "decs_ad_group_ready name=${GROUPNAME} gid=${GID_ARG}"
+    ;;
+  group-addmember)
+    GROUPNAME="$ARG1"; MEMBER="$ARG2"
+    [[ "$MEMBER" =~ $VALID_NAME_RE ]] || { echo "invalid member name" >&2; exit 1; }
+    samba-tool group show "$GROUPNAME" >/dev/null 2>&1 || { echo "AD group not found: $GROUPNAME" >&2; exit 1; }
+    samba-tool user show "$MEMBER" >/dev/null 2>&1 || { echo "AD user not found: $MEMBER" >&2; exit 1; }
+
+    ensure_group_member "$GROUPNAME" "$MEMBER"
+    echo "decs_ad_group_member_ready group=${GROUPNAME} member=${MEMBER}"
+    ;;
+  group-removemember)
+    GROUPNAME="$ARG1"; MEMBER="$ARG2"
+    [[ "$MEMBER" =~ $VALID_NAME_RE ]] || { echo "invalid member name" >&2; exit 1; }
+    # 개인 그룹은 계정의 primary 그룹이다. 여기서 빼면 계정 파일 권한 판정이 깨진다.
+    [[ "$GROUPNAME" != *_gid ]] || { echo "refusing to remove member from personal group" >&2; exit 1; }
+    samba-tool group show "$GROUPNAME" >/dev/null 2>&1 || { echo "AD group not found: $GROUPNAME" >&2; exit 1; }
+
+    ensure_not_group_member "$GROUPNAME" "$MEMBER"
+    echo "decs_ad_group_member_removed group=${GROUPNAME} member=${MEMBER}"
+    ;;
+  await-replicated)
+    # 계정은 이 DC에 만들어지고 다른 DC에는 복제로 수 초 뒤 도착한다. 노드는 아무 DC에나 물을 수 있어,
+    # 그 전에 조회하면 "없는 사용자"를 받아 캐시한다(홈 소유자가 nobody로 보여 쓰기 실패). 모든 DC에
+    # 도착한 뒤에 다음 단계로 넘어가게 한다. DC 목록은 노드가 DC를 찾는 것과 같은 DNS SRV 레코드에서
+    # 받는다. 연결되지 않는 DC도 기다린다 — 되살아난 뒤 옛 내용으로 답할 수 있기 때문이다.
+    USERNAME="$ARG1"; UID_ARG="$ARG2"
+    [[ "$UID_ARG" =~ $VALID_ID_RE ]] || { echo "invalid uid" >&2; exit 1; }
+    mapfile -t dcs < <(dig +short SRV "_ldap._tcp.dc._msdcs.${REALM,,}" | awk '{print $4}' | sed 's/\.$//' | sort -u)
+    (( ${#dcs[@]} > 0 )) || { echo "no domain controllers found in DNS" >&2; exit 1; }
+
+    deadline=$(( SECONDS + REPLICATION_WAIT_SECONDS ))
+    for dc in "${dcs[@]}"; do
+      while :; do
+        # -P: 이 DC의 머신 계정으로 인증한다(root만 읽는 secrets.ldb 필요 — forced-command가 root로 돈다).
+        if out="$(timeout 15 samba-tool user show "$USERNAME" -H "ldap://${dc}" -P --attributes=uidNumber 2>&1)" &&
+           [[ "$(awk '/^uidNumber:/ {print $2}' <<< "$out")" == "$UID_ARG" ]]; then
+          break
+        fi
+        if (( SECONDS >= deadline )); then
+          echo "not replicated to ${dc}: ${USERNAME} (expected uid ${UID_ARG}): $(tail -1 <<< "$out")" >&2
+          exit 1
+        fi
+        sleep 1
+      done
+    done
+    echo "decs_ad_replicated username=${USERNAME} dcs=${#dcs[@]}"
+    ;;
+  *)
+    echo "unknown action: $ACTION" >&2
+    exit 1
+    ;;
+esac

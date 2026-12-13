@@ -316,7 +316,7 @@ def test_baseline_fails_once_without_retry_and_compensates(baseline, logs, store
     _queued(store, "PROVISION", "9", {"username": "exp-bl-001", "account": {"passwd_hash": "x"}})
 
     def select_node(ctx):
-        ctx["node"] = "farm1"
+        ctx.update(node="farm1", home_reused=False, ad_principal_created=True)
     steps[1] = _with_side_effect(steps[1], select_node)
 
     main.run_job("provision", "9", "exp-bl-001")
@@ -411,7 +411,7 @@ def test_baseline_has_no_access_probes(baseline):
 def test_provision_steps():
     with_account = main._job_steps("provision", {"username": "u", "account": {"passwd_hash": "x"}})
     assert with_account == main.ACCOUNT_CREATE_STEPS + main.POD_CREATE_STEPS
-    assert main._job_steps("provision", {"username": "u"}) == main.POD_CREATE_STEPS
+    assert main._job_steps("provision", {"username": "u"}) == [main.step_restore_missing_home] + main.POD_CREATE_STEPS
 
 
 def test_revoke_keeps_home():

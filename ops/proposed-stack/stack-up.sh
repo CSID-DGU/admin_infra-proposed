@@ -2,13 +2,13 @@
 # 실험 스택(ailab-baseline / ailab-noprobe / ailab-full)을 한 번에 띄운다. 여러 번 실행해도 결과가 같다.
 # 세 스택은 같은 코드이고 config-server의 실행 방식(RUN_MODE) 하나만 다르다.
 #
-#   stack-up.sh <baseline|noprobe|full> <config-server 이미지(저장소:태그)> <프론트엔드 이미지> <admin_be 이미지>
+#   stack-up.sh <baseline|noprobe|full|operation> <config-server 이미지(저장소:태그)> <프론트엔드 이미지> <admin_be 이미지>
 #
 # admin_infra의 "Deploy Proposed Stack" 워크플로가 배포 서버에서 실행한다. 공개 레포의 Actions 로그에
 # 그대로 남으므로 비밀번호, 운영 설정값, 실사용자 계정 이름은 절대 출력하지 않는다(값은 파이프로만 넘김).
 set -euo pipefail
 
-STACK=${1:?"스택 이름(baseline|noprobe|full)"}
+STACK=${1:?"스택 이름(baseline|noprobe|full|operation)"}
 IMAGE=${2:?"config-server 이미지(저장소:태그)"}
 FE_IMAGE=${3:-}   # 비우면 프론트엔드를 올리지 않는다
 # admin_be 브랜치에서 빌드한 스택 전용 이미지. 운영 admin_be 이미지는 작업 등록 인터페이스
@@ -23,6 +23,8 @@ fi
 PROD_NS=ailab-infra
 PROD_RELEASE=containerssh-config-server
 PROD_BE_NS=default
+# DB 백업을 둘 노드. DB가 있는 노드(mysql.yaml의 farm2)와 달라야 한다.
+DB_BACKUP_NODE=${DB_BACKUP_NODE:-farm7}
 
 # 할당 값은 uid-ranges.yaml 한 곳에 선언돼 있다(admin_infra-proposed#118). case문에 손으로
 # 적지 않는 이유와 실제 겪은 충돌 사고들은 그 파일 머리말 주석 참고.
@@ -41,6 +43,7 @@ NP_MIN=$(yaml_field "$STACK_LINE" np_min)
 NP_MAX=$(yaml_field "$STACK_LINE" np_max)
 CONFIG_NODEPORT=$(yaml_field "$STACK_LINE" config_nodeport)
 PREFIX=$(yaml_field "$STACK_LINE" prefix)
+KEEP_DATA=$(yaml_field "$STACK_LINE" keep_data)
 # NodePort는 이 클러스터 쿠버네티스 API 서버의 기본 허용 범위(30000~32767) 밖이면 서비스 생성이
 # 422로 거부된다(2026-09-18 e2e 점검 중 실측으로 발견) — 배포가 한참 진행된 뒤에야 드러나므로
 # 여기서 미리 막는다.
@@ -79,6 +82,9 @@ VERIFY_MODE="$STACK"
 # 장애 주입 훅은 실험 스택 셋에서만 켠다. 운영(operation)에서는 어떤 경우에도 켜지 않는다.
 FAULT_INJECTION=false
 case "$STACK" in noprobe|full|baseline) FAULT_INJECTION=true ;; esac
+# 사용자 Pod 의 /home 은 모든 스택에서 Pod 별 독립 NFS client 로 받는다. 이 스택이 쓰는 노드 모두에 provi-pod-nfs 가
+# 설치돼 있어야 한다(admin_infra_server kerberos-nfs/ansible/deploy_farm_krb5_admin.yml) — 없는 노드에서는 Pod 생성이 실패한다.
+# 새로 만드는 Pod 부터 적용되고, 이미 떠 있는 Pod 는 다시 만들 때 바뀐다.
 NS=ailab-$STACK
 RELEASE=config-server-$STACK
 # 스택 화면은 운영 프론트엔드가 쓰는 ingress 컨트롤러(nodePort 30081, 방화벽 허용)에 호스트 규칙을 더해 연다.
@@ -102,13 +108,12 @@ getpw() { kubectl -n "$NS" get secret stack-db -o jsonpath="{.data.$1}" | base64
 # 배포가 돌도록, 스택 네임스페이스에 그 경로만 붙인 임시 도우미 Pod를 띄워 읽고 끝나면 지운다.
 LEDGER_POD=ledger-helper
 ledger_cleanup() { kubectl -n "$NS" delete pod "$LEDGER_POD" --ignore-not-found --wait=false >/dev/null 2>&1 || true; }
+# 뜨는 데 몇 초 걸리므로 띄우기(start)와 기다리기(wait)를 나눠, 그 사이에 대장이 필요 없는 단계를 먼저 진행한다.
 start_ledger_helper() {  # $1: NFS 서버, $2: 계정 대장 경로
   kubectl -n "$NS" delete pod "$LEDGER_POD" --ignore-not-found --wait=true --timeout=60s >/dev/null 2>&1 || true
-  # kube_share NFS 마운트를 NAS가 허용하는 노드는 csid-dgu-desktop 하나뿐이다 — config-server
-  # 자신도 항상 거기 고정 배포된다(Chart/values.yaml 참고). farm 노드는 이 경로 마운트 권한이
-  # 없어(mount.nfs: Operation not permitted) 스케줄러가 임의로 farm 노드를 고르면 실패한다.
-  # nodeName을 직접 주면 스케줄러의 테인트 검사를 건너뛰므로 control-plane toleration 없이도 뜬다.
-  local pin="  nodeName: csid-dgu-desktop"
+  # 운영 Config Server와 같은 FARM 관리 역할에 배치한다. NAS는 FARM-MGMT 주소를 허용하며,
+  # 역할 라벨을 쓰면 관리 노드 교체 때 호스트명을 코드에서 다시 고칠 필요가 없다.
+  # FARM-MGMT는 control-plane taint가 있으므로 명시적으로 toleration한다.
   cat <<YAML | kubectl -n "$NS" apply -f - >/dev/null
 apiVersion: v1
 kind: Pod
@@ -116,7 +121,12 @@ metadata:
   name: $LEDGER_POD
   labels: {app: ledger-helper}
 spec:
-$pin
+  nodeSelector:
+    provi.dgu.ac.kr/role: farm-management
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
   restartPolicy: Never
   containers:
     - name: helper
@@ -128,14 +138,19 @@ $pin
     - name: kube-share
       nfs: {server: "$1", path: "$2"}
 YAML
-  kubectl -n "$NS" wait --for=condition=Ready pod/"$LEDGER_POD" --timeout=5m >/dev/null
 }
+wait_ledger_helper() { kubectl -n "$NS" wait --for=condition=Ready pod/"$LEDGER_POD" --timeout=5m >/dev/null; }
 ledger() { kubectl -n "$NS" exec "$LEDGER_POD" -- "$@"; }
-BASE=$(mktemp); trap 'rm -f "$BASE"; ledger_cleanup' EXIT
+BASE=$(mktemp)
+CLUSTER_PROFILE=$(mktemp)
+trap 'rm -f "$BASE" "$CLUSTER_PROFILE"; ledger_cleanup' EXIT
 
 step "사전 확인"
-# NFS·NAS·Kerberos·farm 노드 설정은 운영 릴리스 값을 그대로 쓴다. 값은 릴리스에 남아 있어 운영 Pod가 없어도 읽힌다.
+# NFS·NAS·Kerberos·farm 노드 설정은 운영 릴리스 값을 바탕으로 쓴다. 값은 릴리스에 남아 있어 운영
+# Pod가 없어도 읽힌다. 배포에는 변환된 단일 values를 사용해 구 nodeSelector map이 재귀 병합되지 않게 한다.
 helm -n "$PROD_NS" get values "$PROD_RELEASE" -o yaml > "$BASE"
+helm -n "$PROD_NS" get values "$PROD_RELEASE" -o json \
+  | python3 "$HERE/cluster_profile.py" > "$CLUSTER_PROFILE"
 KUBE_SHARE=$(sed -n 's/^[[:space:]]*kubeSharePath:[[:space:]]*//p' "$BASE" | head -1 | tr -d "\"'")
 NFS_SERVER=$(awk '/^nfs:/{f=1; next} f && /^[^[:space:]]/{f=0} f && /^[[:space:]]+server:/{sub(/^[[:space:]]+server:[[:space:]]*/, ""); gsub(/["\047]/, ""); print; exit}' "$BASE")
 [ -n "$KUBE_SHARE" ] || { echo "운영 kubeSharePath를 찾지 못함"; exit 1; }
@@ -153,6 +168,38 @@ echo "config-server nodePort $CONFIG_NODEPORT 사용 가능, 화면 호스트 $F
 step "네임스페이스 $NS"
 kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
 kubectl label namespace "$NS" ailab.dgu/proposed-stack="$STACK" --overwrite >/dev/null
+# Deployment selector는 생성 후 바꿀 수 없다. 구 차트로 만든 스택은 legacy selector와
+# 서비스 이름을 그대로 유지하고, 새 스택은 릴리스별 selector/서비스를 사용한다.
+selector_mode_of() { # $1 deployment, $2 legacy app label, $3 release component
+  local labels
+  labels=$(kubectl -n "$NS" get deployment "$1" -o json | python3 -c \
+    'import json,sys; d=json.load(sys.stdin)["spec"]["selector"]["matchLabels"]; print("|".join(str(d.get(k,"")) for k in ("app","app.kubernetes.io/name","app.kubernetes.io/instance","app.kubernetes.io/component")))')
+  case "$labels" in
+    "$2|||" ) echo legacy ;;
+    "|containerssh-config-server|$RELEASE|$3" ) echo release ;;
+    * ) echo "지원하지 않는 $1 Deployment selector라 자동 upgrade할 수 없음" >&2; return 1 ;;
+  esac
+}
+SELECTOR_MODE=release
+API_SELECTOR_MODE=
+CONTROLLER_SELECTOR_MODE=
+if kubectl -n "$NS" get deployment "$RELEASE" >/dev/null 2>&1; then
+  API_SELECTOR_MODE=$(selector_mode_of "$RELEASE" containerssh-config-server api)
+fi
+if kubectl -n "$NS" get deployment "$RELEASE-controller" >/dev/null 2>&1; then
+  CONTROLLER_SELECTOR_MODE=$(selector_mode_of "$RELEASE-controller" containerssh-config-controller controller)
+fi
+if [ -n "$API_SELECTOR_MODE" ] && [ -n "$CONTROLLER_SELECTOR_MODE" ]; then
+  [ "$CONTROLLER_SELECTOR_MODE" = "$API_SELECTOR_MODE" ] || {
+    echo "API와 controller Deployment selector 모드가 달라 자동 upgrade할 수 없음" >&2; exit 1;
+  }
+fi
+SELECTOR_MODE=${API_SELECTOR_MODE:-${CONTROLLER_SELECTOR_MODE:-release}}
+CONFIG_SERVICE=$RELEASE
+[ "$SELECTOR_MODE" = legacy ] && CONFIG_SERVICE=containerssh-config-service
+echo "config-server selector 모드: $SELECTOR_MODE"
+# 계정 대장 확인(아래 MySQL 앞 단계)에 쓸 도우미 Pod를 지금 띄워 두고, 뜨는 동안 Secret 준비 단계를 진행한다.
+start_ledger_helper "$NFS_SERVER" "$KUBE_SHARE"
 
 step "사용자 컨테이너 우선순위 등급"
 # 노드 디스크가 쪼들리면 kubelet이 Pod를 쫓아낸다. 그 순서는 자원 요청 초과 여부와 우선순위로
@@ -191,19 +238,6 @@ description: "스택 구성요소 — 사용자 컨테이너보다도 늦게 축
 YAML
 echo "ailab-stack-component 적용"
 
-step "계정 대장 확인 (임시 도우미 Pod)"
-start_ledger_helper "$NFS_SERVER" "$KUBE_SHARE"
-USED=$(ledger awk -F: -v lo="$UID_MIN" -v hi="$UID_MAX" '$3>=lo && $3<=hi {n++} END {print n+0}' /kube_share/passwd)
-[ "$USED" = 0 ] || { echo "운영 계정 대장에 UID $UID_MIN~$UID_MAX 계정이 ${USED}개 있음. 대역을 옮겨야 함"; exit 1; }
-# config-server는 nfs.kubeSharePath를 /kube_share로 마운트해 passwd/group/shadow를 둔다. 운영 경로의
-# 하위 디렉터리를 스택 전용으로 쓰므로 테스트 계정이 운영 대장에 섞이지 않는다. 비어 있으면
-# config-server가 처음 계정을 만들 때 기본 파일로 채운다.
-# (실운영도 같은 방식이다 — 원본 경로는 NAS가 마운트를 거부해 격리 방식으로 되돌렸다. 위 UID_MAX가
-# 이제 겹치지 않으므로 세 스택과 다를 게 없다.)
-STACK_KUBE_SHARE="$KUBE_SHARE/exp-$STACK"
-ledger mkdir -p "/kube_share/exp-$STACK"
-echo "UID $UID_MIN~$UID_MAX 비어 있음, 스택 계정 대장 /kube_share/exp-$STACK"
-
 step "SSH 키 복사 ($PROD_NS → $NS)"
 for s in nas-ssh-key farm-ssh-key farm-ad-ssh-key; do
   TYPE=$(kubectl -n "$PROD_NS" get secret "$s" -o jsonpath='{.type}')
@@ -223,6 +257,10 @@ else
     --from-literal=admin_user="$(rnd)" --from-literal=admin_redis="$(rnd)" --from-literal=jwt_secret="$(rnd 32)" >/dev/null
   echo "새로 생성"
 fi
+# 백업 전용 계정의 비밀번호. 이미 떠 있는 스택의 Secret에는 이 키가 없으므로 없을 때만 더한다.
+if [ -z "$(kubectl -n "$NS" get secret stack-db -o jsonpath='{.data.backup_user}')" ]; then
+  kubectl -n "$NS" patch secret stack-db --type merge -p "{\"stringData\":{\"backup_user\":\"$(rnd)\"}}" >/dev/null
+fi
 kubectl -n "$NS" create secret generic config-server-db-secret --from-literal=password="$(getpw pod_port_user)" \
   --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n "$NS" create secret generic log-mysql-secret \
@@ -231,7 +269,8 @@ kubectl -n "$NS" create secret generic log-mysql-secret \
 
 step "SSH 호스트 키"
 # config-server가 farm·AD·NAS에 접속할 때 상대 서버를 확인하도록, 배포 서버에서 호스트 키를 모아 Secret으로 넣는다.
-# 주소가 공개 로그에 남지 않게 개수만 출력한다. 하나라도 받지 못하면 넣지 않는다(확인을 켜면 그 호스트 접속이 막힌다).
+# 주소가 공개 로그에 남지 않게 개수만 출력한다. 하나라도 받지 못하면 Secret을 바꾸지 않는다(빠진 호스트의 접속이 막힌다).
+# config-server는 호스트 키가 없으면 SSH 접속을 거절하므로, Secret이 아직 없는 첫 배포에서 수집에 실패하면 배포를 멈춘다.
 KH_CHANGED=0
 # 배포 서버에 PyYAML이 없어도 되도록 helm 값을 JSON으로 받아 표준 라이브러리로만 읽는다.
 # 목록을 못 만들면 배포를 멈추지 않고 이번에는 호스트 키 확인을 바꾸지 않는다.
@@ -255,8 +294,12 @@ if [ "$KH_ALL" -gt 0 ] && [ "$KH_OK" = "$KH_ALL" ]; then
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   [ "$OLD" = "$NEW" ] || KH_CHANGED=1
   echo "호스트 ${KH_ALL}개 키 수집, 호스트 키 확인 켬$([ "$KH_CHANGED" = 1 ] && echo " (변경됨)")"
+elif [ "$KH_ALL" = 0 ] || kubectl -n "$NS" get secret config-server-ssh-known-hosts >/dev/null 2>&1; then
+  echo "호스트 키를 ${KH_OK}/${KH_ALL}개만 받음 — 이번 배포에서는 이미 있는 호스트 키를 그대로 씀"
 else
-  echo "호스트 키를 ${KH_OK}/${KH_ALL}개만 받음 — 이번 배포에서는 호스트 키 확인을 바꾸지 않음"
+  rm -f "$KH_FILE"
+  echo "호스트 키를 ${KH_OK}/${KH_ALL}개만 받았고 이미 넣어 둔 호스트 키도 없음 — config-server가 farm·AD·NAS에 접속하지 못하므로 멈춤" >&2
+  exit 1
 fi
 rm -f "$KH_FILE"
 
@@ -268,7 +311,27 @@ if [ -z "$(kubectl -n "$NS" get secret stack-db -o jsonpath='{.data.config_api_t
 fi
 kubectl -n "$NS" create secret generic config-server-api-token --from-literal=token="$(getpw config_api_token)" \
   --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+# 클러스터 경보(Alertmanager)는 운영 admin_be의 내부 Slack 알림 API로 보내므로, 같은 토큰을 monitoring
+# 네임스페이스에도 둔다. 실험 스택 토큰이 운영 경보 경로에 섞이면 안 되니 운영만 쓴다.
+if [ "$STACK" = "operation" ]; then
+  kubectl -n monitoring create secret generic cluster-monitor-notify-api-token \
+    --from-literal=token="$(getpw config_api_token)" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+fi
 echo "$([ "$TOKEN_NEW" = 1 ] && echo 새로 생성 || echo 기존 값 유지)"
+
+step "계정 대장 확인 (임시 도우미 Pod)"
+# 스택 구성요소를 하나라도 올리기 전에 확인한다(이 앞 단계는 Secret 준비뿐이다).
+wait_ledger_helper
+USED=$(ledger awk -F: -v lo="$UID_MIN" -v hi="$UID_MAX" '$3>=lo && $3<=hi {n++} END {print n+0}' /kube_share/passwd)
+[ "$USED" = 0 ] || { echo "운영 계정 대장에 UID $UID_MIN~$UID_MAX 계정이 ${USED}개 있음. 대역을 옮겨야 함"; exit 1; }
+# config-server는 nfs.kubeSharePath를 /kube_share로 마운트해 passwd/group/shadow를 둔다. 운영 경로의
+# 하위 디렉터리를 스택 전용으로 쓰므로 테스트 계정이 운영 대장에 섞이지 않는다. 비어 있으면
+# config-server가 처음 계정을 만들 때 기본 파일로 채운다.
+# (실운영도 같은 방식이다 — 원본 경로는 NAS가 마운트를 거부해 격리 방식으로 되돌렸다. 위 UID_MAX가
+# 이제 겹치지 않으므로 세 스택과 다를 게 없다.)
+STACK_KUBE_SHARE="$KUBE_SHARE/exp-$STACK"
+ledger mkdir -p "/kube_share/exp-$STACK"
+echo "UID $UID_MIN~$UID_MAX 비어 있음, 스택 계정 대장 /kube_share/exp-$STACK"
 
 step "MySQL"
 render "$HERE/mysql.yaml" | kubectl apply -f -
@@ -279,12 +342,31 @@ kubectl -n "$NS" rollout status statefulset/mysql --timeout=10m
     u=${pair%%:*}; db=${pair##*:}; pw=$(getpw "$u")
     echo "CREATE USER IF NOT EXISTS '$u'@'%' IDENTIFIED BY '$pw'; ALTER USER '$u'@'%' IDENTIFIED BY '$pw'; GRANT ALL ON $db.* TO '$u'@'%';"
   done
+  # 백업 작업은 읽기 권한만 가진 전용 계정으로 뜬다(mysql-backup.yaml). root를 쓰면 백업 Pod가 DB 전체를
+  # 바꿀 수 있고, 계정 정보(mysql 스키마)까지 덤프에 실린다.
+  bpw=$(getpw backup_user)
+  echo "CREATE USER IF NOT EXISTS 'backup_user'@'%' IDENTIFIED BY '$bpw'; ALTER USER 'backup_user'@'%' IDENTIFIED BY '$bpw';"
+  for db in pod_port_db operation_state_db web_admin; do
+    echo "GRANT SELECT, SHOW VIEW, TRIGGER, EVENT, LOCK TABLES ON $db.* TO 'backup_user'@'%';"
+  done
+  echo "GRANT SHOW_ROUTINE ON *.* TO 'backup_user'@'%';"
   echo "FLUSH PRIVILEGES;"
 } | kubectl -n "$NS" exec -i mysql-0 -- sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" 2>/dev/null'
 kubectl -n "$NS" exec -i mysql-0 -- sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" pod_port_db 2>/dev/null' < "$ROOT/infra-sql/pod_port_db.sql"
 kubectl -n "$NS" exec -i mysql-0 -- sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" operation_state_db 2>/dev/null' < "$ROOT/infra-sql/operation_log.sql"
 kubectl -n "$NS" exec -i mysql-0 -- sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" operation_state_db 2>/dev/null' < "$ROOT/infra-sql/trial_manifest.sql"
 echo "DB 3개(pod_port_db, operation_state_db, web_admin)와 테이블 준비 완료"
+
+step "DB 보존·백업"
+# local-path 저장소는 저장소 요청(PVC)을 지우면 데이터 폴더까지 지운다(정책 Delete). 데이터를 지켜야 하는
+# 스택(uid-ranges.yaml의 keep_data)은 PVC를 지워도 폴더가 남게 한다. 실험 스택은 내릴 때 같이 지워지는
+# 편이 맞아 그대로 둔다.
+if [ "$KEEP_DATA" = "true" ]; then
+  DB_PV=$(kubectl -n "$NS" get pvc data-mysql-0 -o jsonpath='{.spec.volumeName}')
+  kubectl patch pv "$DB_PV" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}' >/dev/null
+  echo "DB 저장소 삭제 정책: $(kubectl get pv "$DB_PV" -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')"
+fi
+render "$HERE/mysql-backup.yaml" | sed -e "s|__BACKUP_NODE__|$DB_BACKUP_NODE|" | kubectl apply -f -
 
 step "Redis"
 render "$HERE/redis.yaml" | kubectl apply -f -
@@ -299,36 +381,9 @@ else
   echo "임시 디스크 사용"
 fi
 
-step "config-server ($RELEASE, $IMAGE)"
-# 운영 릴리스 값($BASE, 사전 확인에서 읽음)에 스택마다 달라야 하는 값만 덮어쓴다.
-# 첫 설치가 실패한 릴리스는 upgrade가 받지 않을 수 있으므로 지우고 다시 설치한다.
-if helm -n "$NS" status "$RELEASE" -o json 2>/dev/null | grep -q '"status":"failed"'; then
-  helm -n "$NS" uninstall "$RELEASE" --wait >/dev/null && echo "실패한 이전 설치 정리"
-fi
-helm upgrade --install "$RELEASE" "$ROOT/config-server/Chart" -n "$NS" -f "$BASE" \
-  --set namespace="$NS" --set config.namespace="$NS" \
-  --set image.repository="${IMAGE%:*}" --set image.tag="${IMAGE##*:}" --set image.pullPolicy=IfNotPresent \
-  --set service.nodePort="$CONFIG_NODEPORT" \
-  --set nfs.kubeSharePath="$STACK_KUBE_SHARE" \
-  --set infra.adminBeInternalUrl="http://admin-prod.$NS" \
-  --set accounts.uidMin="$UID_MIN" --set accounts.uidMax="$UID_MAX" --set accounts.prefix="$PREFIX" \
-  --set accounts.sharedGidMin="$SHARED_GID_MIN" --set accounts.sharedGidMax="$SHARED_GID_MAX" \
-  --set nodeport.min="$NP_MIN" --set nodeport.max="$NP_MAX" \
-  --set verifyMode="$VERIFY_MODE" --set faultInjection="$FAULT_INJECTION" \
-  --set redis.host="redis-bg-master.$NS.svc.cluster.local" \
-  --set db.host=infra-mysql --set logDb.host=log-mysql \
-  --set imageStore.claimName= \
-  --set controller.enabled=true \
-  --set priorityClassName=ailab-stack-component \
-  --wait --timeout 10m
-if [ "$TOKEN_NEW" = 1 ] || [ "$KH_CHANGED" = 1 ]; then
-  # 토큰·호스트 키 Secret은 Pod 템플릿에 드러나지 않아 helm 업그레이드만으로는 새 값을 읽지 않는다.
-  kubectl -n "$NS" rollout restart deployment/"$RELEASE" deployment/"$RELEASE-controller" >/dev/null
-  kubectl -n "$NS" rollout status deployment/"$RELEASE" --timeout=10m
-  kubectl -n "$NS" rollout status deployment/"$RELEASE-controller" --timeout=10m
-fi
-
 step "admin_be"
+# admin_be·프론트엔드는 적용만 하고, 준비 확인은 config-server를 올린 뒤 "롤아웃 대기"에서 한꺼번에 한다 —
+# 하나씩 기다리면 각자 뜨는 시간이 그대로 더해진다. admin_be는 기동할 때 config-server를 부르지 않는다.
 ADMIN_IMAGE=$BE_IMAGE
 # 운영 admin_be는 설정 파일을 이미지가 아니라 admin-prod-config Secret으로 받는다. 같은 파일을 복사해
 # 같은 위치에 넣고, 운영 자원을 가리키는 값만 아래 SPRING_APPLICATION_JSON으로 덮어쓴다.
@@ -362,6 +417,16 @@ SINKS=""
 for key in $WEBHOOK_KEYS; do SINKS="$SINKS${SINKS:+,}\"$key\":\"$SINK\""; done
 SLACK_OVERRIDE=",\"slack-webhook-url\":{$SINKS},\"slack\":{\"bot-token\":\"disabled\"}"
 [ "$STACK" = "operation" ] && SLACK_OVERRIDE=""
+# 발급 내역 시트(Google 스프레드시트)는 operation만 고친다. 문서 ID와 서비스 계정 키는 운영 설정 Secret에 들어 있어
+# 실험 스택도 그대로 물려받으므로, admin_be는 이 값을 켜 준 스택에서만 문서에 쓴다(기본값 false). Slack과 반대로
+# 켜는 쪽을 여기 둔다 — 이 줄이 빠지거나 스택 이름이 늘어도 실험 스택이 운영 문서를 고치는 쪽으로는 넘어지지 않는다.
+ISSUANCE_SHEET_OVERRIDE=',"issuance-sheet":{"enabled":false}'
+[ "$STACK" = "operation" ] && ISSUANCE_SHEET_OVERRIDE=',"issuance-sheet":{"enabled":true}'
+# 신청자가 Slack 워크스페이스 회원인지 보는 확인(admin_be SlackMembershipGate)도 operation만 켠다. 실험 스택은 Slack을
+# 막아 두었고 테스트 계정은 Slack 회원이 아니다. admin_be 기본값이 false라 여기서는 켜는 쪽만 둔다. 위 SLACK_OVERRIDE의
+# "slack" 묶음과 키가 겹치지 않게 점으로 이은 이름으로 넣는다.
+SLACK_MEMBERSHIP_OVERRIDE=''
+[ "$STACK" = "operation" ] && SLACK_MEMBERSHIP_OVERRIDE=',"slack.membership-check.enabled":true'
 # 모니터링 지표는 클러스터 공용 Prometheus를 읽기만 하므로 모든 스택이 같은 곳을 본다. 예전엔 닿지 않는
 # 주소로 돌려 두어 리소스 모니터링 화면이 늘 비어 있었다(admin_fe#169). 연결은 admin-be.yaml 정책이 연다.
 PROMETHEUS_URL=http://monitoring-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090
@@ -371,7 +436,7 @@ PROMETHEUS_URL=http://monitoring-kube-prometheus-prometheus.monitoring.svc.clust
 # 이 값으로 기동하면 스키마를 바꾸지 않으므로, 이 변경은 Flyway를 넣은 admin_be(be#603)와 함께 배포한다.
 
 CONFIG_JSON=$(cat <<EOF
-{"spring":{"datasource":{"url":"jdbc:mysql://admin-mysql.$NS.svc.cluster.local:3306/web_admin?serverTimezone=Asia/Seoul&useSSL=false&allowPublicKeyRetrieval=true","username":"admin_user","password":"$(getpw admin_user)"},"data":{"redis":{"host":"admin-redis.$NS.svc.cluster.local","port":6379,"password":"$(getpw admin_redis)"}},"jpa":{"hibernate":{"ddl-auto":"validate"}}},"config":{"base-url":"http://containerssh-config-service.$NS.svc.cluster.local","api-token":"$(getpw config_api_token)"}$SLACK_OVERRIDE,"prometheus":{"base-url":"$PROMETHEUS_URL"},"kubernetes":{"pod-namespace":"$NS"},"jwt":{"secret":"$(getpw jwt_secret)"}}
+{"spring":{"datasource":{"url":"jdbc:mysql://admin-mysql.$NS.svc.cluster.local:3306/web_admin?serverTimezone=Asia/Seoul&useSSL=false&allowPublicKeyRetrieval=true","username":"admin_user","password":"$(getpw admin_user)"},"data":{"redis":{"host":"admin-redis.$NS.svc.cluster.local","port":6379,"password":"$(getpw admin_redis)"}},"jpa":{"hibernate":{"ddl-auto":"validate"}}},"provi":{"clusters":{"FARM":{"base-url":"http://$CONFIG_SERVICE.$NS.svc.cluster.local","api-token":"$(getpw config_api_token)","timeout-seconds":600,"pod-timeout-seconds":300,"in-cluster":true,"pod-namespace":"$NS"}}}$SLACK_OVERRIDE$ISSUANCE_SHEET_OVERRIDE$SLACK_MEMBERSHIP_OVERRIDE,"prometheus":{"base-url":"$PROMETHEUS_URL"},"jwt":{"secret":"$(getpw jwt_secret)"}}
 EOF
 )
 kubectl -n "$NS" create secret generic admin-be-config --from-literal=SPRING_APPLICATION_JSON="$CONFIG_JSON" \
@@ -414,13 +479,86 @@ if [ "$STACK" = "operation" ]; then
         - protocol: TCP
           port: 443"
 fi
+# 클러스터 경보(Alertmanager의 Slack 중계)는 운영 admin_be의 /api/internal/slack/notify로만 들어온다.
+# 실험 스택은 진짜 경보를 받으면 안 되므로 운영에만 연다.
+API_INGRESS=""
+if [ "$STACK" = "operation" ]; then
+  API_INGRESS="    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: alertmanager
+      ports:
+        - protocol: TCP
+          port: 8080"
+fi
 render "$HERE/admin-be.yaml" | sed -e "s|__ADMIN_IMAGE__|$ADMIN_IMAGE|" -e "s|__CONFIG_HASH__|$CONFIG_HASH|" \
-  | API_EGRESS="$API_EGRESS" awk '{ if (index($0, "__API_EGRESS__")) print ENVIRON["API_EGRESS"]; else print }' \
+  | API_EGRESS="$API_EGRESS" API_INGRESS="$API_INGRESS" awk '{
+      if (index($0, "__API_EGRESS__")) print ENVIRON["API_EGRESS"];
+      else if (index($0, "__API_INGRESS__")) print ENVIRON["API_INGRESS"];
+      else print }' \
   | kubectl apply -f -
+echo "admin_be 이미지: ${ADMIN_IMAGE##*[@:]}"
+
+step "프론트엔드"
+if [ -n "$FE_IMAGE" ]; then
+  render "$HERE/admin-fe.yaml" | sed -e "s|__FE_IMAGE__|$FE_IMAGE|" -e "s|__FE_HOST__|$FE_HOST|" | kubectl apply -f -
+  if [ "$STACK" = "operation" ]; then
+    kubectl apply -f "$HERE/main-entry.yaml"
+  fi
+else
+  echo "프론트엔드 이미지가 없어 건너뜀"
+fi
+
+step "config-server ($RELEASE, $IMAGE)"
+# 위에서 적용만 해 둔 admin_be·프론트엔드가 뜨는 동안 config-server를 올린다. helm은 전처럼 준비될 때까지
+# 기다린다(--wait) — 제때 못 뜨면 릴리스가 failed로 남아 다음 배포가 지우고 다시 설치한다.
+# 운영 릴리스 값($BASE, 사전 확인에서 읽음)에 스택마다 달라야 하는 값만 덮어쓴다.
+# 첫 설치가 실패한 릴리스는 upgrade가 받지 않을 수 있으므로 지우고 다시 설치한다.
+if helm -n "$NS" status "$RELEASE" -o json 2>/dev/null | grep -q '"status":"failed"'; then
+  helm -n "$NS" uninstall "$RELEASE" --wait >/dev/null && echo "실패한 이전 설치 정리"
+fi
+helm upgrade --install "$RELEASE" "$ROOT/config-server/Chart" -n "$NS" -f "$CLUSTER_PROFILE" \
+  --set namespace="$NS" --set config.namespace="$NS" \
+  --set image.repository="${IMAGE%:*}" --set image.tag="${IMAGE##*:}" --set image.pullPolicy=IfNotPresent \
+  --set service.nodePort="$CONFIG_NODEPORT" \
+  --set cluster.id=farm \
+  --set compatibility.deploymentSelectorMode="$SELECTOR_MODE" \
+  --set nfs.kubeSharePath="$STACK_KUBE_SHARE" \
+  --set infra.adminBeInternalUrl="http://admin-prod.$NS" \
+  --set accounts.uidMin="$UID_MIN" --set accounts.uidMax="$UID_MAX" --set accounts.prefix="$PREFIX" \
+  --set accounts.sharedGidMin="$SHARED_GID_MIN" --set accounts.sharedGidMax="$SHARED_GID_MAX" \
+  --set nodeport.min="$NP_MIN" --set nodeport.max="$NP_MAX" \
+  --set verifyMode="$VERIFY_MODE" --set faultInjection="$FAULT_INJECTION" \
+  --set redis.host="redis-bg-master.$NS.svc.cluster.local" \
+  --set db.host=infra-mysql --set logDb.host=log-mysql \
+  --set db.secretName=config-server-db-secret --set logDb.secretName=log-mysql-secret \
+  --set nas.ssh.secretName=nas-ssh-key \
+  --set cluster.ssh.secretName=farm-ssh-key --set cluster.adSsh.secretName=farm-ad-ssh-key \
+  --set apiToken.secretName=config-server-api-token \
+  --set sshKnownHosts.secretName=config-server-ssh-known-hosts \
+  --set infra.slackSecretName=config-server-infra-slack-secret \
+  --set imageStore.claimName= \
+  --set controller.enabled=true \
+  --set priorityClassName=ailab-stack-component \
+  --wait --timeout 10m
+if [ "$TOKEN_NEW" = 1 ] || [ "$KH_CHANGED" = 1 ]; then
+  # 토큰·호스트 키 Secret은 Pod 템플릿에 드러나지 않아 helm 업그레이드만으로는 새 값을 읽지 않는다.
+  kubectl -n "$NS" rollout restart deployment/"$RELEASE" deployment/"$RELEASE-controller" >/dev/null
+  kubectl -n "$NS" rollout status deployment/"$RELEASE" --timeout=10m
+  kubectl -n "$NS" rollout status deployment/"$RELEASE-controller" --timeout=10m
+fi
+
+step "롤아웃 대기 (admin_be·Redis·프론트엔드)"
+# config-server와 같이 뜨던 것들이라, 차례로 확인해도 걸리는 시간은 가장 느린 것 하나만큼이다.
 kubectl -n "$NS" rollout status deployment/admin-prod --timeout=10m
 kubectl -n "$NS" rollout status deployment/redis-bg-master --timeout=5m
 kubectl -n "$NS" rollout status deployment/admin-redis --timeout=5m
-echo "admin_be 이미지: ${ADMIN_IMAGE##*[@:]}"
+if [ -n "$FE_IMAGE" ]; then
+  kubectl -n "$NS" rollout status deployment/ailab-frontend --timeout=5m
+fi
 
 step "기준 데이터 확인 (스택 admin DB)"
 # 신청 화면에 필요한 서버·자원 그룹·노드·GPU·이미지와 메일 문구는 최초 1회 스택에 심어 두면 된다.
@@ -438,7 +576,7 @@ fi
 step "사용자 컨테이너 이미지 태그"
 # 스택의 이미지 목록을 새로 빌드한 dguailab/decs 날짜 태그로 맞춘다(시작 스크립트 수정 반영). 새로 만들거나
 # 마이그레이션하는 컨테이너부터 적용되고, 떠 있는 컨테이너는 그대로다. 이미지 태그는 공개 정보라 출력한다.
-DECS_TAG=260930
+DECS_TAG=261006
 DECS_VARIANTS='cuda(11[.]8-tf2[.]13|12[.]2-tf2[.]15|12[.]3-tf2[.]16|12[.]5-tf2[.]20|12[.]8-tf2[.]20)'
 smy -e "UPDATE web_admin.container_image SET image_version = REGEXP_REPLACE(image_version, '-[0-9]{6}\$', '-$DECS_TAG')
   WHERE image_name LIKE '%dguailab/decs' AND image_version REGEXP '^${DECS_VARIANTS}-ubuntu22[.]04-[0-9]{6}\$';
@@ -447,23 +585,13 @@ smy -e "UPDATE web_admin.container_image SET image_version = REGEXP_REPLACE(imag
 smy -e "SELECT CONCAT(image_version, ' (', COUNT(*), ')') FROM web_admin.container_image
   WHERE image_name LIKE '%dguailab/decs' GROUP BY image_version ORDER BY image_version" | sed 's/^/  /'
 
-step "프론트엔드"
-if [ -n "$FE_IMAGE" ]; then
-  render "$HERE/admin-fe.yaml" | sed -e "s|__FE_IMAGE__|$FE_IMAGE|" -e "s|__FE_HOST__|$FE_HOST|" | kubectl apply -f -
-  kubectl -n "$NS" rollout status deployment/ailab-frontend --timeout=5m
-  if [ "$STACK" = "operation" ]; then
-    kubectl apply -f "$HERE/main-entry.yaml"
-  fi
-else
-  echo "프론트엔드 이미지가 없어 건너뜀"
-fi
-
 step "검증 (admin_be·프론트엔드 연결, 접두어 제한)"
 CS_POD=$(running_pod "$NS" app=containerssh-config-server)
 kubectl -n "$NS" exec -i "$CS_POD" -- env NAME="${PREFIX}000" PREFIX="$PREFIX" UID_MIN="$UID_MIN" UID_MAX="$UID_MAX" FE="${FE_IMAGE:+http://ailab-frontend}" FE_HOST="$FE_HOST" python - <<'PY'
 import base64, json, os, sys, time, requests
 api = requests.Session()
 api.headers["X-Internal-Token"] = os.environ.get("CONFIG_API_TOKEN", "")
+api.headers["X-Cluster-Id"] = os.environ.get("CLUSTER_ID", "").strip().upper()
 base, name = "http://127.0.0.1:8000", os.environ["NAME"]
 lo, hi = int(os.environ["UID_MIN"]), int(os.environ["UID_MAX"])
 ok = True
@@ -474,14 +602,17 @@ def check(label, cond, detail=""):
 was = os.environ.get("ADMIN_BE_INTERNAL_URL", "")
 # admin_be를 막 교체한 직후에는 옛 Pod 주소로 가는 연결이 잠시 남을 수 있어 1분까지 기다린다.
 err = ""
-for _ in range(12):
+deadline = time.monotonic() + 60
+while True:
     try:
         requests.get(f"{was}/api/requests/config/{name}", headers=api.headers, timeout=5)
         err = ""
         break
     except Exception as e:
         err = type(e).__name__
-        time.sleep(5)
+    if time.monotonic() >= deadline:
+        break
+    time.sleep(1)
 check("admin_be(WAS) 응답", not err, err)
 # 접두어 없는 이름은 거절돼야 한다. 막히지 않더라도 request_id가 숫자가 아니어서 400으로 끝나 작업은 등록되지 않는다.
 # 단, 실운영(operation)은 접두어 강제를 일부러 꺼둬서(PREFIX=) 실사용자가 원하는 이름을 그대로
@@ -498,7 +629,8 @@ def settled(label, fn, ok):
     """프론트엔드 이미지가 바뀐 배포는 새 Pod가 서비스·ingress에 붙기까지 잠시 연결 오류·502가 난다.
     admin_be 응답 확인처럼 1분까지 다시 시도한 뒤 판정한다."""
     detail = ""
-    for _ in range(12):
+    deadline = time.monotonic() + 60
+    while True:
         try:
             code = fn().status_code
             if ok(code):
@@ -507,14 +639,16 @@ def settled(label, fn, ok):
             detail = code
         except Exception as e:
             detail = type(e).__name__
-        time.sleep(5)
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(1)
     check(label, False, detail)
 
 if fe:
     settled("프론트엔드 응답", lambda: requests.get(f"{fe}/", timeout=10), lambda c: c == 200)
     # /api/는 nginx가 이 스택의 admin_be로 넘긴다. 502·504면 대상이 틀렸거나 닿지 않는 것이다.
     settled("프론트엔드 /api/ → 스택 admin_be",
-            # 내부 토큰이 필요한 설정 조회 대신 공개로 둔 이름 중복 확인으로 경로만 확인한다.
+            # admin_be까지 닿는지만 본다. 이름 중복 확인은 로그인이 필요해 401이 오지만, 502·503·504가 아니면 닿은 것이다.
             lambda: requests.get(f"{fe}/api/requests/config/check-username",
                                  params={"username": name}, timeout=10),
             lambda c: c not in (502, 503, 504))
@@ -547,6 +681,7 @@ kubectl -n "$NS" exec -i "$CS_POD" -- env NAME="$PROBE_NAME" RID="$JOB_RID" RID2
 import base64, os, sys, time, requests
 api = requests.Session()
 api.headers["X-Internal-Token"] = os.environ.get("CONFIG_API_TOKEN", "")
+api.headers["X-Cluster-Id"] = os.environ.get("CLUSTER_ID", "").strip().upper()
 base, name = "http://127.0.0.1:8000", os.environ["NAME"]
 rid, rid2, node = os.environ["RID"], os.environ["RID2"], os.environ.get("NODE") or None
 ok = True
@@ -571,14 +706,16 @@ def account_status():
 def new_password():
     return base64.b64encode(os.urandom(12).hex().encode()).decode()
 
-def wait(fn, times=24, gap=5):
-    """비동기라 결과가 바로 나오지 않는다. 참이 될 때까지 기다렸다가 돌려준다."""
-    for _ in range(times):
+def wait(fn, limit=120, gap=1):
+    """비동기라 결과가 바로 나오지 않는다. 참이 될 때까지(최대 limit초) 기다렸다가 돌려준다."""
+    deadline = time.monotonic() + limit
+    while True:
         value = fn()
         if value:
             return value
+        if time.monotonic() >= deadline:
+            return None
         time.sleep(gap)
-    return None
 
 if account_status() == 200:  # 이전 실행에서 남은 시험 계정은 회수 작업으로 먼저 정리
     api.post(f"{base}/operations/revoke", timeout=30, json={
@@ -664,7 +801,8 @@ else
   SLACK_CHECK='t hooks.slack.com 443 && echo "NG  Slack(443) 연결이 열려 있음" || echo "OK  Slack(443) 차단"'
 fi
 NET=$(kubectl -n "$NS" exec "$BE_POD" -- bash -c '
-  t() { timeout 6 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+  # 막혀 있어야 정상인 대상은 이 시간을 끝까지 기다린다. 클러스터 안·메일·Slack 연결은 1초 안에 붙는다.
+  t() { timeout 3 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
   t smtp.gmail.com 587 && echo "OK  메일(SMTP 587) 연결됨" || echo "NG  메일(SMTP 587) 연결 안 됨"
   '"$SLACK_CHECK"'
   t my-mysql.ailab-be.svc.cluster.local 3306 && echo "NG  운영 DB 연결이 열려 있음" || echo "OK  운영 DB 차단"

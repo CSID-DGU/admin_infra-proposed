@@ -48,17 +48,20 @@ def test_wrapped_timeout_is_unknown():
 def test_step_order_matches_current_flow():
     # AD 그룹 반영은 반드시 krb5 principal(=AD 사용자 생성) 뒤에 온다 — 그 전에는
     # 멤버로 넣을 대상이 없다(#146). 복제 대기는 AD 사용자가 생긴 바로 뒤, 노드가 조회하기 전에 온다.
+    # NAS 그룹 대기는 AD 그룹에 넣은 뒤, 컨테이너를 만들기 전에 온다(#279).
     assert [s.__name__ for s in main.ACCOUNT_CREATE_STEPS] == [
         "step_create_account", "step_create_home", "step_create_krb5_principal",
-        "step_await_ad_replication", "step_sync_ad_groups"]
+        "step_await_ad_replication", "step_sync_ad_groups", "step_await_nas_groups"]
     assert [s.__name__ for s in main.SUPP_GROUPS_ONLY_STEPS] == [
         "step_add_user_groups", "step_sync_ad_groups", "step_trigger_nas_gss_flush"]
     assert [s.__name__ for s in main.POD_CREATE_STEPS] == [
         "step_fetch_user_config", "step_prepare_pod", "step_select_node", "step_build_pod_spec",
         "step_create_pod_k8s", "step_wait_ready", "step_create_services"]
+    # Pod 전용 NFS client 는 Pod 가 사라진 뒤, 그 노드의 keytab 을 지우기 전에 정리한다 — 노드는 마운트를 해제하면서
+    # 남은 요청을 사용자 티켓으로 보낸다.
     assert [s.__name__ for s in main.POD_DELETE_STEPS] == [
-        "step_delete_services", "step_release_nodeports", "step_delete_pod_k8s", "step_remove_node_image",
-        "step_cleanup_pod_node_krb5"]
+        "step_delete_services", "step_release_nodeports", "step_delete_pod_k8s", "step_detach_pod_nfs",
+        "step_remove_node_image", "step_cleanup_pod_node_krb5"]
 
 
 # ---------- DELETE /pods/<name>은 단계 결과를 응답으로 돌려준다 ----------

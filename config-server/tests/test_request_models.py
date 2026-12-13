@@ -38,7 +38,7 @@ def _invalid(r):
      "account.passwd_hash"),
     ("post", "/operations/provision", {"request_id": "1", "username": "u", "account": {}}, "account"),
     ("post", "/operations/provision", {"request_id": "1", "username": "u",
-                                       "account": {"passwd_base64": "cHc=", "supplementary_groups": [{"name": "g"}]}},
+                                       "account": {"passwd_base64": "cHc=", "supplementary_groups": [{"name": "g", "gid": 0}]}},
      "account.supplementary_groups.0.gid"),
     ("post", "/operations/revoke", {"request_id": "1", "pod_name": "other-pod"}, "pod_name"),
     ("delete", "/pods/other-pod", {}, "pod_name"),
@@ -98,6 +98,13 @@ def test_revoke_needs_pod_or_account_target():
 
 # 사용자·그룹 이름은 원장 칸·셸 명령·AD 이름에 그대로 들어가므로 본문 어디서 받든 같은 규칙으로 거른다.
 _BAD_NAMES = ("Bob", "1abc", "a b", "a;id", "a:b", "a\nb", "../x", "$(id)", "a" * 33, "")
+
+
+def test_path_names_reject_a_trailing_newline():
+    """본문 이름은 검증 전에 앞뒤 공백을 잘라 내지만 경로로 받은 이름은 받은 그대로 쓰인다.
+    `$` 는 끝의 줄바꿈 앞에서도 맞으므로 전체가 규칙에 맞는지를 본다."""
+    assert rm.is_valid_unix_name("ab")
+    assert not rm.is_valid_unix_name("ab\n")
 
 
 @pytest.mark.parametrize("bad", _BAD_NAMES)
@@ -191,3 +198,11 @@ def test_migrate_rejects_negative_ratio_and_accepts_force():
         pass
     dumped = rm.MigrateRequest(username="u", nodes=["farm1"], force=True, pod_name="ailab-u-abc", request_id=3).model_dump(exclude_none=True)
     assert dumped == {"request_id": "3", "pod_name": "ailab-u-abc", "username": "u", "nodes": ["farm1"], "force": True}
+
+
+def test_migrate_image_needs_recreate_without_keep_changes():
+    ok = rm.MigrateRequest(request_id=1, username="u", recreate=True, keep_changes=False, image="a/b:1")
+    assert ok.image == "a/b:1"
+    for extra in ({"recreate": True}, {"recreate": True, "keep_changes": True}, {"nodes": ["farm1"]}):
+        with pytest.raises(ValidationError):
+            rm.MigrateRequest(request_id=1, username="u", image="a/b:1", **extra)

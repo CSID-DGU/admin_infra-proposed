@@ -3,11 +3,14 @@ import tempfile
 import threading
 import time
 
-from main import (app, _get_farm_node_info, _remove_krb5_from_farm, _farm_ssh,
-                  _record_krb5_cleanup_pending, SHARED_GID_MIN, SHARED_GID_MAX)
+from kubernetes import client
+
+from main import (app, _get_farm_node_info, _remove_krb5_from_farm, _farm_ssh, _ad_enabled,
+                  _record_krb5_cleanup_pending, SHARED_GID_MIN, SHARED_GID_MAX,
+                  load_k8s, _detach_pod_nfs)
 from utils import (get_db_connection, read_group_lines, parse_group_line,
                    read_passwd_lines, parse_passwd_line,
-                   nas_shared_gids_for_users, nas_flush_gss_cache)
+                   nas_shared_gids_for_users, nas_flush_gss_cache, _VALID_USERNAME_RE)
 from adapters.nas_gss_flush_lock import try_acquire_flush_lock, release_flush_lock
 
 
@@ -95,7 +98,7 @@ def reconcile_krb5_orphans() -> None:
     없다. 자동 삭제로 뒀다가 farm6의 레거시 계정 여러 개(2026-09-03 dry-run으로 확인, dm20020204/
     donghyun2/jy/ohchanju3)가 한꺼번에 지워질 뻔한 적이 있다. 레거시 계정을 구분할 방법(예:
     별도 allowlist/테이블)이 생기기 전까진 사람이 로그를 보고 직접 정리하는 게 안전하다."""
-    for node in app.config["FARM_NODES"]:
+    for node in (app.config.get("INFRA_NODES") or app.config["FARM_NODES"]):
         try:
             node_info = _get_farm_node_info(node["name"])
             result = _farm_ssh(node_info["host"], node_info["port"], "list")
@@ -112,6 +115,59 @@ def reconcile_krb5_orphans() -> None:
                 f"[KRB5 RECONCILE] 고아 후보(자동 삭제 안 함, 확인 필요): {username} @ {node['name']} "
                 "— nodeport_allocations엔 없지만 레거시 계정일 수 있음, 직접 확인 후 정리할 것"
             )
+
+
+# Pod 전용 NFS client 는 Pod 를 만들기 직전에 노드에 만들어진다(_attach_pod_nfs). 그래서 "노드에는 있는데 Pod 가
+# 없는" 순간이 정상 흐름에도 잠깐 있다. 마지막 nfs-attach 뒤 이 시간이 지나지 않은 것은 노드가 지우지 않는다 —
+# 시간 판정을 노드에 맡기는 이유는, 여기서 목록을 읽은 뒤 지우라고 부르기 전에 같은 Pod 이름으로 nfs-attach 가
+# 다시 올 수 있어서다(생성 작업의 재시도). Pod 준비 대기 한도(POD_READY_MAX_WAIT_SEC=500)보다 길게 잡는다.
+POD_NFS_ORPHAN_MIN_AGE_SEC = 600
+
+
+def reconcile_pod_nfs() -> None:
+    """노드에 남은 Pod 전용 NFS client 중 Pod 가 없는 것을 지운다.
+
+    Pod 를 지우는 작업은 Pod 가 사라진 뒤 노드에 nfs-detach 를 부르지만, 그때 지우지 못하는 경우가 있다 — 노드가
+    "아직 사용 중"이라고 답했거나(NAS 가 응답하지 않아 컨테이너가 끝나지 못함), 노드 접속이 실패했거나, 작업이
+    도중에 죽었거나, Pod 가 이 서버를 거치지 않고 지워진 경우다. 따로 예약을 적어 두지 않고 노드의 목록(nfs-list)과
+    지금 있는 Pod 를 대조해 찾는다. 노드는 그 마운트를 잡은 컨테이너나 NAS 로 가는 연결이 남아 있으면 지우지 않고
+    busy 로 답하므로, 여기서 잘못 골라도 쓰는 중인 것은 지워지지 않는다.
+
+    노드에는 여러 스택의 것이 함께 있다. 이 스택의 네임스페이스로 만든 것만 본다.
+    노드에 provi-pod-nfs 가 없으면 그 노드는 경고만 남기고 넘어간다."""
+    if not app.config["KRB5_REALM"]:
+        return
+    ns = app.config["NAMESPACE"]
+    try:
+        load_k8s()
+        live = {p.metadata.name for p in client.CoreV1Api().list_namespaced_pod(ns).items}
+    except Exception as e:
+        # Pod 목록을 모르는 채로 진행하면 살아 있는 Pod 의 것을 고아로 본다. 이번 주기는 아무것도 지우지 않는다.
+        app.logger.warning(f"[POD NFS RECONCILE] Pod 목록 조회 실패, 이번 주기는 건너뜀: {e}")
+        return
+
+    for node in (app.config.get("INFRA_NODES") or app.config["FARM_NODES"]):
+        try:
+            listing = _farm_ssh(node["host"], node["port"], "nfs-list")
+        except Exception as e:
+            app.logger.warning(f"[POD NFS RECONCILE] {node['name']} 목록 조회 실패: {str(e)[-300:]}")
+            continue
+        for line in listing.splitlines():
+            fields = line.split()
+            if len(fields) < 2 or fields[0] != ns or fields[1] in live:
+                continue
+            pod_name = fields[1]
+            try:
+                answer = _detach_pod_nfs(node["name"], pod_name, min_age_sec=POD_NFS_ORPHAN_MIN_AGE_SEC)
+            except Exception as e:
+                app.logger.warning(
+                    f"[POD NFS RECONCILE] Pod 없는 NFS client 정리 실패(다음 주기 재시도): {pod_name} @ {node['name']} — {str(e)[-300:]}")
+                continue
+            if answer["nfs_state"] == "busy":
+                app.logger.info(
+                    f"[POD NFS RECONCILE] Pod 없는 NFS client 를 남겨 둠(다음 주기 재시도): {pod_name} @ {node['name']} — {answer.get('reason')}")
+            else:
+                app.logger.info(f"[POD NFS RECONCILE] Pod 없는 NFS client 정리({answer['nfs_state']}): {pod_name} @ {node['name']}")
 
 
 def _ledger_shared_gids() -> set:
@@ -302,8 +358,94 @@ def trigger_nas_gss_flush_ondemand() -> bool:
     return True
 
 
+# ---- 공유 그룹 idmap 등록 ----
+#
+# AD 멤버 farm 노드(winbind use default domain = yes)는 chgrp 때 그룹 이름을 FARM\ 없이 NAS 에 보내고,
+# NAS 가 그 이름을 거부해 사용자가 홈 아래 폴더를 공유 그룹으로 열지 못한다. 노드의 ailab-krb5-admin
+# idmap-group-sync 가 그룹마다 /etc/idmapd.conf 에 정식 이름 한 줄을 넣어 이를 푼다. 여기서는 그 액션에
+# 공유 그룹 이름을 넘기기만 한다 — 줄을 쓸지(멤버 노드)·건너뛸지(DC)·이미 있는지는 노드가 판정한다.
+# 노드는 줄을 지우지 않고(여러 스택이 같은 노드를 쓴다), 그룹이 AD 에 아직 없어도 미리 써 둔다.
+
+IDMAP_SYNC_ACTION = "idmap-group-sync"
+_IDMAP_QUIET_STATES = ("idmap_group_state=present", "idmap_group_state=skipped")
+
+
+def _ledger_shared_group_names() -> list:
+    """대장의 공유 대역 그룹 이름(이름순). 개인 그룹·시스템 그룹은 대역 밖이라 빠진다."""
+    names = set()
+    for line in read_group_lines():
+        g = parse_group_line(line)
+        if not g or g["gid"] < SHARED_GID_MIN:
+            continue
+        if SHARED_GID_MAX is not None and g["gid"] > SHARED_GID_MAX:
+            continue
+        names.add(g["name"])
+    return sorted(names)
+
+
+def sync_idmap_groups(names) -> None:
+    """그룹 이름들을 farm 노드마다 idmap-group-sync 로 보낸다. 실패는 경고만 남기고 다음 노드로 넘어간다.
+
+    이름 형식이 틀린 그룹은 보내지 않는다. 노드는 그런 이름이 하나라도 있으면 종료 코드 1을 내고,
+    _farm_ssh 는 그때 표준출력을 버려서 같은 묶음의 다른 그룹 결과까지 볼 수 없게 된다."""
+    valid = sorted({n for n in names if _VALID_USERNAME_RE.fullmatch(n)})
+    invalid = sorted(set(names) - set(valid))
+    if invalid:
+        app.logger.warning(f"[IDMAP] 이름 형식이 맞지 않아 노드에 보내지 않음: {invalid}")
+    if not valid:
+        return
+    payload = "\n".join(valid) + "\n"
+    for node in (app.config.get("INFRA_NODES") or app.config["FARM_NODES"]):
+        try:
+            out = _farm_ssh(node["host"], node["port"], IDMAP_SYNC_ACTION, stdin_data=payload)
+        except Exception as e:
+            # 같은 묶음에 노드의 로컬 그룹과 이름이 겹치는 그룹(conflict)이 있어도 여기로 온다. 그때도 나머지
+            # 그룹은 노드가 이미 썼고, 그룹별 결과는 예외에 붙은 표준출력에 있다 — 아래에서 그대로 남긴다.
+            # ssh -v 출력이 길어 메시지는 끝부분만 남긴다.
+            app.logger.warning(f"[IDMAP] {node['name']} 공유 그룹 등록 실패(다음 주기 재시도): {str(e)[-500:]}")
+            # 시간 초과(TimeoutExpired)에도 stdout 속성이 있지만 bytes 이거나 None 일 수 있다 — 문자열일 때만 쓴다.
+            out = getattr(e, "stdout", None)
+            out = out if isinstance(out, str) else ""
+        for line in out.splitlines():
+            if line.startswith("idmap_group_state=") and not line.startswith(_IDMAP_QUIET_STATES):
+                app.logger.info(f"[IDMAP] {node['name']}: {line}")
+
+
+def reconcile_idmap_groups() -> None:
+    """30분 크론. 대장의 공유 그룹 전체를 노드에 등록한다 — 생성 직후 등록이 빠진 노드(꺼져 있었음 등)와
+    이 등록이 생기기 전에 만든 그룹을 채운다. 이미 있는 줄은 노드가 그대로 둔다."""
+    if not _ad_enabled():
+        return
+    sync_idmap_groups(_ledger_shared_group_names())
+
+
+def trigger_idmap_sync_ondemand(names) -> bool:
+    """새 공유 그룹을 만든 직후 부른다. 데몬 스레드로 등록을 띄우고 바로 돌아온다 — 노드가 느리거나 응답이
+    없어도(_farm_ssh 는 노드당 최대 150초×2) 그룹 작업을 기다리게 하지 않는다. 등록이 끝나지 못하면
+    30분 크론이 채운다.
+
+    반환값은 스레드를 띄웠는지일 뿐, 등록 성공 여부가 아니다."""
+    names = sorted(set(names or []))
+    if not names or not (app.config.get("INFRA_NODES") or app.config["FARM_NODES"]):
+        return False
+
+    def _run():
+        with app.app_context():
+            try:
+                sync_idmap_groups(names)
+            except Exception:
+                app.logger.exception("[IDMAP 온디맨드] 등록 중 예외 — 30분 크론에 맡김")
+
+    threading.Thread(target=_run, daemon=True, name="idmap-group-sync").start()
+    return True
+
+
 if __name__ == "__main__":
     with app.app_context():
         reconcile_krb5_cleanup_pending()
         reconcile_krb5_orphans()
         reconcile_nas_gss_cache()
+        # 맨 뒤에 둔다 — 노드가 응답하지 않아도 앞의 재조정은 이미 끝나 있다.
+        reconcile_idmap_groups()
+        # 노드마다 접속하고 마운트 해제를 기다릴 수 있어 가장 뒤에 둔다.
+        reconcile_pod_nfs()
