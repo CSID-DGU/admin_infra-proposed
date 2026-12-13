@@ -4,6 +4,7 @@ import shutil
 import subprocess
 
 import pytest
+import yaml
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -70,6 +71,8 @@ def test_farm_and_lab_profiles_render_as_independent_releases(release, values, c
         assert 'name: CONFIG_API_MAINTENANCE\n              value: "false"' in rendered
         assert f"name: {release}-gpu-check" in rendered
         assert f"name: {release}-krb5-reconcile" in rendered
+        assert f"{release}-disk-stats" not in rendered
+        assert "name: DISK_" not in rendered
         assert rendered.count(f'provi.dgu.ac.kr/role: {role}') >= 3
     else:
         # 신규 LAB은 API health/read-only 검증 전까지 controller와 주기 작업을 만들지 않는다.
@@ -176,7 +179,8 @@ def test_phase7b_canary_profile_has_one_controller_and_a_separate_gate_secret():
 
 def test_phase7b_active_profile_enables_controller_and_both_cronjobs_without_canary_token():
     rendered = _render(
-        "lab-config-server", "fixtures/values-lab-phase7b.yaml",
+        "lab-config-server", "values-lab.example.yaml",
+        "-f", str(CHART / "fixtures/values-lab-phase7b.yaml"),
         "--set", "api.readOnly=false",
         "--set", "controller.enabled=true",
         "--set", "cronjobs.gpuCheck.enabled=true",
@@ -187,6 +191,18 @@ def test_phase7b_active_profile_enables_controller_and_both_cronjobs_without_can
     assert "name: lab-config-server-controller" in rendered
     assert "name: lab-config-server-gpu-check" in rendered
     assert "name: lab-config-server-krb5-reconcile" in rendered
+    disk_objects = {
+        (obj["kind"], obj["metadata"]["name"])
+        for obj in yaml.safe_load_all(rendered)
+        if obj and obj["metadata"]["name"].startswith("lab-config-server-disk-stats")
+    }
+    assert disk_objects == {
+        ("ServiceAccount", "lab-config-server-disk-stats"),
+        ("Secret", "lab-config-server-disk-stats-token"),
+        ("ClusterRole", "lab-config-server-disk-stats"),
+        ("ClusterRoleBinding", "lab-config-server-disk-stats"),
+    }
+    assert "name: DISK_STATS_TOKEN_PATH" in rendered
     assert 'name: CONFIG_API_CANARY_ONLY\n              value: "false"' in rendered
     assert "CONFIG_API_CANARY_TOKEN" not in rendered
 
