@@ -1481,6 +1481,50 @@ def list_node_gpus(node: str, prom_url: str, timeout: float) -> List[tuple]:
     return [(gpu_uuid, model) for gpu_uuid, (_, model) in sorted(by_uuid.items(), key=lambda kv: kv[1][0])]
 
 
+def _pod_memory_request_bytes(pod) -> int:
+    """kubelet 이 Pod 를 받을 때 보는 메모리 예약량. 컨테이너 합과 init 컨테이너 최댓값 중 큰 쪽이다."""
+    from kubernetes.utils import parse_quantity
+
+    def request_of(container):
+        requests = (container.resources.requests or {}) if container.resources else {}
+        value = requests.get("memory")
+        return int(parse_quantity(value)) if value else 0
+
+    spec = pod.spec
+    main_sum = sum(request_of(c) for c in (spec.containers or []))
+    init_max = max((request_of(c) for c in (spec.init_containers or [])), default=0)
+    return max(main_sum, init_max)
+
+
+def node_memory_room(node_names: List[str], api=None) -> dict:
+    """노드마다 아직 예약되지 않은 메모리(byte)를 돌려준다.
+
+    Pod 는 nodeName 으로 바로 노드에 붙어서 스케줄러를 거치지 않는다. 노드의 allocatable 보다 request 합이
+    커지면 kubelet 이 그 Pod 를 OutOfmemory 로 바로 Failed 처리한다. 그래서 노드를 고르기 전에 여기서 자리를 센다.
+    k8s 에서 노드를 못 찾으면 그 노드는 결과에서 빠진다.
+    """
+    from kubernetes.utils import parse_quantity
+
+    if api is None:
+        load_k8s()
+        api = client.CoreV1Api()
+    room = {}
+    for name in node_names:
+        canonical = resolve_k8s_node_name(name) or name
+        try:
+            node = api.read_node(canonical)
+        except client.exceptions.ApiException as e:
+            if e.status == 404:
+                continue
+            raise
+        allocatable = int(parse_quantity((node.status.allocatable or {}).get("memory", "0")))
+        pods = api.list_pod_for_all_namespaces(
+            field_selector=f"spec.nodeName={canonical},status.phase!=Succeeded,status.phase!=Failed"
+        ).items
+        room[name] = allocatable - sum(_pod_memory_request_bytes(p) for p in pods)
+    return room
+
+
 def select_best_node_from_prometheus(node_list: List[str], prom_url: str, timeout: float):
     """Select the best node from a list based on Prometheus metrics
 

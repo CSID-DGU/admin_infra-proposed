@@ -95,6 +95,7 @@ from utils import (
     sync_running_pod_password,
     update_account_secrets,
     select_best_node_from_prometheus,
+    node_memory_room,
     list_node_gpus,
     normalize_gpu_model,
     resolve_k8s_node_name,
