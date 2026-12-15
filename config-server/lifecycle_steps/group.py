@@ -241,6 +241,18 @@ def step_group_create(ctx):
         raise _failed("ADD_GROUP", "AD_GROUP_CREATE_FAILED", f"failed to create group in AD: {name}", 500, cause=e)
     _register_idmap_groups([name])
     ctx["group_gid"] = gid
+    # 최초 구성원도 기존 그룹 가입과 같이 실행 중인 Pod 에 반영한다.
+    # 모든 AD 등록이 끝난 뒤 동기화하고, 일부 Pod 실패는 결과에 보존한다.
+    pods = {"synced": [], "failed": []}
+    for member in sorted(members):
+        result = _main.sync_running_pod_groups(member, {name: gid})
+        pods["synced"].extend(result["synced"])
+        pods["failed"].extend(result["failed"])
+        if result.get("error"):
+            pods["error"] = result["error"]
+    ctx["group_pods"] = pods
+    if members:
+        _flush_nas_group_cache()
 
 
 def step_group_add_member(ctx):
