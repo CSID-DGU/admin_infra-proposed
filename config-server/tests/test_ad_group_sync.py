@@ -389,6 +389,71 @@ def test_remote_rejection_stops_immediately_and_keeps_the_real_reason(monkeypatc
 
 # ---------- 떠 있는 Pod 의 /etc/group (admin_infra_server#25) ----------
 
+def test_creating_group_syncs_all_initial_members_after_ad(etc, group_job, monkeypatch):
+    seed, sent = etc
+    seed(passwd=["alice:x:21000:21000::/home/alice:/bin/bash",
+                 "bob:x:21001:21001::/home/bob:/bin/bash"])
+    events = []
+
+    def sync(username, groups):
+        assert sent == ["group-create teamx 70000", "group-addmember teamx alice",
+                        "group-addmember teamx bob"]
+        assert groups == {"teamx": 70000}
+        events.append(username)
+        return {"synced": [f"ailab-{username}-1"], "failed": []}
+
+    from lifecycle_steps import group
+    monkeypatch.setattr(main, "sync_running_pod_groups", sync)
+    monkeypatch.setattr(group, "_flush_nas_group_cache", lambda: events.append("flush"))
+    r = group_job("create", name="teamx", members=["bob", "alice"])
+    assert r.phase == "SUCCESS" and r.gid == 70000
+    assert events == ["alice", "bob", "flush"]
+    assert r.pods == {"synced": ["ailab-alice-1", "ailab-bob-1"], "failed": []}
+
+
+@pytest.mark.parametrize("failed_result", [
+    {"synced": [], "failed": ["ailab-alice-1"]},
+    {"synced": [], "failed": [], "error": "POD_LIST_FAILED"},
+])
+def test_creating_group_keeps_pod_failures_and_syncs_remaining_members(
+        etc, group_job, monkeypatch, failed_result):
+    seed, sent = etc
+    seed(passwd=["alice:x:21000:21000::/home/alice:/bin/bash",
+                 "bob:x:21001:21001::/home/bob:/bin/bash"])
+    monkeypatch.setattr(main, "sync_running_pod_groups", lambda u, g:
+                        failed_result if u == "alice" else {"synced": ["ailab-bob-1"], "failed": []})
+    r = group_job("create", name="teamx", members=["alice", "bob"])
+    assert r.phase == "SUCCESS"
+    assert r.pods == {**failed_result, "synced": ["ailab-bob-1"]}
+    assert set(_members("teamx")) == {"alice", "bob"}
+
+
+def test_creating_group_does_not_sync_pods_if_ad_member_add_fails(
+        etc, group_job, monkeypatch, pod_group_sync):
+    seed, sent = etc
+    seed(passwd=["alice:x:21000:21000::/home/alice:/bin/bash"])
+
+    def reject_member(cmd, stdin_data=""):
+        if cmd.startswith("group-addmember "):
+            raise RuntimeError("AD member add failed")
+        return ""
+
+    monkeypatch.setattr(main, "_farm_ad_ssh", reject_member)
+    r = group_job("create", name="teamx", members=["alice"])
+    assert r.phase == "FAIL" and r.error == "AD_GROUP_CREATE_FAILED"
+    assert pod_group_sync == []
+
+
+def test_creating_empty_group_does_not_sync_or_flush(etc, group_job, monkeypatch, pod_group_sync):
+    from lifecycle_steps import group
+    flushes = []
+    monkeypatch.setattr(group, "_flush_nas_group_cache", lambda: flushes.append(True))
+    r = group_job("create", name="teamx", members=[])
+    assert r.phase == "SUCCESS"
+    assert r.pods == {"synced": [], "failed": []}
+    assert pod_group_sync == [] and flushes == []
+
+
 def test_adding_user_to_group_syncs_running_pods(etc, group_job, pod_group_sync):
     seed, sent = etc
     seed(passwd=["alice:x:21000:21000::/home/alice:/bin/bash"],
