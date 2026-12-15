@@ -618,7 +618,12 @@ def health_details():
                    oplog_write_failures=write_failure_count()), 200
 
 def _reject_farm_only_operation(kind: str):
-    """계정 전역 상태를 한 클러스터에서만 바꾸는 작업을 LAB Config Server에서 막는다."""
+    """계정 전역 상태를 한 클러스터에서만 바꾸는 작업을 LAB Config Server에서 막는다.
+
+    공유 그룹은 FARM/LAB별 원장과 AD helper를 사용하는 클러스터 로컬 자원이므로 이
+    가드를 거치지 않는다. 비밀번호와 홈 정리처럼 계정 전역 상태인 작업만 FARM에서
+    처리한다.
+    """
     if CLUSTER_ID == "FARM":
         return None
     app.logger.warning("[CLUSTER] FARM 전용 작업 거절: cluster=%s kind=%s", CLUSTER_ID, kind)
@@ -2174,9 +2179,6 @@ def register_group_change(body: GroupJobRequest):
       404: {description: 사용자 또는 그룹 없음}
       409: {description: 이름·번호 충돌, 기본 그룹 제거, 또는 같은 번호의 작업이 아직 끝나지 않음}
     """
-    rejected = _reject_farm_only_operation("group")
-    if rejected:
-        return rejected
     try:
         if body.op == "create":
             check_group_create(body.name, body.gid, body.members)
