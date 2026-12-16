@@ -118,8 +118,8 @@ if [[ -z "$PREFIX" ]]; then
   case "$ROLE:$short_host" in
     node:lab1|node:lab2|node:lab3|node:lab4|node:lab5|node:lab6|node:lab7|node:lab8|node:lab9|node:lab10) ;;
     node:*) echo "unreviewed LAB node identity: $short_host" >&2; exit 1 ;;
-    directory:lab-ad1) ;;
-    directory:*) echo "LAB directory helper is restricted to lab-ad1" >&2; exit 1 ;;
+    directory:lab-ad1|directory:lab-ad2) ;;
+    directory:*) echo "LAB directory helper is restricted to lab-ad1 or lab-ad2" >&2; exit 1 ;;
     storage:*) ;;
   esac
 fi

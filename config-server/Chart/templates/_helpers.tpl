@@ -151,12 +151,19 @@ Phase 7-B latch를 연 뒤에도 임의의 혼합 상태를 허용하지 않는�
 {{- if eq (len .Values.cluster.ssh.nodes) 0 -}}
 {{- fail "LAB Phase 7-B는 node helper 대상이 필요합니다" -}}
 {{- end -}}
-{{- if ne (len .Values.cluster.adSsh.nodes) 1 -}}
-{{- fail "LAB Phase 7-B directory helper 대상은 정확히 하나여야 합니다" -}}
+{{- $directoryCount := len .Values.cluster.adSsh.nodes -}}
+{{- if not (or (eq $directoryCount 1) (eq $directoryCount 2)) -}}
+{{- fail "LAB Phase 7-B directory helper 대상은 AD1 또는 순서가 고정된 AD1/AD2여야 합니다" -}}
 {{- end -}}
 {{- $directoryNode := index .Values.cluster.adSsh.nodes 0 -}}
 {{- if or (ne $directoryNode.name "lab-ad1") (ne $directoryNode.host "192.168.1.197") (ne (toString $directoryNode.port) "22") -}}
 {{- fail "LAB Phase 7-B directory helper endpoint는 lab-ad1/192.168.1.197:22여야 합니다" -}}
+{{- end -}}
+{{- if eq $directoryCount 2 -}}
+{{- $backupDirectory := index .Values.cluster.adSsh.nodes 1 -}}
+{{- if or (ne $backupDirectory.name "lab-ad2") (ne $backupDirectory.host "192.168.1.196") (ne (toString $backupDirectory.port) "22") -}}
+{{- fail "LAB Phase 7-B 보조 directory helper endpoint는 lab-ad2/192.168.1.196:22여야 합니다" -}}
+{{- end -}}
 {{- end -}}
 {{- $labNodeNames := list -}}
 {{- range .Values.cluster.ssh.nodes -}}
@@ -198,8 +205,11 @@ Phase 7-B latch를 연 뒤에도 임의의 혼합 상태를 허용하지 않는�
 {{- if or (eq (trim .Values.krb5.realm) "") (eq (len .Values.krb5.kdcHosts) 0) (eq (trim .Values.krb5.adminServer) "") (eq (trim .Values.krb5.domain) "") -}}
 {{- fail "LAB Phase 7-B는 명시적인 LAB Kerberos realm/KDC/admin/domain이 필요합니다" -}}
 {{- end -}}
-{{- if or (ne .Values.krb5.realm "LAB.DECS.INTERNAL") (ne (len .Values.krb5.kdcHosts) 1) (ne (index .Values.krb5.kdcHosts 0) "192.168.1.197") (ne .Values.krb5.adminServer "192.168.1.197") (ne .Values.krb5.domain "lab.decs.internal") -}}
+{{- if or (ne .Values.krb5.realm "LAB.DECS.INTERNAL") (ne (len .Values.krb5.kdcHosts) $directoryCount) (ne (index .Values.krb5.kdcHosts 0) "192.168.1.197") (ne .Values.krb5.adminServer "192.168.1.197") (ne .Values.krb5.domain "lab.decs.internal") -}}
 {{- fail "LAB Phase 7-B Kerberos profile은 LAB.DECS.INTERNAL과 canonical KDC/admin 192.168.1.197이어야 합니다" -}}
+{{- end -}}
+{{- if and (eq $directoryCount 2) (ne (index .Values.krb5.kdcHosts 1) "192.168.1.196") -}}
+{{- fail "LAB 보조 KDC는 AD2 192.168.1.196이어야 합니다" -}}
 {{- end -}}
 {{- if or (eq .Values.infra.adminBeInternalUrl "http://127.0.0.1:9") (eq .Values.monitoring.prometheusUrl "http://127.0.0.1:9") -}}
 {{- fail "LAB Phase 7-B는 실제 Admin BE callback과 Prometheus endpoint가 필요합니다" -}}

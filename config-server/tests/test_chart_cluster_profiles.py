@@ -727,6 +727,34 @@ def test_phase7b_contract_exposes_only_the_canonical_directory_tuple():
     assert "192.168.1.12" not in rendered
 
 
+def test_phase7b_accepts_exact_ordered_ad_ha_pair():
+    rendered = _render(
+        "lab-config", "fixtures/values-lab-phase7b.yaml",
+        "-f", str(CHART / "fixtures/values-lab-ad-ha-overlay.yaml"),
+    )
+    assert 'directoryName: "lab-ad1"' in rendered
+    assert 'directoryNodes:' in rendered
+    assert 'lab-ad2' in rendered
+    assert "kdc = 192.168.1.197" in rendered
+    assert "kdc = 192.168.1.196" in rendered
+
+
+@pytest.mark.parametrize("args", [
+    ("--set-string", "cluster.adSsh.nodes[1].host=192.168.1.12"),
+    ("--set-string", "cluster.adSsh.nodes[1].name=lab-ad1"),
+    ("--set", "cluster.adSsh.nodes[1].port=8082"),
+    ("--set-string", "krb5.kdcHosts[1]=192.168.1.12"),
+    ("--set-json", 'krb5.kdcHosts=["192.168.1.197"]'),
+    ("--set-json", 'krb5.kdcHosts=["192.168.1.196","192.168.1.197"]'),
+    ("--set-json", 'cluster.adSsh.nodes=[{"name":"lab-ad1","host":"192.168.1.197","port":22}]'),
+])
+def test_phase7b_rejects_mismatched_ad_ha_pairs(args):
+    _render_failure(
+        "lab-config", "fixtures/values-lab-phase7b.yaml",
+        "-f", str(CHART / "fixtures/values-lab-ad-ha-overlay.yaml"), *args,
+    )
+
+
 def test_lab_release_can_use_an_independent_persistent_ledger_without_farm_nfs():
     rendered = _render(
         "lab-config",
