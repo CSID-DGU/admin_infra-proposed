@@ -10,6 +10,7 @@ data:
   directoryName: {{ (index .Values.cluster.adSsh.nodes 0).name | quote }}
   directoryHost: {{ (index .Values.cluster.adSsh.nodes 0).host | quote }}
   directoryPort: {{ (index .Values.cluster.adSsh.nodes 0).port | quote }}
+  directoryNodes: {{ .Values.cluster.adSsh.nodes | toJson | quote }}
   storageHost: {{ .Values.nas.ssh.host | quote }}
   storagePort: {{ .Values.nas.ssh.port | quote }}
   canaryUsername: {{ .Values.phase7b.canary.username | quote }}

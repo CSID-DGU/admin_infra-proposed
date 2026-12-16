@@ -1,0 +1,15 @@
+# Apply only after AD2 join, DRS, SYSVOL and restricted-helper checks pass.
+# Use together with the reviewed LAB runtime profile; no image or writer change.
+cluster:
+  adSsh:
+    nodes:
+      - name: lab-ad1
+        host: 192.168.1.197
+        port: 22
+      - name: lab-ad2
+        host: 192.168.1.196
+        port: 22
+krb5:
+  kdcHosts:
+    - 192.168.1.197
+    - 192.168.1.196

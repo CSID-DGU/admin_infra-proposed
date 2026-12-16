@@ -414,6 +414,17 @@ validate_exact_known_host directory "$DIRECTORY_HOST" "$DIRECTORY_PORT" \
   "$WORK_DIR/directory-known-host-fingerprint.txt"
 printf 'name=%s\nuser=%s\n' "$DIRECTORY_NAME" "$DIRECTORY_USER" \
   >>"$WORK_DIR/directory-known-host-fingerprint.txt"
+# Keep the historical primary tuple, and bind the optional second DC separately.
+DIRECTORY_COUNT=$(jq -er '.data.directoryNodes | fromjson | length' "$WORK_DIR/contract.json")
+if [[ "$DIRECTORY_COUNT" == 2 ]]; then
+  jq -e '.data.directoryNodes | fromjson | .[1] == {name:"lab-ad2",host:"192.168.1.196",port:22}' \
+    "$WORK_DIR/contract.json" >/dev/null || fail 'unexpected LAB backup directory endpoint'
+  validate_exact_known_host directory-ad2 192.168.1.196 22 \
+    'SHA256:X8z6Rp5qIkcYo6jcJHKMVGhkr5e91Z64Ttxn+kUDPgM' \
+    "$WORK_DIR/directory-ad2-known-host-fingerprint.txt"
+else
+  [[ "$DIRECTORY_COUNT" == 1 ]] || fail 'unexpected LAB directory count'
+fi
 [[ "$STORAGE_HOST" == 192.168.1.20 && "$STORAGE_PORT" == 6953 ]] || fail 'unexpected LAB Storage management SSH endpoint'
 validate_exact_known_host storage "$STORAGE_HOST" "$STORAGE_PORT" \
   'SHA256:GX1HNVCCsmWDzMwqzTytn/odmctgfbTyOc5aKhAJfyM' \
