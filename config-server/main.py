@@ -469,7 +469,11 @@ app.config.from_mapping({
     # 도우미 Pod는 config-server와 같은 이미지를 쓴다(차트가 넣어 준다). 비어 있으면 굽기를 요청한 작업은 실패한다.
     "IMAGE_HELPER_IMAGE": os.getenv("IMAGE_HELPER_IMAGE", ""),
     "CONTAINERD_SOCKET": os.getenv("CONTAINERD_SOCKET", "/run/containerd/containerd.sock"),
-    "IMAGE_HELPER_TIMEOUT_SEC": int(os.getenv("IMAGE_HELPER_TIMEOUT_SEC", "900")),
+    # 변경분 굽기 제한. 홈 밖 디스크 한도(DEFAULT_EPHEMERAL_STORAGE_LIMIT 50Gi)를 다 채운 쓰기 계층도 구울 수 있게
+    # 잡는다 — 28G가 15분 남짓 걸렸다(2026-12-13 LAB duong). 이 값을 바꾸면 웹 화면의 재시작 대기(admin_fe
+    # migrationResult.js, 35분)와 admin_be의 MIGRATING 멈춤 판정(scheduler.migrating-stale-threshold-minutes, 40분)도
+    # 그보다 길게 맞춘다.
+    "IMAGE_HELPER_TIMEOUT_SEC": int(os.getenv("IMAGE_HELPER_TIMEOUT_SEC", "1800")),
     "IMAGE_FREEZE_WAIT_SEC": int(os.getenv("IMAGE_FREEZE_WAIT_SEC", "60")),
     # 구운 변경분의 누적 상한(압축 기준). 구우면 컨테이너의 임시 저장 사용량이 이미지로 옮겨 가 한도가
     # 0부터 다시 시작하므로, 상한이 없으면 재생성을 반복해 DEFAULT_EPHEMERAL_STORAGE_LIMIT을 넘겨 쌓을 수 있다.
