@@ -120,7 +120,11 @@ def test_sync_route_is_gone(api):
     assert api.put("/accounts/users/alice/password", json={"passwd_hash": HASH}).status_code in (404, 405)
 
 
-def test_result_is_looked_up_by_the_same_number(api, monkeypatch):
+@pytest.mark.parametrize("kind,key,action", [
+    ("password", KEY, "CHANGE_PASSWORD"),
+    ("password-tx", "password-tx-12", "PASSWORD_TRANSACTION"),
+])
+def test_result_is_looked_up_by_the_same_number(api, monkeypatch, kind, key, action):
     """조회도 등록할 때 쓴 번호 그대로 받는다 — 접두어는 config-server 안에서만 붙는다."""
     seen = []
 
@@ -147,11 +151,12 @@ def test_result_is_looked_up_by_the_same_number(api, monkeypatch):
     monkeypatch.setattr(main, "get_log_db_connection", lambda **kw: Conn())
     monkeypatch.setattr(main, "load_job_result", lambda a, r: {"key": r})
 
-    body = api.get("/operations/password/12").get_json()
+    body = api.get(f"/operations/{kind}/12").get_json()
 
-    assert seen == [(KEY, "CHANGE_PASSWORD")]
+    assert seen == [(key, action)]
     assert body["phase"] == "SUCCESS" and body["job_id"] == 77 and body["request_id"] == "12"
-    assert body["result"] == {"key": KEY}
+    assert body["kind"] == kind
+    assert body["result"] == {"key": key}
 
 
 # ---------- 작업 실행 ----------
@@ -432,6 +437,34 @@ def test_baseline_fails_once_and_still_restores(etc, logs, store, monkeypatch):
 
 
 # Guarded coordinator protocol: no legacy-worker fallback, no hash in audit logs.
+def test_transaction_does_not_depend_on_provision_migration_or_storage(
+        etc, api, logs, store, pod_password_sync, monkeypatch):
+    """Run the new protocol without any newer provision/NFS/GPU functionality."""
+    etc("alice")
+    def forbidden(*args, **kwargs):
+        raise AssertionError("password operation crossed its resource boundary")
+    for name in ("step_change_login_password", "create_user_home_directory",
+                 "delete_user_home_directory",
+                 "step_migrate_commit_image", "sync_running_pod_groups"):
+        monkeypatch.setattr(main, name, forbidden)
+    from lifecycle_steps import verify
+    monkeypatch.setattr(verify, "step_verify_gpu", forbidden)
+    monkeypatch.setattr(verify, "step_verify_home_io", forbidden)
+    body = {"request_id": 801, "username": "alice", "passwd_hash": HASH,
+            "expected_hash": OTHER_HASH}
+    assert api.post("/operations/password-tx", json=body).status_code == 202
+    assert api.post("/operations/password-tx", json=body).status_code == 409
+    assert _shadow("alice")["passwd"] == OTHER_HASH
+    with main.app.app_context():
+        main.run_job("password-tx", "password-tx-801", "alice")
+    assert _shadow("alice")["passwd"] == HASH
+    assert pod_password_sync == [("secrets", "alice", HASH), ("pods", "alice", HASH)]
+    assert any(row["phase"] == Phase.SUCCESS
+               and row["action"] == Action.PASSWORD_TRANSACTION for row in logs)
+    assert HASH not in json.dumps(logs, default=str)
+    assert OTHER_HASH not in json.dumps(logs, default=str)
+
+
 def test_transaction_registration_is_distinct_and_redacts_both_hashes(api, logs, store):
     response = api.post("/operations/password-tx", json={
         "request_id": 801, "username": "alice", "passwd_hash": HASH, "expected_hash": OTHER_HASH})
