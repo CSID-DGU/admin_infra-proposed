@@ -23,6 +23,8 @@ cluster:
 image:
   repository: dguailab/config-server
   tag: ""
+  # Immutable image identity; empty keeps the existing FARM tag contract.
+  digest: ""
   pullPolicy: IfNotPresent
 
 service:

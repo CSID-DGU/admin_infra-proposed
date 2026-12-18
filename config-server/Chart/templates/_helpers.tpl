@@ -323,5 +323,12 @@ gpu-check-state
 {{- end -}}
 
 {{- define "containerssh-config-server.image" -}}
+{{- if .Values.image.digest -}}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" .Values.image.digest) -}}
+{{- fail "image.digest must be an exact sha256 digest" -}}
+{{- end -}}
+{{ .Values.image.repository }}@{{ .Values.image.digest }}
+{{- else -}}
 {{ .Values.image.repository }}:{{ required "image.tag를 지정해야 합니다" .Values.image.tag }}
+{{- end -}}
 {{- end -}}
