@@ -8,6 +8,11 @@ import main
 import utils
 from main import Action, Phase
 
+@pytest.fixture(autouse=True, params=["FARM", "LAB"])
+def cluster(request, monkeypatch):
+    monkeypatch.setattr(main, "CLUSTER_ID", request.param)
+
+
 HASH = "$6$saltsalt$" + "a" * 86
 OTHER_HASH = "$6$oldsalt$" + "b" * 86
 

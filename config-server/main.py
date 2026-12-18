@@ -621,22 +621,6 @@ def health_details():
                    canary_only=API_CANARY_ONLY,
                    oplog_write_failures=write_failure_count()), 200
 
-def _reject_farm_only_operation(kind: str):
-    """계정 전역 상태를 한 클러스터에서만 바꾸는 작업을 LAB Config Server에서 막는다.
-
-    공유 그룹은 FARM/LAB별 원장과 AD helper를 사용하는 클러스터 로컬 자원이므로 이
-    가드를 거치지 않는다. 비밀번호와 홈 정리처럼 계정 전역 상태인 작업만 FARM에서
-    처리한다.
-    """
-    if CLUSTER_ID == "FARM":
-        return None
-    app.logger.warning("[CLUSTER] FARM 전용 작업 거절: cluster=%s kind=%s", CLUSTER_ID, kind)
-    return jsonify(infra_error(
-        "CHECK_CLUSTER_OPERATION", "CLUSTER_OPERATION_UNSUPPORTED",
-        f"{kind} 작업은 FARM Config Server에서만 실행할 수 있습니다",
-    )), 409
-
-
 def wait_for_pod_deleted(v1, pod_name, namespace, timeout_sec=60):
     """
     delete_namespaced_pod() 이후 실제 파드 삭제 완료를 watch 이벤트로 확인한다.
@@ -2056,9 +2040,6 @@ def register_password_change(body: PasswordChangeRequest):
       400: {description: 입력 오류}
       409: {description: 같은 신청의 비밀번호 교체 작업이 아직 끝나지 않음}
     """
-    rejected = _reject_farm_only_operation("password")
-    if rejected:
-        return rejected
     job = {"username": body.username, "passwd_hash": body.passwd_hash}
     return _register_job("password", body.request_id, body.username, job)
 
@@ -2087,9 +2068,11 @@ def register_home_delete(body: HomeDeleteRequest):
       400: {description: 입력 오류}
       409: {description: 같은 번호의 홈 삭제 작업이 아직 끝나지 않음}
     """
-    rejected = _reject_farm_only_operation("home")
-    if rejected:
-        return rejected
+    from lifecycle_steps.home import require_home_cleanup_enabled
+    try:
+        require_home_cleanup_enabled()
+    except ValueError as exc:
+        return jsonify(infra_error("DELETE_HOME", "HOME_CLEANUP_DISABLED", str(exc))), 409
     job = {"username": body.username, "expected_uid": body.expected_uid}
     return _register_job("home", body.request_id, body.username, job)
 

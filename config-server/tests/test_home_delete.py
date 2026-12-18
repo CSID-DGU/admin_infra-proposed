@@ -8,6 +8,14 @@ import main
 from lifecycle_steps import home
 from main import Action, Phase
 
+@pytest.fixture(autouse=True, params=["FARM", "LAB"])
+def cluster(request, monkeypatch):
+    monkeypatch.setattr(main, "CLUSTER_ID", request.param)
+    monkeypatch.setenv("LAB_HOME_CLEANUP_ENABLED", "true")
+    monkeypatch.setenv("NAS_SSH_COMMAND_PROFILE", "lab-storage-v1")
+    monkeypatch.setenv("NFS_USER_SHARE_PATH", "/294t/dcloud/share/user-share")
+
+
 KEY = "home-cleanup-7"
 UID = 50001
 

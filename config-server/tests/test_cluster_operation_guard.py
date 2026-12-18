@@ -10,13 +10,15 @@ import main
         ("/operations/home", {"request_id": 2, "username": "alice", "expected_uid": 20001}),
     ],
 )
-def test_account_global_operations_are_rejected_by_lab_config_server(api, monkeypatch, path, body):
+def test_password_is_local_but_home_requires_explicit_enablement(api, monkeypatch, path, body):
     monkeypatch.setattr(main, "CLUSTER_ID", "LAB")
 
+    monkeypatch.setattr(main, "_register_job", lambda *args: ({"accepted": args[0]}, 202))
+    monkeypatch.delenv("LAB_HOME_CLEANUP_ENABLED", raising=False)
     response = api.post(path, json=body)
-
-    assert response.status_code == 409
-    assert response.get_json()["error"] == "CLUSTER_OPERATION_UNSUPPORTED"
+    assert response.status_code == (202 if path.endswith("password") else 409)
+    if path.endswith("home"):
+        assert response.get_json()["error"] == "HOME_CLEANUP_DISABLED"
 
 
 def test_group_operation_is_cluster_local_and_allowed_on_lab(api, monkeypatch):
