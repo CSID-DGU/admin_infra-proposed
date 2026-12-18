@@ -1,8 +1,9 @@
 """로그인 비밀번호 교체 단계 — 계정 원장(shadow)·계정 Secret·떠 있는 Pod 를 같은 해시로 맞춘다.
 
-단계 하나가 세 곳을 모두 바꾼다. 중간에 실패하면 옛 해시로 되돌린 뒤 실패로 끝내므로, 되돌리기까지
+기존 password 작업은 단계 하나가 세 곳을 모두 바꾼다. 중간에 실패하면 옛 해시로 되돌린 뒤 실패로 끝내므로, 되돌리기까지
 끝난 실패는 "아무것도 바뀌지 않음"을 뜻한다. 되돌리지 못한 실패만 재시도 대상이다 — 같은 해시를 다시
 쓰는 것이라 몇 번을 실행해도 결과가 같다.
+password-tx 작업은 별도 단계에서 기대 해시를 검사하고, 보상 복구 판단은 Admin backend에 맡긴다.
 """
 
 
@@ -52,3 +53,31 @@ def step_change_login_password(ctx):
 
 
 PASSWORD_CHANGE_STEPS = [step_change_login_password]
+
+
+def step_password_transaction(ctx):
+    """Guarded, replay-safe forward or compensating write.
+
+    The coordinator waits for terminal forward results before compensation. This step
+    never starts its own rollback: that would race a durable coordinator decision.
+    A restart can see the desired hash already installed and repairs remaining sinks.
+    Unrelated hashes are rejected, never overwritten. Neither hash goes to logs.
+    """
+    username, desired = ctx["username"], ctx["passwd_hash"]
+    try:
+        old = _main.set_ledger_password(username, desired, expected_hash=ctx["expected_hash"])
+    except ValueError:
+        raise _main.StepFailed(_main.infra_error("CHANGE_PASSWORD", "PASSWORD_STATE_CONFLICT",
+                                               "password state differs from the reviewed transition"), 409)
+    if old is None:
+        raise _main.StepFailed(_main.infra_error("CHANGE_PASSWORD", "USER_NOT_FOUND", "account is absent"), 404)
+    try:
+        secrets = _main.update_account_secrets(username, desired)
+        pods = _main.sync_running_pod_password(username, desired)
+    except Exception:
+        raise _main.StepFailed(_main.infra_error("CHANGE_PASSWORD", "PASSWORD_RECONCILE_REQUIRED",
+                                               "password sinks require reconciliation"), 500, retry=False)
+    if pods["failed"] or pods.get("error"):
+        raise _main.StepFailed(_main.infra_error("CHANGE_PASSWORD", "PASSWORD_RECONCILE_REQUIRED",
+                                               "password sinks require reconciliation"), 500, retry=False)
+    ctx["password_secrets"], ctx["password_pods"] = secrets, pods
