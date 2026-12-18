@@ -429,3 +429,97 @@ def test_baseline_fails_once_and_still_restores(etc, logs, store, monkeypatch):
     assert _shadow("alice")["passwd"] == OTHER_HASH
     assert logs[-1]["phase"] == Phase.FAIL and logs[-1]["error_code"] == "POD_PASSWORD_SYNC_FAILED"
     assert not [l for l in logs if l["phase"] == Phase.RETRY]
+
+
+# Guarded coordinator protocol: no legacy-worker fallback, no hash in audit logs.
+def test_transaction_registration_is_distinct_and_redacts_both_hashes(api, logs, store):
+    response = api.post("/operations/password-tx", json={
+        "request_id": 801, "username": "alice", "passwd_hash": HASH, "expected_hash": OTHER_HASH})
+    assert response.status_code == 202
+    assert ("PASSWORD_TRANSACTION", "password-tx-801") in store
+    assert HASH not in json.dumps(logs, default=str)
+    assert OTHER_HASH not in json.dumps(logs, default=str)
+
+
+@pytest.mark.parametrize("expected", [None, "plain", "$6$bad$hash"])
+def test_transaction_requires_valid_old_hash(api, logs, store, expected):
+    assert api.post("/operations/password-tx", json={
+        "request_id": 801, "username": "alice", "passwd_hash": HASH,
+        "expected_hash": expected}).status_code == 400
+    assert not store and not logs
+
+
+def test_transaction_rejects_unrelated_ledger_without_touching_sinks(etc, monkeypatch):
+    etc("alice")
+    touched = []
+    monkeypatch.setattr(main, "update_account_secrets", lambda *args: touched.append(args))
+    unrelated = "$6$other$" + "c" * 86
+    with main.app.app_context(), pytest.raises(main.StepFailed):
+        main.step_password_transaction({"username": "alice", "passwd_hash": HASH, "expected_hash": unrelated})
+    assert _shadow("alice")["passwd"] == OTHER_HASH
+    assert not touched
+
+
+def test_transaction_forward_and_compensation_restore_all_sinks(etc, monkeypatch):
+    etc("alice")
+    sinks = {"secret": OTHER_HASH, "pod": OTHER_HASH}
+    def secrets(user, value):
+        sinks["secret"] = value
+        return ["account-secret"]
+    def pods(user, value):
+        sinks["pod"] = value
+        return {"failed": [], "synced": ["pod1"]}
+    monkeypatch.setattr(main, "update_account_secrets", secrets)
+    monkeypatch.setattr(main, "sync_running_pod_password", pods)
+    with main.app.app_context():
+        main.step_password_transaction({"username": "alice", "passwd_hash": HASH, "expected_hash": OTHER_HASH})
+        assert _shadow("alice")["passwd"] == HASH
+        main.step_password_transaction({"username": "alice", "passwd_hash": OTHER_HASH, "expected_hash": HASH})
+    assert _shadow("alice")["passwd"] == OTHER_HASH
+    assert set(sinks.values()) == {OTHER_HASH}
+
+
+def test_transaction_partial_failure_is_compensatable_after_restart(etc, monkeypatch):
+    etc("alice")
+    sinks = {"secret": OTHER_HASH, "pod": OTHER_HASH}
+    def secrets(user, value):
+        sinks["secret"] = value
+        return []
+    monkeypatch.setattr(main, "update_account_secrets", secrets)
+    monkeypatch.setattr(main, "sync_running_pod_password", lambda *a: {"failed": ["pod2"]})
+    with main.app.app_context(), pytest.raises(main.StepFailed):
+        main.step_password_transaction({"username": "alice", "passwd_hash": HASH, "expected_hash": OTHER_HASH})
+    assert _shadow("alice")["passwd"] == HASH  # Do not falsely claim that failure means unchanged.
+    monkeypatch.setattr(main, "sync_running_pod_password",
+                        lambda user, value: sinks.update(pod=value) or {"failed": [], "synced": ["pod2"]})
+    with main.app.app_context():
+        # Fresh context: recovery does not depend on process-local old_hash.
+        main.step_password_transaction({"username": "alice", "passwd_hash": OTHER_HASH, "expected_hash": HASH})
+    assert _shadow("alice")["passwd"] == OTHER_HASH
+    assert set(sinks.values()) == {OTHER_HASH}
+
+
+def test_transaction_crash_after_ledger_is_resumable(etc, monkeypatch):
+    etc("alice")
+    def crash(*args):
+        raise SystemExit("simulated process death")
+    monkeypatch.setattr(main, "update_account_secrets", crash)
+    with main.app.app_context(), pytest.raises(SystemExit):
+        main.step_password_transaction({"username": "alice", "passwd_hash": HASH, "expected_hash": OTHER_HASH})
+    monkeypatch.setattr(main, "update_account_secrets", lambda *a: [])
+    monkeypatch.setattr(main, "sync_running_pod_password", lambda *a: {"failed": [], "synced": []})
+    with main.app.app_context():
+        main.step_password_transaction({"username": "alice", "passwd_hash": HASH, "expected_hash": OTHER_HASH})
+    assert _shadow("alice")["passwd"] == HASH
+
+
+def test_transaction_new_kind_runs_the_guarded_worker(etc, logs, store, pod_password_sync):
+    etc("alice")
+    store[("PASSWORD_TRANSACTION", "password-tx-801")] = {
+        "state": "queued", "job": {"username": "alice", "passwd_hash": HASH, "expected_hash": OTHER_HASH}}
+    with main.app.app_context():
+        main.run_job("password-tx", "password-tx-801", "alice")
+    assert _shadow("alice")["passwd"] == HASH
+    assert any(row["phase"] == Phase.SUCCESS and row["action"] == Action.PASSWORD_TRANSACTION for row in logs)
+    assert HASH not in json.dumps(logs, default=str)
+    assert OTHER_HASH not in json.dumps(logs, default=str)

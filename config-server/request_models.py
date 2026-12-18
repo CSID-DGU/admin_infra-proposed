@@ -310,6 +310,16 @@ class PasswordChangeRequest(RequestBody):
         return value
 
 
+class PasswordTransactionRequest(PasswordChangeRequest):
+    """Guarded password update/compensation. No legacy-worker fallback."""
+    expected_hash: str = Field(repr=False)
+
+    @field_validator("expected_hash")
+    @classmethod
+    def _expected_hash(cls, value):
+        return PasswordChangeRequest._sha512_crypt(value)
+
+
 class HomeDeleteRequest(RequestBody):
     """보존 기간이 지난 홈 삭제 작업 등록. 홈 소유자가 expected_uid 와 다르면 지우지 않는다."""
     request_id: str = Field(description="admin_be 홈 정리 번호(양의 정수)", examples=["7"])

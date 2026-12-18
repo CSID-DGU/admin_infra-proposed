@@ -93,6 +93,7 @@ class Action(str, Enum):
     MIGRATE = "MIGRATE"
     # 로그인 비밀번호 교체. 컨테이너 신청이 아니라 비밀번호 재설정 신청에 딸린 작업이라 request_id에 접두어가 붙는다.
     CHANGE_PASSWORD = "CHANGE_PASSWORD"
+    PASSWORD_TRANSACTION = "PASSWORD_TRANSACTION"
     # 공용 그룹 생성·멤버 추가·제거. admin_be 그룹 작업 번호에 딸린 작업이라 request_id에 접두어가 붙는다.
     CHANGE_GROUP = "CHANGE_GROUP"
     # 보존 기간이 지난 홈 삭제. admin_be 홈 정리 번호에 딸린 작업이라 request_id에 접두어가 붙는다.

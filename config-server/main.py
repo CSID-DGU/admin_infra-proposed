@@ -104,7 +104,7 @@ from datetime import datetime
 from error import infra_error, k8s_error_fields
 from request_models import (validate_body, check_values, swagger_definitions, ProvisionRequest, RevokeRequest,
                             DeletePodRequest, MigrateRequest, GroupJobRequest,
-                            PasswordChangeRequest, HomeDeleteRequest, PortChangeRequest, AccessChangeRequest,
+                            PasswordChangeRequest, PasswordTransactionRequest, HomeDeleteRequest, PortChangeRequest, AccessChangeRequest,
                             SHA512_CRYPT_RE)
 from adapters.pod_status import (
     set_pod_creation_status, get_pod_creation_status,
@@ -1544,7 +1544,7 @@ def get_reserved_names():
 # 교체는 작업으로만 한다(POST /operations/password, lifecycle_steps/password.py). 아래는 그 단계와
 # 원장에 남은 계정을 이어받는 생성 경로가 함께 쓰는 원장·되돌리기 함수다.
 
-def set_ledger_password(username: str, passwd_hash: str):
+def set_ledger_password(username: str, passwd_hash: str, expected_hash=None):
     """계정 원장(shadow)의 해시와 변경일을 바꾼다. 반환: 바꾸기 전 해시, 계정이 없으면 None."""
     ensure_etc_layout()
     with ledger_lock(), LockedFile(app.config["SHADOW_PATH"], "r+") as f:
@@ -1553,6 +1553,8 @@ def set_ledger_password(username: str, passwd_hash: str):
             rec = parse_shadow_line(line)
             if rec and rec["name"] == username:
                 old_hash = rec["passwd"]
+                if expected_hash is not None and old_hash not in (expected_hash, passwd_hash):
+                    raise ValueError("PASSWORD_STATE_CONFLICT")
                 rec["passwd"], rec["lastchg"] = passwd_hash, int(time.time() // 86400)
                 sh_lines[i] = format_shadow_entry(rec)
                 replace_file_atomically(app.config["SHADOW_PATH"], "\n".join(sh_lines) + "\n")
@@ -1676,7 +1678,7 @@ from lifecycle_steps.migrate import (  # noqa: E402
     step_migrate_select_target, step_migrate_inherit_password, step_migrate_commit_image,
     step_migrate_cleanup_old, MIGRATE_STEPS,
 )
-from lifecycle_steps.password import step_change_login_password, PASSWORD_CHANGE_STEPS  # noqa: E402
+from lifecycle_steps.password import step_change_login_password, step_password_transaction, PASSWORD_CHANGE_STEPS  # noqa: E402
 from lifecycle_steps.home import (  # noqa: E402
     step_delete_expired_home, step_restore_missing_home, HOME_DELETE_STEPS)
 from lifecycle_steps.port import step_change_ports, PORT_CHANGE_STEPS  # noqa: E402
@@ -1737,7 +1739,7 @@ def _register_job(kind, request_id, username, job):
 
     # 이 START 행이 제어기가 작업을 찾는 근거이자 작업 번호(행 id)라, 기록이 실패하면 등록도 실패로 돌린다.
     # 목표 상태는 이 행에 남긴다(비밀번호 해시 제외).
-    target = {k: v for k, v in job.items() if k not in ("account", "passwd_hash")}
+    target = {k: v for k, v in job.items() if k not in ("account", "passwd_hash", "expected_hash")}
     if job.get("account"):
         target["account"] = {k: v for k, v in job["account"].items() if k != "passwd_hash"}
     try:
@@ -2042,6 +2044,14 @@ def register_password_change(body: PasswordChangeRequest):
     """
     job = {"username": body.username, "passwd_hash": body.passwd_hash}
     return _register_job("password", body.request_id, body.username, job)
+
+
+@app.route("/operations/password-tx", methods=["POST"])
+@validate_body(PasswordTransactionRequest)
+def register_password_transaction(body: PasswordTransactionRequest):
+    # Distinct action: an older controller cannot silently ignore the guard and execute this job.
+    job = {"username": body.username, "passwd_hash": body.passwd_hash, "expected_hash": body.expected_hash}
+    return _register_job("password-tx", body.request_id, body.username, job)
 
 
 @app.route("/operations/home", methods=["POST"])
