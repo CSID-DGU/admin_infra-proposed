@@ -377,8 +377,10 @@ def test_transaction_rejects_unrelated_ledger_without_touching_sinks(etc, monkey
     touched = []
     monkeypatch.setattr(main, "update_account_secrets", lambda *args: touched.append(args))
     unrelated = "$6$other$" + "c" * 86
-    with main.app.app_context(), pytest.raises(main.StepFailed):
+    with main.app.app_context(), pytest.raises(main.StepFailed) as failure:
         main.step_password_transaction({"username": "alice", "passwd_hash": HASH, "expected_hash": unrelated})
+    assert failure.value.status == 409
+    assert failure.value.body["error"] == "PASSWORD_STATE_CONFLICT"
     assert _shadow("alice")["passwd"] == OTHER_HASH
     assert not touched
 
