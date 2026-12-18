@@ -25,6 +25,18 @@ def test_wrong_token_is_rejected(client):
     assert r.status_code == 401
 
 
+@pytest.mark.parametrize("cluster", ["FARM", "LAB"])
+def test_password_transaction_requires_token_and_exact_cluster(client, monkeypatch, cluster):
+    monkeypatch.setattr(main, "CLUSTER_ID", cluster)
+    path = "/operations/password-tx"
+    assert client.post(path, json={}).status_code == 401
+    other = "LAB" if cluster == "FARM" else "FARM"
+    assert client.post(path, json={}, headers=_headers(cluster=other)).status_code == 409
+    assert client.post(path, json={}, headers=_headers(cluster=cluster)).status_code == 400
+    assert client.get(path + "/13").status_code == 401
+    assert client.get(path + "/13", headers=_headers(cluster=other)).status_code == 409
+
+
 def test_right_token_reaches_the_route(client):
     r = client.post("/operations/provision", json={}, headers=_headers())
     assert r.status_code == 400   # 토큰은 통과하고 본문 검증에서 걸린다

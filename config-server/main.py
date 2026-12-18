@@ -104,7 +104,7 @@ from datetime import datetime
 from error import infra_error, k8s_error_fields
 from request_models import (validate_body, check_values, swagger_definitions, ProvisionRequest, RevokeRequest,
                             DeletePodRequest, MigrateRequest, GroupJobRequest,
-                            PasswordChangeRequest, HomeDeleteRequest, PortChangeRequest, AccessChangeRequest,
+                            PasswordChangeRequest, PasswordTransactionRequest, HomeDeleteRequest, PortChangeRequest, AccessChangeRequest,
                             SHA512_CRYPT_RE)
 from adapters.pod_status import (
     set_pod_creation_status, get_pod_creation_status,
@@ -620,22 +620,6 @@ def health_details():
                    read_only=API_READ_ONLY, maintenance=API_MAINTENANCE,
                    canary_only=API_CANARY_ONLY,
                    oplog_write_failures=write_failure_count()), 200
-
-def _reject_farm_only_operation(kind: str):
-    """계정 전역 상태를 한 클러스터에서만 바꾸는 작업을 LAB Config Server에서 막는다.
-
-    공유 그룹은 FARM/LAB별 원장과 AD helper를 사용하는 클러스터 로컬 자원이므로 이
-    가드를 거치지 않는다. 비밀번호와 홈 정리처럼 계정 전역 상태인 작업만 FARM에서
-    처리한다.
-    """
-    if CLUSTER_ID == "FARM":
-        return None
-    app.logger.warning("[CLUSTER] FARM 전용 작업 거절: cluster=%s kind=%s", CLUSTER_ID, kind)
-    return jsonify(infra_error(
-        "CHECK_CLUSTER_OPERATION", "CLUSTER_OPERATION_UNSUPPORTED",
-        f"{kind} 작업은 FARM Config Server에서만 실행할 수 있습니다",
-    )), 409
-
 
 def wait_for_pod_deleted(v1, pod_name, namespace, timeout_sec=60):
     """
@@ -1560,7 +1544,7 @@ def get_reserved_names():
 # 교체는 작업으로만 한다(POST /operations/password, lifecycle_steps/password.py). 아래는 그 단계와
 # 원장에 남은 계정을 이어받는 생성 경로가 함께 쓰는 원장·되돌리기 함수다.
 
-def set_ledger_password(username: str, passwd_hash: str):
+def set_ledger_password(username: str, passwd_hash: str, expected_hash=None):
     """계정 원장(shadow)의 해시와 변경일을 바꾼다. 반환: 바꾸기 전 해시, 계정이 없으면 None."""
     ensure_etc_layout()
     with ledger_lock(), LockedFile(app.config["SHADOW_PATH"], "r+") as f:
@@ -1569,6 +1553,8 @@ def set_ledger_password(username: str, passwd_hash: str):
             rec = parse_shadow_line(line)
             if rec and rec["name"] == username:
                 old_hash = rec["passwd"]
+                if expected_hash is not None and old_hash not in (expected_hash, passwd_hash):
+                    raise ValueError("PASSWORD_STATE_CONFLICT")
                 rec["passwd"], rec["lastchg"] = passwd_hash, int(time.time() // 86400)
                 sh_lines[i] = format_shadow_entry(rec)
                 replace_file_atomically(app.config["SHADOW_PATH"], "\n".join(sh_lines) + "\n")
@@ -1692,7 +1678,7 @@ from lifecycle_steps.migrate import (  # noqa: E402
     step_migrate_select_target, step_migrate_inherit_password, step_migrate_commit_image,
     step_migrate_cleanup_old, MIGRATE_STEPS,
 )
-from lifecycle_steps.password import step_change_login_password, PASSWORD_CHANGE_STEPS  # noqa: E402
+from lifecycle_steps.password import step_change_login_password, step_password_transaction, PASSWORD_CHANGE_STEPS  # noqa: E402
 from lifecycle_steps.home import (  # noqa: E402
     step_delete_expired_home, step_restore_missing_home, HOME_DELETE_STEPS)
 from lifecycle_steps.port import step_change_ports, PORT_CHANGE_STEPS  # noqa: E402
@@ -1753,7 +1739,7 @@ def _register_job(kind, request_id, username, job):
 
     # 이 START 행이 제어기가 작업을 찾는 근거이자 작업 번호(행 id)라, 기록이 실패하면 등록도 실패로 돌린다.
     # 목표 상태는 이 행에 남긴다(비밀번호 해시 제외).
-    target = {k: v for k, v in job.items() if k not in ("account", "passwd_hash")}
+    target = {k: v for k, v in job.items() if k not in ("account", "passwd_hash", "expected_hash")}
     if job.get("account"):
         target["account"] = {k: v for k, v in job["account"].items() if k != "passwd_hash"}
     try:
@@ -2056,11 +2042,16 @@ def register_password_change(body: PasswordChangeRequest):
       400: {description: 입력 오류}
       409: {description: 같은 신청의 비밀번호 교체 작업이 아직 끝나지 않음}
     """
-    rejected = _reject_farm_only_operation("password")
-    if rejected:
-        return rejected
     job = {"username": body.username, "passwd_hash": body.passwd_hash}
     return _register_job("password", body.request_id, body.username, job)
+
+
+@app.route("/operations/password-tx", methods=["POST"])
+@validate_body(PasswordTransactionRequest)
+def register_password_transaction(body: PasswordTransactionRequest):
+    # Distinct action: an older controller cannot silently ignore the guard and execute this job.
+    job = {"username": body.username, "passwd_hash": body.passwd_hash, "expected_hash": body.expected_hash}
+    return _register_job("password-tx", body.request_id, body.username, job)
 
 
 @app.route("/operations/home", methods=["POST"])
@@ -2087,9 +2078,11 @@ def register_home_delete(body: HomeDeleteRequest):
       400: {description: 입력 오류}
       409: {description: 같은 번호의 홈 삭제 작업이 아직 끝나지 않음}
     """
-    rejected = _reject_farm_only_operation("home")
-    if rejected:
-        return rejected
+    from lifecycle_steps.home import require_home_cleanup_enabled
+    try:
+        require_home_cleanup_enabled()
+    except ValueError as exc:
+        return jsonify(infra_error("DELETE_HOME", "HOME_CLEANUP_DISABLED", str(exc))), 409
     job = {"username": body.username, "expected_uid": body.expected_uid}
     return _register_job("home", body.request_id, body.username, job)
 

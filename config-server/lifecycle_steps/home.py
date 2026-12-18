@@ -7,6 +7,7 @@
 보존 기간이 지났는지는 admin_be 가 판단한다. 여기서는 지금 지워도 되는 상태인지만 본다.
 """
 from kubernetes import client
+import os
 
 from adapters.operation_log import Action, Phase
 
@@ -46,7 +47,20 @@ def _require_home_unused(username):
         _refuse("HOME_IN_USE", f"{running[0]} job of {username!r} is not finished")
 
 
+def require_home_cleanup_enabled():
+    # LAB 기존 홈의 소급 삭제 방지: BE의 종료일 경계와 별도로 실행기에서도 명시적으로 활성화한다.
+    if _main.CLUSTER_ID == "LAB":
+        if os.environ.get("LAB_HOME_CLEANUP_ENABLED", "").lower() != "true":
+            raise ValueError("LAB home cleanup is not enabled")
+        if (os.environ.get("NAS_SSH_COMMAND_PROFILE") != "lab-storage-v1"
+                or os.environ.get("NFS_USER_SHARE_PATH", "").rstrip("/") != "/294t/dcloud/share/user-share"):
+            raise ValueError("LAB storage profile/root does not match")
+    elif _main.CLUSTER_ID != "FARM":
+        raise ValueError("unknown home cleanup cluster")
+
+
 def step_delete_expired_home(ctx):
+    require_home_cleanup_enabled()
     request_id, username, expected_uid = ctx["request_id"], ctx["username"], ctx["expected_uid"]
 
     _require_home_unused(username)
