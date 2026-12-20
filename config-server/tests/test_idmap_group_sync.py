@@ -116,13 +116,14 @@ def test_reconcile_does_nothing_when_ad_is_off(ledger, farm, monkeypatch):
     assert calls == []
 
 
-def test_cron_runs_idmap_sync_last():
+def test_cron_runs_idmap_sync_after_the_rest():
     """노드가 응답하지 않아도 앞의 재조정(keytab 정리·NAS 캐시)은 이미 끝나 있어야 한다."""
     src = pathlib.Path(rec.__file__).read_text(encoding="utf-8")
     main_block = src[src.index('if __name__ == "__main__":'):]
     order = [line.strip() for line in main_block.splitlines() if line.strip().startswith("reconcile_")]
     assert order == ["reconcile_krb5_cleanup_pending()", "reconcile_krb5_orphans()",
-                     "reconcile_nas_gss_cache()", "reconcile_idmap_groups()"]
+                     "reconcile_nas_gss_cache()", "reconcile_idmap_groups()",
+                     "reconcile_pod_nfs_orphans()"]
 
 
 # ---------- 노드 호출 ----------
