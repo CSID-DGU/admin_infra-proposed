@@ -141,8 +141,14 @@ _TOKEN_FREE_GET = re.compile(r"^/health$")
 
 
 def admin_be_headers():
-    """admin_be의 내부 전용 API(/api/requests/config/**, /api/internal/**)도 같은 토큰으로 호출자를 확인한다."""
-    return {"X-Internal-Token": API_TOKEN} if API_TOKEN else {}
+    """admin_be의 내부 전용 API에 스택의 공유 토큰을 전달한다."""
+    if not API_TOKEN:
+        return {}
+    headers = {"X-Internal-Token": API_TOKEN}
+    # noprobe가 사용하는 새 admin_be는 토큰과 FARM 클러스터 ID를 함께 검증한다.
+    if app.config["NAMESPACE"] == "ailab-noprobe":
+        headers["X-Cluster-Id"] = "FARM"
+    return headers
 
 
 @app.before_request

@@ -57,7 +57,17 @@ def test_explicit_opt_out_disables_check(monkeypatch):
 
 def test_admin_be_headers_carry_token(monkeypatch):
     monkeypatch.setattr(main, "API_TOKEN", "s3cret")
+    monkeypatch.setitem(main.app.config, "NAMESPACE", "ailab-infra")
     assert main.admin_be_headers() == {"X-Internal-Token": "s3cret"}
+
+
+def test_admin_be_headers_include_farm_cluster_for_noprobe(monkeypatch):
+    monkeypatch.setattr(main, "API_TOKEN", "s3cret")
+    monkeypatch.setitem(main.app.config, "NAMESPACE", "ailab-noprobe")
+    assert main.admin_be_headers() == {
+        "X-Internal-Token": "s3cret",
+        "X-Cluster-Id": "FARM",
+    }
 
 
 def test_admin_be_headers_empty_when_not_configured(monkeypatch):
