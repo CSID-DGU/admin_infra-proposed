@@ -11,6 +11,7 @@ import json
 
 from kubernetes import client
 
+from adapters import pod_nfs
 from adapters.operation_log import Action, Phase
 from lifecycle_steps.provision import (
     step_fetch_user_config, step_prepare_pod, step_build_pod_spec, step_create_pod_k8s,
@@ -173,11 +174,16 @@ def step_migrate_cleanup_old(ctx):
         except client.exceptions.ApiException as e:
             if e.status != 404:
                 raise
-        _main.delete_account_secret(client.CoreV1Api(), ns, old_pod)
+        v1 = client.CoreV1Api()
+        _main.delete_account_secret(v1, ns, old_pod)
+        training = pod_nfs.enabled_on(ctx.get("from_node"))
+        if training:
+            pod_nfs.remove_after_pod_deleted(v1, ctx["from_node"], old_pod)
         # 기존 Pod가 구운 이미지로 떠 있었으면 그 이름은 더 쓸 곳이 없다. 새 이미지가 그 층을 이어 쓰면 층은
         # 남고 이름만 지워진다. 컨테이너가 사라진 뒤에야 지울 수 있어 Pod 삭제를 기다린다.
         if _main.node_image.is_user_image(old_image) and old_image != ctx.get("committed_image"):
-            _main.wait_for_pod_deleted(client.CoreV1Api(), old_pod, ns)
+            if not training:
+                _main.wait_for_pod_deleted(v1, old_pod, ns)
             _main.remove_node_image_quietly(ctx.get("from_node"), old_image)
         # 기존 노드의 keytab도 정리한다(같은 사용자의 다른 Pod가 그 노드에 남아 있으면 유지). 안 지우면 회수 때는
         # 마지막 노드만 정리되므로 기존 노드에 keytab이 계속 남는다.
