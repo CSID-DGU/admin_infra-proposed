@@ -9,6 +9,7 @@ from utils import (get_db_connection, read_group_lines, parse_group_line,
                    read_passwd_lines, parse_passwd_line,
                    nas_shared_gids_for_users, nas_flush_gss_cache, _VALID_USERNAME_RE)
 from adapters.nas_gss_flush_lock import try_acquire_flush_lock, release_flush_lock
+from adapters import pod_nfs
 
 
 def reconcile_krb5_cleanup_pending() -> None:
@@ -387,6 +388,10 @@ def trigger_idmap_sync_ondemand(names) -> bool:
 if __name__ == "__main__":
     with app.app_context():
         reconcile_krb5_cleanup_pending()
+        try:
+            pod_nfs.reconcile()
+        except Exception:
+            app.logger.exception("[POD NFS] reconciliation pending")
         reconcile_krb5_orphans()
         reconcile_nas_gss_cache()
         # 맨 뒤에 둔다 — 노드가 응답하지 않아도 앞의 재조정은 이미 끝나 있다.

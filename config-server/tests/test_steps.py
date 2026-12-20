@@ -56,9 +56,9 @@ def test_step_order_matches_current_flow():
         "step_add_user_groups", "step_sync_ad_groups", "step_trigger_nas_gss_flush"]
     assert [s.__name__ for s in main.POD_CREATE_STEPS] == [
         "step_fetch_user_config", "step_prepare_pod", "step_select_node", "step_build_pod_spec",
-        "step_create_pod_k8s", "step_wait_ready", "step_create_services"]
+        "step_prepare_pod_nfs", "step_create_pod_k8s", "step_wait_ready", "step_create_services"]
     assert [s.__name__ for s in main.POD_DELETE_STEPS] == [
-        "step_delete_services", "step_release_nodeports", "step_delete_pod_k8s", "step_remove_node_image",
+        "step_delete_services", "step_release_nodeports", "step_delete_pod_k8s", "step_cleanup_pod_nfs", "step_remove_node_image",
         "step_cleanup_pod_node_krb5"]
 
 
