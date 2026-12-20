@@ -75,6 +75,9 @@ def test_create_failure_makes_no_pod_and_is_cleaned_up(env, monkeypatch, pod_nfs
     tick(env)
     assert result(env, "provision", "2001")["phase"] != "SUCCESS" and not env.v1.pods
     assert pod_nfs_calls and all(c[0] == "delete" for c in pod_nfs_calls)
+    codes = env.db.execute("SELECT DISTINCT error_code FROM operation_log WHERE request_id = '2001'"
+                           " AND action = 'MOUNT_VOLUME' AND phase != 'START'").fetchall()
+    assert [c[0] for c in codes] == ["POD_NFS_CREATE_FAILED"]
 
 
 def test_pod_create_failure_removes_nfs_after_pod_is_gone(monkeypatch, pod_nfs_calls):
