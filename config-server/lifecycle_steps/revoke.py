@@ -18,6 +18,8 @@ from kubernetes import client
 from adapters import job_control
 from adapters.operation_log import Action, Phase
 
+from lifecycle_steps.pod_nfs import step_delete_pod_nfs
+
 
 class _MainProxy:
     def __getattr__(self, name):
@@ -276,6 +278,7 @@ POD_DELETE_STEPS = [
     step_delete_services,
     step_release_nodeports,
     step_delete_pod_k8s,
+    step_delete_pod_nfs,
     step_remove_node_image,
     step_cleanup_pod_node_krb5,
 ]

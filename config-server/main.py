@@ -1177,6 +1177,9 @@ swagger = Swagger(app, config=swagger_config, template=swagger_template)
 
 
 # 생성·회수 단계는 lifecycle_steps/로 이동했다(얇은 이동). 재수출로 기존 참조를 유지한다.
+from lifecycle_steps.pod_nfs import (  # noqa: E402
+    create_pod_nfs, delete_pod_nfs, delete_pod_nfs_quietly, delete_pod_nfs_after_pod, wait_pod_gone,
+    step_delete_pod_nfs)
 from lifecycle_steps.provision import (  # noqa: E402
     reconcile_nodeport_allocations, get_cluster_reserved_nodeports, allocate_nodeports,
     release_nodeports, _cleanup_create_failure, step_fetch_user_config, step_prepare_pod,

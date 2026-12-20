@@ -275,7 +275,8 @@ def test_provision_then_revoke_full_flow(env):
     steps = [a for a, p in rows(e, "101") if p == "SUCCESS"]
     assert steps == ["CREATE_ACCOUNT", "CREATE_HOME", "CREATE_KRB5_PRINCIPAL", "CREATE_KRB5_PRINCIPAL",
                      "FETCH_USER_CONFIG", "SELECT_NODE",
-                     "ALLOCATE_NODEPORT", "DEPLOY_KRB5", "CREATE_POD_K8S", "WAIT_READY", "CREATE_SERVICE", "PROVISION"]
+                     "ALLOCATE_NODEPORT", "DEPLOY_KRB5", "MOUNT_VOLUME", "CREATE_POD_K8S", "WAIT_READY",
+                     "CREATE_SERVICE", "PROVISION"]
     assert "exp-np-e2e" in passwd_names()
     uid = int(passwd_line("exp-np-e2e").split(":")[2])
     assert 50000 <= uid <= 54999

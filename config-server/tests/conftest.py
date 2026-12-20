@@ -62,6 +62,17 @@ def nas_groups_ready(monkeypatch):
     return calls
 
 
+@pytest.fixture(autouse=True)
+def pod_nfs_calls(monkeypatch):
+    """Pod별 NFS client 는 노드에 SSH 로 만들고 지우므로 막는다. SSH 쪽은 test_pod_nfs 에서 따로 본다.
+    반환: ("create"|"delete", pod_name, node) 호출 목록"""
+    calls = []
+    monkeypatch.setattr(main, "create_pod_nfs",
+                        lambda p, n: calls.append(("create", p, n)) or f"/run/trn-pod-nfs/{p}/home")
+    monkeypatch.setattr(main, "delete_pod_nfs", lambda p, n: calls.append(("delete", p, n)))
+    return calls
+
+
 @pytest.fixture
 def logs(monkeypatch):
     """log_operation 호출을 DB 대신 목록에 모은다."""
