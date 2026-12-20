@@ -118,9 +118,11 @@ redis:
 priorityClassName: ""
 
 # config-server를 배포할 노드 고정
-# csid-dgu-desktop은 control-plane 노드이므로 아래 tolerations와 함께 사용해야 한다.
+# control-plane 노드이므로 아래 tolerations와 함께 사용해야 한다.
+# control-plane 노드가 csid-dgu-desktop에서 farm-mgmt로 바뀌어(2026-11 교체) 이름 대신 노드 라벨로 고른다.
+# 지금 배포된 config-server의 배포 값도 이 라벨을 쓴다.
 nodeSelector:
-  kubernetes.io/hostname: csid-dgu-desktop
+  provi.dgu.ac.kr/role: farm-management
 
 # 데스크탑의 NoSchedule taint를 허용
 tolerations:
