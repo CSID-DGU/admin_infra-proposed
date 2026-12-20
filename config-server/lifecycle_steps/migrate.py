@@ -179,6 +179,7 @@ def step_migrate_cleanup_old(ctx):
         if _main.node_image.is_user_image(old_image) and old_image != ctx.get("committed_image"):
             _main.wait_for_pod_deleted(client.CoreV1Api(), old_pod, ns)
             _main.remove_node_image_quietly(ctx.get("from_node"), old_image)
+        _main._release_pod_nfs(old_pod, ctx.get("from_node"))
         # 기존 노드의 keytab도 정리한다(같은 사용자의 다른 Pod가 그 노드에 남아 있으면 유지). 안 지우면 회수 때는
         # 마지막 노드만 정리되므로 기존 노드에 keytab이 계속 남는다.
         _main.step_cleanup_pod_node_krb5({"username": ctx["username"], "pod_name": old_pod,

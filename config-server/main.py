@@ -933,6 +933,60 @@ def _remove_krb5_from_farm(username: str, node_name: str) -> None:
     app.logger.info(f"[KRB5] farm 정리 완료: {username} ← {node_name}")
 
 
+POD_NFS_ROOT = "/var/lib/trn-pod-nfs/"
+#NFS mount 경로
+
+
+def _pod_nfs_up(pod_name: str, node_name: str) -> str:
+    """노드에 Pod 전용 NFS 마운트를 만들고, 그 경로를 돌려준다."""
+    node = _get_farm_node_info(node_name)
+    out = _farm_ssh(node["host"], node["port"], f"pod-nfs-up {pod_name}")
+    path = ""
+    for line in out.splitlines():
+        if line.startswith("mount_path="):
+            path = line[len("mount_path="):].strip()
+    if path != f"{POD_NFS_ROOT}{pod_name}":
+        raise RuntimeError(f"pod-nfs-up 응답이 올바르지 않음: {out.strip()[-200:]!r}")
+    app.logger.info(f"[POD NFS] 마운트 완료: {pod_name} → {node_name}")
+    return path
+
+
+def _pod_nfs_down(pod_name: str, node_name: str) -> None:
+    """노드에 만든 Pod 전용 NFS 마운트를 지운다. 이미 없으면 노드가 성공으로 답한다."""
+    node = _get_farm_node_info(node_name)
+    _farm_ssh(node["host"], node["port"], f"pod-nfs-down {pod_name}")
+    app.logger.info(f"[POD NFS] 정리 완료: {pod_name} ← {node_name}")
+
+
+POD_GONE_WAIT_SEC = 60
+
+
+def _release_pod_nfs(pod_name: str, node_name: str) -> bool:
+    """Pod가 없는 것을 확인한 뒤 전용 NFS 마운트를 지운다. 지웠으면 True.
+    Pod가 남아 있거나 확인하지 못하면 지우지 않는다(쓰는 중인 홈이 끊긴다). 실패해도 예외를 내지 않는다."""
+    if not (app.config.get("KRB5_REALM") and node_name):
+        return False
+    try:
+        load_k8s()
+        v1 = client.CoreV1Api()
+        deadline = time.monotonic() + POD_GONE_WAIT_SEC
+        while True:
+            try:
+                v1.read_namespaced_pod(pod_name, app.config["NAMESPACE"])
+            except client.exceptions.ApiException as e:
+                if e.status == 404:
+                    break
+                raise
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Pod가 {POD_GONE_WAIT_SEC}초 안에 사라지지 않음")
+            time.sleep(1)
+        _pod_nfs_down(pod_name, node_name)
+        return True
+    except Exception:
+        app.logger.warning(f"[POD NFS] 정리하지 못함: {pod_name} ← {node_name}", exc_info=True)
+        return False
+
+
 def _record_krb5_cleanup_pending(username: str, node_name: str) -> None:
     """farm 노드에서 keytab/timer 정리가 실패했을 때 재조정 잡이 나중에 재시도할 수 있도록 기록한다."""
     conn = get_db_connection()
@@ -1190,7 +1244,7 @@ from lifecycle_steps.provision import (  # noqa: E402
     LoginPasswordMissing, decode_login_password, login_password_for_recreate, login_password_hash)
 from lifecycle_steps.revoke import (  # noqa: E402
     step_delete_services, step_release_nodeports, step_delete_pod_k8s,
-    step_cleanup_pod_node_krb5, _new_delete_rollback, POD_DELETE_STEPS,
+    step_release_pod_nfs, step_cleanup_pod_node_krb5, _new_delete_rollback, POD_DELETE_STEPS,
     step_check_account_revocable, step_delete_account, step_remove_krb5,
 )
 

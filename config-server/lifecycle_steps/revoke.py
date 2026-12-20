@@ -220,6 +220,12 @@ def step_delete_pod_k8s(ctx):
                   action=Action.DELETE_POD_K8S, phase=Phase.SUCCESS)
     _main.app.logger.info(f"[DELETE POD] pod deleted successfully: {pod_name}")
 
+def step_release_pod_nfs(ctx):
+    """지운 Pod의 전용 NFS 마운트를 노드에서 지운다. 마운트는 Pod마다 하나라서, 같은 사용자의 다른 Pod가
+    남아 있어도 지운다. 아직 보내지 않은 쓰기에 사용자 티켓이 필요할 수 있어 keytab 정리보다 먼저 한다."""
+    _main._release_pod_nfs(ctx["pod_name"], ctx.get("pod_node_name"))
+
+
 def step_cleanup_pod_node_krb5(ctx):
     """지운 Pod가 있던 노드에서 keytab을 정리한다.
 
@@ -277,6 +283,7 @@ POD_DELETE_STEPS = [
     step_release_nodeports,
     step_delete_pod_k8s,
     step_remove_node_image,
+    step_release_pod_nfs,
     step_cleanup_pod_node_krb5,
 ]
 
