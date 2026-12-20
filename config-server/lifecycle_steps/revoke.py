@@ -16,6 +16,7 @@ import urllib3
 from kubernetes import client
 
 from adapters import job_control
+from adapters import pod_nfs
 from adapters.operation_log import Action, Phase
 
 
@@ -112,7 +113,7 @@ def step_delete_pod_k8s(ctx):
             pod_name=pod_name,
         ), 500)
 
-    pod_node_name = None
+    pod_node_name = ctx.get("pod_node_name") or ctx.get("node_name")
     try:
         pod = v1.read_namespaced_pod(pod_name, ns)
         if _main.app.config.get("KRB5_REALM"):
@@ -124,6 +125,8 @@ def step_delete_pod_k8s(ctx):
     except Exception:
         _main.app.logger.warning("[DELETE POD] pod lookup failed, farm·이미지 정리 건너뜀: %s", pod_name, exc_info=True)
     ctx["pod_node_name"] = pod_node_name
+    if ctx.get("_checkpoint") and pod_node_name:
+        ctx["_checkpoint"]()
 
     _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                   node_name=pod_node_name, resource_type="pod",
@@ -220,6 +223,24 @@ def step_delete_pod_k8s(ctx):
                   action=Action.DELETE_POD_K8S, phase=Phase.SUCCESS)
     _main.app.logger.info(f"[DELETE POD] pod deleted successfully: {pod_name}")
 
+def step_cleanup_pod_nfs(ctx):
+    pod_name = ctx["pod_name"]
+    node = ctx.get("pod_node_name") or ctx.get("node_name") or pod_nfs.assigned_node()
+    if not pod_nfs.applies(node, pod_name):
+        return
+    try:
+        if not pod_nfs.remove_if_absent(node, pod_name, wait_seconds=60):
+            raise RuntimeError("Pod still exists or NFS cleanup is pending")
+        ctx["rollback"]["podNfsRemoved"] = True
+        _main.app.logger.info("[DELETE POD] removed training NFS resources for %s", pod_name)
+    except Exception as error:
+        ctx["rollback"]["podNfsRemoved"] = False
+        _main.app.logger.exception("[DELETE POD] NFS cleanup pending for %s", pod_name)
+        raise _main.StepFailed(_main.infra_error(
+            "DELETE_POD_NFS", "POD_NFS_REMOVE_FAILED", str(error),
+            rollback=ctx["rollback"], pod_name=pod_name,
+        ), 500, cause=error)
+
 def step_cleanup_pod_node_krb5(ctx):
     """지운 Pod가 있던 노드에서 keytab을 정리한다.
 
@@ -276,6 +297,7 @@ POD_DELETE_STEPS = [
     step_delete_services,
     step_release_nodeports,
     step_delete_pod_k8s,
+    step_cleanup_pod_nfs,
     step_remove_node_image,
     step_cleanup_pod_node_krb5,
 ]

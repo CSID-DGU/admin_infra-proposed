@@ -141,8 +141,14 @@ _TOKEN_FREE_GET = re.compile(r"^/health$")
 
 
 def admin_be_headers():
-    """admin_be의 내부 전용 API(/api/requests/config/**, /api/internal/**)도 같은 토큰으로 호출자를 확인한다."""
-    return {"X-Internal-Token": API_TOKEN} if API_TOKEN else {}
+    """admin_be의 내부 전용 API에 스택의 공유 토큰을 전달한다."""
+    if not API_TOKEN:
+        return {}
+    headers = {"X-Internal-Token": API_TOKEN}
+    # noprobe가 사용하는 새 admin_be는 토큰과 FARM 클러스터 ID를 함께 검증한다.
+    if app.config["NAMESPACE"] == "ailab-noprobe":
+        headers["X-Cluster-Id"] = "FARM"
+    return headers
 
 
 @app.before_request
@@ -1180,7 +1186,7 @@ swagger = Swagger(app, config=swagger_config, template=swagger_template)
 from lifecycle_steps.provision import (  # noqa: E402
     reconcile_nodeport_allocations, get_cluster_reserved_nodeports, allocate_nodeports,
     release_nodeports, _cleanup_create_failure, step_fetch_user_config, step_prepare_pod,
-    step_select_node, step_build_pod_spec, step_create_pod_k8s, step_wait_ready,
+    step_select_node, step_build_pod_spec, step_prepare_pod_nfs, step_create_pod_k8s, step_wait_ready,
     step_create_services, POD_CREATE_STEPS, build_pod_spec, _normalize_gid_list,
     _resolve_primary_group, _build_user_groups_env, _get_sudo_allowed_commands,
     _build_sudoers_policy, _rollback_user, _allocate_next_uid, _allocate_next_gid,
@@ -1189,7 +1195,7 @@ from lifecycle_steps.provision import (  # noqa: E402
     account_secret_name, ensure_account_secret, own_account_secret, delete_account_secret,
     LoginPasswordMissing, decode_login_password, login_password_for_recreate, login_password_hash)
 from lifecycle_steps.revoke import (  # noqa: E402
-    step_delete_services, step_release_nodeports, step_delete_pod_k8s,
+    step_delete_services, step_release_nodeports, step_delete_pod_k8s, step_cleanup_pod_nfs,
     step_cleanup_pod_node_krb5, _new_delete_rollback, POD_DELETE_STEPS,
     step_check_account_revocable, step_delete_account, step_remove_krb5,
 )

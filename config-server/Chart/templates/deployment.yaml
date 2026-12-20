@@ -29,7 +29,7 @@ spec:
       {{- end }}
       {{- with .Values.nodeSelector }}{{/* nodeSelector 설정이 있으면 적용 */}}
       nodeSelector:
-        {{- toYaml . | nindent 8 }}
+        {{- include "containerssh-config-server.nodeSelector" $ | nindent 8 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:

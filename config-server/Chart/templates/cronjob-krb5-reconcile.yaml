@@ -27,7 +27,7 @@ spec:
           # 마운트를 새로 추가하면서 이 블록을 같이 안 옮겨서 생긴 회귀).
           {{- with .Values.nodeSelector }}
           nodeSelector:
-            {{- toYaml . | nindent 12 }}
+            {{- include "containerssh-config-server.nodeSelector" $ | nindent 12 }}
           {{- end }}
           {{- with .Values.tolerations }}
           tolerations:

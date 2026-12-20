@@ -19,6 +19,7 @@ from typing import List, Optional
 
 from adapters.job_control import LeaseLost
 from adapters.operation_log import Action, Phase
+from adapters import pod_nfs
 from request_models import SHA512_CRYPT_RE
 
 
@@ -382,7 +383,7 @@ NODE_OUTAGE_TOLERATIONS = [
 ]
 
 
-def _cleanup_create_failure(pod_name, v1=None, delete_services=False):
+def _cleanup_create_failure(pod_name, v1=None, delete_services=False, node_name=None, defer_nfs=False):
     ns = _main.app.config["NAMESPACE"]
     rollback = {
         "nodeportsReleased": False,
@@ -424,6 +425,15 @@ def _cleanup_create_failure(pod_name, v1=None, delete_services=False):
         except Exception:
             _main.app.logger.warning("[CREATE POD] cleanup pod deletion failed", exc_info=True)
         delete_account_secret(v1, ns, pod_name)
+
+    if pod_nfs.applies(node_name, pod_name):
+        rollback["podNfsRemoved"] = False
+        if not defer_nfs:
+            try:
+                rollback["podNfsRemoved"] = pod_nfs.remove_if_absent(
+                    node_name, pod_name, wait_seconds=60 if v1 is not None else 0)
+            except Exception:
+                _main.app.logger.exception("[CREATE POD] NFS cleanup pending for %s", pod_name)
 
     return rollback
 
@@ -712,17 +722,50 @@ def step_build_pod_spec(ctx):
     ctx["allocated_ports"] = allocated_ports
     _main.app.logger.info("[CREATE POD] pod spec built")
 
+def step_prepare_pod_nfs(ctx):
+    pod_name, username, node = ctx["pod_name"], ctx["username"], ctx["node"]
+    if not pod_nfs.applies(node, pod_name):
+        return
+    ctx["nfs_prepared"] = False
+    common = dict(request_id=ctx["request_id"], username=username, pod_name=pod_name,
+                  node_name=node, resource_type="nfs", action=Action.MOUNT_VOLUME)
+    _main.log_operation(phase=Phase.START, **common)
+    try:
+        if not _main.app.config.get("KRB5_REALM"):
+            raise RuntimeError("training Pod NFS requires Kerberos configuration")
+        spec = ctx["pod_spec"]["spec"]
+        shell = next(c for c in spec["containers"] if c["name"] == "shell")
+        uid = int(next(e["value"] for e in shell["env"] if e["name"] == "TARGET_UID"))
+        home = next(v for v in spec["volumes"] if v["name"] == "nfs-home")
+        home["hostPath"] = {"path": pod_nfs.prepare(node, pod_name, username, uid), "type": "Directory"}
+        ctx["nfs_prepared"] = True
+    except Exception as error:
+        rollback = _main._cleanup_create_failure(pod_name, node_name=node)
+        _main.log_operation(phase=_main._fail_phase(error), error_code="POD_NFS_PREPARE_FAILED",
+                            error_detail=str(error)[:1000], **common)
+        raise _main.StepFailed(_main.infra_error(
+            "PREPARE_POD_NFS", "POD_NFS_PREPARE_FAILED", str(error),
+            rollback=rollback, pod_name=pod_name, node=node,
+        ), 500, cause=error, restart_from=POD_RESTART_STEP)
+    _main.log_operation(phase=Phase.SUCCESS, **common)
+
 def step_create_pod_k8s(ctx):
     request_id, username, pod_name = ctx["request_id"], ctx["username"], ctx["pod_name"]
     best_node = ctx["node"]
     ns = _main.app.config["NAMESPACE"]
+
+    if pod_nfs.applies(best_node, pod_name) and not ctx.get("nfs_prepared"):
+        raise _main.StepFailed(_main.infra_error(
+            "CREATE_POD", "POD_NFS_NOT_PREPARED", "dedicated NFS mount is required",
+            pod_name=pod_name, node=best_node,
+        ), 500, restart_from=POD_RESTART_STEP)
 
     try:
         _main.load_k8s()
         v1 = client.CoreV1Api()
     except Exception as e:
         _main.app.logger.exception("[CREATE POD] k8s client setup failed")
-        rollback = _main._cleanup_create_failure(pod_name)
+        rollback = _main._cleanup_create_failure(pod_name, node_name=best_node)
         raise _main.StepFailed(_main.infra_error(
             "CREATE_POD",
             "K8S_CLIENT_SETUP_FAILED",
@@ -736,7 +779,7 @@ def step_create_pod_k8s(ctx):
         passwd_hash = login_password_hash(ctx["user_info"])
     except LoginPasswordMissing as e:
         _main.set_pod_creation_status(request_id, "failed", "로그인 비밀번호 없음")
-        rollback = _main._cleanup_create_failure(pod_name)
+        rollback = _main._cleanup_create_failure(pod_name, node_name=best_node)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="pod",
                       action=Action.CREATE_POD_K8S, phase=Phase.FAIL,
@@ -760,7 +803,7 @@ def step_create_pod_k8s(ctx):
     except client.exceptions.ApiException as e:
         _main.app.logger.exception("[CREATE POD] pod creation failed")
         _main.set_pod_creation_status(request_id, "failed", "pod 생성 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1)
+        rollback = _main._cleanup_create_failure(pod_name, v1, node_name=best_node)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="pod",
                       action=Action.CREATE_POD_K8S, phase=Phase.FAIL,
@@ -776,7 +819,10 @@ def step_create_pod_k8s(ctx):
     except Exception as e:
         _main.app.logger.exception("[CREATE POD] pod creation failed")
         _main.set_pod_creation_status(request_id, "failed", "pod 생성 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1)
+        # A lost create response may still materialize a Pod. Keep its mount
+        # until the retry or journal reconciliation can confirm absence.
+        rollback = _main._cleanup_create_failure(
+            pod_name, v1, node_name=best_node, defer_nfs=_main._is_unknown_result(e))
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="pod",
                       action=Action.CREATE_POD_K8S, phase=_main._fail_phase(e),
@@ -804,7 +850,11 @@ WAIT_READY_SUBSTAGES = {
 
 def step_wait_ready(ctx):
     request_id, username, pod_name = ctx["request_id"], ctx["username"], ctx["pod_name"]
-    best_node, v1 = ctx["node"], ctx["v1"]
+    best_node = ctx["node"]
+    if "v1" not in ctx:
+        _main.load_k8s()
+        ctx["v1"] = client.CoreV1Api()
+    v1 = ctx["v1"]
     ns = _main.app.config["NAMESPACE"]
 
     _main.app.logger.info("[CREATE POD] waiting for pod to become Ready")
@@ -863,7 +913,7 @@ def step_wait_ready(ctx):
             close_sub(Phase.FAIL, "POD_READY_TIMEOUT")
             _main.app.logger.info(f"[CREATE POD] deleting failed pod: {pod_name}")
             _main.set_pod_creation_status(request_id, "failed", failure_reason.split(":", 1)[0])
-            rollback = _main._cleanup_create_failure(pod_name, v1)
+            rollback = _main._cleanup_create_failure(pod_name, v1, node_name=best_node)
             # 컨테이너가 남긴 마지막 출력을 이 단계 행에 함께 남긴다. 작업 단위 행에도 실리지만,
             # 단계별로 볼 때 먼저 보게 되는 것은 이 행이다.
             log_tail = rollback.get("podLogTail")
@@ -887,7 +937,7 @@ def step_wait_ready(ctx):
         close_sub(Phase.FAIL, "POD_READY_CHECK_FAILED")
         _main.app.logger.exception("[CREATE POD] pod ready check failed")
         _main.set_pod_creation_status(request_id, "failed", "pod ready 확인 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1)
+        rollback = _main._cleanup_create_failure(pod_name, v1, node_name=best_node)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="pod",
                       action=Action.WAIT_READY, phase=Phase.FAIL,
@@ -904,7 +954,7 @@ def step_wait_ready(ctx):
         close_sub(Phase.FAIL, "POD_READY_CHECK_FAILED")
         _main.app.logger.exception("[CREATE POD] pod ready check failed")
         _main.set_pod_creation_status(request_id, "failed", "pod ready 확인 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1)
+        rollback = _main._cleanup_create_failure(pod_name, v1, node_name=best_node)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="pod",
                       action=Action.WAIT_READY, phase=_main._fail_phase(e),
@@ -926,7 +976,11 @@ def step_wait_ready(ctx):
 
 def step_create_services(ctx):
     request_id, username, pod_name = ctx["request_id"], ctx["username"], ctx["pod_name"]
-    best_node, v1 = ctx["node"], ctx["v1"]
+    best_node = ctx["node"]
+    if "v1" not in ctx:
+        _main.load_k8s()
+        ctx["v1"] = client.CoreV1Api()
+    v1 = ctx["v1"]
     ns = _main.app.config["NAMESPACE"]
 
     _main.app.logger.info("[CREATE POD] creating NodePort services")
@@ -941,7 +995,7 @@ def step_create_services(ctx):
     except client.exceptions.ApiException as e:
         _main.app.logger.exception("[CREATE POD] service creation failed")
         _main.set_pod_creation_status(request_id, "failed", "서비스 생성 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1, delete_services=True)
+        rollback = _main._cleanup_create_failure(pod_name, v1, delete_services=True, node_name=best_node)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="service",
                       action=Action.CREATE_SERVICE, phase=Phase.FAIL,
@@ -957,7 +1011,7 @@ def step_create_services(ctx):
     except Exception as e:
         _main.app.logger.exception("[CREATE POD] service creation failed")
         _main.set_pod_creation_status(request_id, "failed", "서비스 생성 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1, delete_services=True)
+        rollback = _main._cleanup_create_failure(pod_name, v1, delete_services=True, node_name=best_node)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="service",
                       action=Action.CREATE_SERVICE, phase=_main._fail_phase(e),
@@ -983,6 +1037,7 @@ POD_CREATE_STEPS = [
     step_prepare_pod,
     step_select_node,
     step_build_pod_spec,
+    step_prepare_pod_nfs,
     step_create_pod_k8s,
     step_wait_ready,
     step_create_services,
@@ -1154,7 +1209,11 @@ def build_pod_spec(
                 # 노드마다 로컬 NFS 마운트 경로(/home/tako<N>/share/user)가 다르므로
                 # 항상 이 Pod가 뜰 target_node 기준으로 계산한다 (전 노드 공통 고정값이었던
                 # 예전 FARM_HOME_MOUNT_ROOT는 farm2 외 노드에서 FailedMount를 유발했다).
-                "hostPath": {"path": _main.resolve_farm_home_mount_root(target_node), "type": "Directory"},
+                "hostPath": {
+                    "path": (pod_nfs.mount_path(pod_name) if pod_nfs.applies(target_node, pod_name)
+                             else _main.resolve_farm_home_mount_root(target_node)),
+                    "type": "Directory",
+                },
             },
         ]
 

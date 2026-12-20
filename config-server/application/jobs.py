@@ -72,6 +72,7 @@ STEP_OBSERVERS = {
 
 RERUN_SAFE = {
     "step_fetch_user_config", "step_prepare_pod", "step_select_node", "step_build_pod_spec",
+    "step_prepare_pod_nfs", "step_cleanup_pod_nfs",
     "step_create_home", "step_wait_ready", "step_create_services",
     "step_delete_services", "step_release_nodeports", "step_delete_pod_k8s", "step_remove_node_image",
     "step_cleanup_pod_node_krb5", "step_check_account_revocable",
@@ -92,7 +93,8 @@ PRE_STEP = {
 # step_resolve_new_groups: 새 공유 그룹에 정한 gid 는 이어하기 컨텍스트에 남지 않는다 — 매번 원장에서 다시 읽는다.
 ALWAYS_RERUN = {"step_fetch_user_config", "step_migrate_inherit_password", "step_resolve_new_groups"}
 
-DEFER_DONE = {"step_build_pod_spec": "step_create_pod_k8s"}
+DEFER_DONE = {"step_build_pod_spec": "step_create_pod_k8s",
+              "step_prepare_pod_nfs": "step_create_pod_k8s"}
 
 SAVED_CTX_KEYS = ("uid", "gid", "pod_name", "node", "allocated_ports", "pod_node_name",
                   "verify_ports", "verify_node", "home_created", "account_write_started",
