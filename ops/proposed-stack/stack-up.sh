@@ -108,12 +108,10 @@ ledger_cleanup() { kubectl -n "$NS" delete pod "$LEDGER_POD" --ignore-not-found 
 # 뜨는 데 몇 초 걸리므로 띄우기(start)와 기다리기(wait)를 나눠, 그 사이에 대장이 필요 없는 단계를 먼저 진행한다.
 start_ledger_helper() {  # $1: NFS 서버, $2: 계정 대장 경로
   kubectl -n "$NS" delete pod "$LEDGER_POD" --ignore-not-found --wait=true --timeout=60s >/dev/null 2>&1 || true
-  # kube_share NFS 마운트를 NAS가 허용하는 노드는 control-plane 노드 하나뿐이다 — config-server
-  # 자신도 항상 거기 배포된다. farm 노드는 이 경로 마운트 권한이
+  # kube_share NFS 마운트를 NAS가 허용하는 노드는 csid-dgu-desktop 하나뿐이다 — config-server
+  # 자신도 항상 거기 고정 배포된다(Chart/values.yaml 참고). farm 노드는 이 경로 마운트 권한이
   # 없어(mount.nfs: Operation not permitted) 스케줄러가 임의로 farm 노드를 고르면 실패한다.
   # nodeName을 직접 주면 스케줄러의 테인트 검사를 건너뛰므로 control-plane toleration 없이도 뜬다.
-  # control-plane 노드가 csid-dgu-desktop에서 farm-mgmt로 바뀌었다(2026-11 교체). 배포된 config-server도
-  # 지금은 라벨(provi.dgu.ac.kr/role: farm-management)로 farm-mgmt에 배포된다.
   local pin="  nodeName: farm-mgmt"
   cat <<YAML | kubectl -n "$NS" apply -f - >/dev/null
 apiVersion: v1
@@ -501,6 +499,7 @@ helm upgrade --install "$RELEASE" "$ROOT/config-server/Chart" -n "$NS" -f "$BASE
   --set imageStore.claimName= \
   --set controller.enabled=true \
   --set priorityClassName=ailab-stack-component \
+  --set 'nodeSelector.kubernetes\.io/hostname=null' \
   --wait --timeout 10m
 if [ "$TOKEN_NEW" = 1 ] || [ "$KH_CHANGED" = 1 ]; then
   # 토큰·호스트 키 Secret은 Pod 템플릿에 드러나지 않아 helm 업그레이드만으로는 새 값을 읽지 않는다.
