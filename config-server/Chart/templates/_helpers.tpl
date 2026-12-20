@@ -2,6 +2,16 @@
 {{- printf "%s" .Release.Name -}}
 {{- end -}}
 
+{{/* FARM-MGMT 분리 이전의 hostname 설정을 noprobe 대상으로 호환 처리한다. */}}
+{{- define "containerssh-config-server.nodeSelector" -}}
+{{- $selector := deepCopy .Values.nodeSelector -}}
+{{- if and (eq .Release.Namespace "ailab-noprobe") (eq (get $selector "kubernetes.io/hostname") "csid-dgu-desktop") -}}
+{{- $_ := unset $selector "kubernetes.io/hostname" -}}
+{{- $_ := set $selector "provi.dgu.ac.kr/role" "farm-management" -}}
+{{- end -}}
+{{- toYaml $selector -}}
+{{- end -}}
+
 {{/*
 API 서버(deployment.yaml)와 제어기(controller.yaml)가 공유하는 환경변수. 둘 다 같은 이미지·설정을 쓰므로
 여기서 한 번만 관리한다.
