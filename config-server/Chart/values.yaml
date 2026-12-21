@@ -120,7 +120,8 @@ priorityClassName: ""
 # config-server를 배포할 노드 고정
 # csid-dgu-desktop은 control-plane 노드이므로 아래 tolerations와 함께 사용해야 한다.
 nodeSelector:
-  kubernetes.io/hostname: csid-dgu-desktop
+  kubernetes.io/hostname: farm-mgmt
+  provi.dgu.ac.kr/role: farm-management
 
 # 데스크탑의 NoSchedule taint를 허용
 tolerations:

@@ -112,7 +112,7 @@ start_ledger_helper() {  # $1: NFS 서버, $2: 계정 대장 경로
   # 자신도 항상 거기 고정 배포된다(Chart/values.yaml 참고). farm 노드는 이 경로 마운트 권한이
   # 없어(mount.nfs: Operation not permitted) 스케줄러가 임의로 farm 노드를 고르면 실패한다.
   # nodeName을 직접 주면 스케줄러의 테인트 검사를 건너뛰므로 control-plane toleration 없이도 뜬다.
-  local pin="  nodeName: csid-dgu-desktop"
+  local pin="  nodeName: farm-mgmt"
   cat <<YAML | kubectl -n "$NS" apply -f - >/dev/null
 apiVersion: v1
 kind: Pod
@@ -499,6 +499,7 @@ helm upgrade --install "$RELEASE" "$ROOT/config-server/Chart" -n "$NS" -f "$BASE
   --set imageStore.claimName= \
   --set controller.enabled=true \
   --set priorityClassName=ailab-stack-component \
+  --set 'nodeSelector.kubernetes\.io/hostname=null' \
   --wait --timeout 10m
 if [ "$TOKEN_NEW" = 1 ] || [ "$KH_CHANGED" = 1 ]; then
   # 토큰·호스트 키 Secret은 Pod 템플릿에 드러나지 않아 helm 업그레이드만으로는 새 값을 읽지 않는다.

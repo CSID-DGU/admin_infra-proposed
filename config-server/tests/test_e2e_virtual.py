@@ -188,6 +188,9 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "_delete_krb5_principal_and_secret", rec("krb5_principal_delete"))
     monkeypatch.setattr(main, "_deploy_krb5_to_farm", rec("krb5_deploy"))
     monkeypatch.setattr(main, "_remove_krb5_from_farm", rec("krb5_remove"))
+    monkeypatch.setattr(main, "_pod_nfs_up", lambda pod, node: (
+        e.calls.append(("nfs_up", (pod, node))), f"/var/lib/trn-pod-nfs/{pod}")[1])
+    monkeypatch.setattr(main, "_pod_nfs_down", rec("nfs_down"))
     monkeypatch.setattr(main, "_remove_krb5_from_all_farms", rec("krb5_remove_all"))
     monkeypatch.setattr(main, "_record_krb5_cleanup_pending", rec("krb5_pending"))
     monkeypatch.setattr(main, "allocate_nodeports", lambda username, pod_name, node_name, ports: (
@@ -275,7 +278,7 @@ def test_provision_then_revoke_full_flow(env):
     steps = [a for a, p in rows(e, "101") if p == "SUCCESS"]
     assert steps == ["CREATE_ACCOUNT", "CREATE_HOME", "CREATE_KRB5_PRINCIPAL", "CREATE_KRB5_PRINCIPAL",
                      "FETCH_USER_CONFIG", "SELECT_NODE",
-                     "ALLOCATE_NODEPORT", "DEPLOY_KRB5", "CREATE_POD_K8S", "WAIT_READY", "CREATE_SERVICE", "PROVISION"]
+                     "ALLOCATE_NODEPORT", "DEPLOY_KRB5", "MOUNT_POD_NFS", "CREATE_POD_K8S", "WAIT_READY", "CREATE_SERVICE", "PROVISION"]
     assert "exp-np-e2e" in passwd_names()
     uid = int(passwd_line("exp-np-e2e").split(":")[2])
     assert 50000 <= uid <= 54999
@@ -328,6 +331,35 @@ def test_duplicate_registration_and_retry_after_finish(env):
     # 같은 신청을 다시 처리하면 작업 번호로 두 시도가 구분된다
     starts = e.db.execute("SELECT job_id FROM operation_log WHERE request_id='102' AND action='PROVISION' AND phase='START'").fetchall()
     assert len({j for (j,) in starts}) == 2
+
+
+def test_pod_home_uses_its_own_nfs_mount(env, monkeypatch):
+    e = env
+    created, create = [], e.v1.create_namespaced_pod
+    monkeypatch.setattr(e.v1, "create_namespaced_pod",
+                        lambda namespace, body: (created.append(body), create(namespace=namespace, body=body))[1])
+    e.api.post("/operations/provision", json={"request_id": "110", "username": "exp-np-e2e",
+                                              "account": {"passwd_base64": PW}})
+    tick(e)
+    assert result(e, "provision", "110")["phase"] == "SUCCESS", rows(e, "110")
+    pod_name = next(iter(e.v1.pods))
+    home = next(v for v in created[0]["spec"]["volumes"] if v["name"] == "nfs-home")
+    assert home["hostPath"]["path"] == f"/var/lib/trn-pod-nfs/{pod_name}"
+    names = [c[0] for c in e.calls]
+    assert names.index("krb5_deploy") < names.index("nfs_up")
+
+
+def test_failed_pod_nfs_creates_no_pod(env, monkeypatch):
+    e = env
+    def fail(*a):
+        raise RuntimeError("error_step=mount")
+    monkeypatch.setattr(main, "_pod_nfs_up", fail)
+    e.api.post("/operations/provision", json={"request_id": "111", "username": "exp-np-e2e",
+                                              "account": {"passwd_base64": PW}})
+    tick(e)
+    assert ("MOUNT_POD_NFS", "FAIL") in rows(e, "111")
+    assert e.v1.pods == {}
+    assert any(c[0] == "release" for c in e.calls)
 
 
 def test_farm_timeout_is_unknown_and_ports_are_released(env, monkeypatch):
