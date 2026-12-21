@@ -53,13 +53,18 @@ def pod_is_absent(v1, pod_name: str) -> bool:
     return False
 
 
-def remove_after_pod_deleted(v1, node_name: str, pod_name: str) -> None:
+def wait_until_pod_deleted(v1, pod_name: str) -> None:
     from main import wait_for_pod_deleted
 
     # Pod가 watch를 걸기 전에 사라졌다면 목록에 DELETED 이벤트가 오지 않는다.
-    if not pod_is_absent(v1, pod_name) and not wait_for_pod_deleted(v1, pod_name, TRAINING_NAMESPACE):
-        if not pod_is_absent(v1, pod_name):
-            raise RuntimeError(f"Pod deletion not confirmed: {pod_name}")
+    if pod_is_absent(v1, pod_name) or wait_for_pod_deleted(v1, pod_name, TRAINING_NAMESPACE):
+        return
+    if not pod_is_absent(v1, pod_name):
+        raise RuntimeError(f"Pod deletion not confirmed: {pod_name}")
+
+
+def remove_after_pod_deleted(v1, node_name: str, pod_name: str) -> None:
+    wait_until_pod_deleted(v1, pod_name)
     remove(node_name, pod_name)
 
 

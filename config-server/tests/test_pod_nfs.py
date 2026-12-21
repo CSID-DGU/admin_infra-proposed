@@ -108,3 +108,50 @@ def test_failed_pod_creation_releases_prepared_mount(training, monkeypatch):
     removed = [pod for action, pod in e.calls if action == "nfs-remove"]
     assert prepared and prepared == removed
     assert not e.v1.pods
+
+
+@pytest.mark.parametrize("old_pod_deleted", [True, False], ids=["nfs-remove-failed", "pod-still-terminating"])
+def test_recreate_cleanup_requires_deletion_and_attempts_each_resource(training, monkeypatch, old_pod_deleted):
+    e = training
+    user = "exp-fu-nfs-recreate"
+    assert e.api.post("/operations/provision", json={
+        "request_id": "303", "username": user, "account": {"passwd_base64": PW},
+    }).status_code == 202
+    tick(e)
+    old_pod = result(e, "provision", "303")["result"]["pod_name"]
+    old_image = main.node_image.ref_for("ailab-full", old_pod)
+    e.v1.pods[old_pod].spec.containers[0].image = old_image
+
+    cleanup_calls = []
+
+    def remove_nfs(node, pod):
+        cleanup_calls.append(("nfs", node, pod))
+        raise TimeoutError("NFS unmount timed out")
+
+    def cleanup_keytab(ctx):
+        cleanup_calls.append(("keytab", ctx["pod_node_name"], ctx["pod_name"]))
+
+    monkeypatch.setattr(pod_nfs, "remove", remove_nfs)
+    monkeypatch.setattr(main, "remove_node_image_quietly",
+                        lambda node, image: cleanup_calls.append(("image", node, image)))
+    monkeypatch.setattr(main, "step_cleanup_pod_node_krb5", cleanup_keytab)
+    if not old_pod_deleted:
+        monkeypatch.setattr(main, "delete_pod_util", lambda *args: None)
+        monkeypatch.setattr(main, "wait_for_pod_deleted", lambda *args: False)
+
+    assert e.api.post("/operations/migrate", json={
+        "request_id": "303", "username": user, "pod_name": old_pod, "recreate": True, "keep_changes": False,
+    }).status_code == 202
+    tick(e)
+
+    migrated = result(e, "migrate", "303")
+    assert migrated["phase"] == "SUCCESS"
+    assert migrated["result"]["old_pod_cleanup"] == "failed"
+    assert migrated["result"]["pod_name"] in e.v1.pods
+    if old_pod_deleted:
+        assert cleanup_calls == [
+            ("nfs", "farm8", old_pod), ("image", "farm8", old_image), ("keytab", "farm8", old_pod),
+        ]
+    else:
+        assert not cleanup_calls
+        assert f"{old_pod}-account" in e.v1.secrets
