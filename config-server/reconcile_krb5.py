@@ -8,6 +8,7 @@ from main import (app, _get_farm_node_info, _remove_krb5_from_farm, _farm_ssh, _
 from utils import (get_db_connection, read_group_lines, parse_group_line,
                    read_passwd_lines, parse_passwd_line,
                    nas_shared_gids_for_users, nas_flush_gss_cache, _VALID_USERNAME_RE)
+from adapters import pod_nfs
 from adapters.nas_gss_flush_lock import try_acquire_flush_lock, release_flush_lock
 
 
@@ -388,6 +389,7 @@ if __name__ == "__main__":
     with app.app_context():
         reconcile_krb5_cleanup_pending()
         reconcile_krb5_orphans()
+        pod_nfs.reconcile_orphans()
         reconcile_nas_gss_cache()
         # 맨 뒤에 둔다 — 노드가 응답하지 않아도 앞의 재조정은 이미 끝나 있다.
         reconcile_idmap_groups()

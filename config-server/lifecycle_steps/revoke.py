@@ -15,7 +15,7 @@ import requests
 import urllib3
 from kubernetes import client
 
-from adapters import job_control
+from adapters import job_control, pod_nfs
 from adapters.operation_log import Action, Phase
 
 
@@ -112,7 +112,7 @@ def step_delete_pod_k8s(ctx):
             pod_name=pod_name,
         ), 500)
 
-    pod_node_name = None
+    pod_node_name = ctx.get("pod_node_name")
     try:
         pod = v1.read_namespaced_pod(pod_name, ns)
         if _main.app.config.get("KRB5_REALM"):
@@ -135,6 +135,7 @@ def step_delete_pod_k8s(ctx):
     except client.exceptions.ApiException as e:
         if e.status == 404:
             rollback["podDeleted"] = True
+            _remove_pod_nfs(pod_node_name, pod_name, rollback)
             _main.app.logger.info("[DELETE POD] pod already absent: %s", pod_name)
             _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                           node_name=pod_node_name, resource_type="pod",
@@ -171,7 +172,12 @@ def step_delete_pod_k8s(ctx):
 
     _main.app.logger.info("[DELETE POD] waiting for pod deletion to complete")
     try:
-        deleted = _main.wait_for_pod_deleted(v1, pod_name, ns, timeout_sec=60)
+        training = pod_nfs.enabled_on(pod_node_name)
+        deleted = training and pod_nfs.pod_is_absent(v1, pod_name)
+        if not deleted:
+            deleted = _main.wait_for_pod_deleted(v1, pod_name, ns, timeout_sec=60)
+        if not deleted and training:
+            deleted = pod_nfs.pod_is_absent(v1, pod_name)
     except client.exceptions.ApiException as e:
         _main.app.logger.exception("[DELETE POD] deletion polling failed")
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
@@ -215,10 +221,23 @@ def step_delete_pod_k8s(ctx):
         ), 500)
 
     rollback["podDeleted"] = True
+    _remove_pod_nfs(pod_node_name, pod_name, rollback)
     _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                   node_name=pod_node_name, resource_type="pod",
                   action=Action.DELETE_POD_K8S, phase=Phase.SUCCESS)
     _main.app.logger.info(f"[DELETE POD] pod deleted successfully: {pod_name}")
+
+
+def _remove_pod_nfs(node_name, pod_name, rollback):
+    if not pod_nfs.enabled_on(node_name):
+        return
+    try:
+        pod_nfs.remove(node_name, pod_name)
+        rollback["podNfsRemoved"] = True
+    except Exception:
+        rollback["podNfsRemoved"] = False
+        _main.app.logger.warning("[POD NFS] 삭제 후 마운트 정리 보류: %s", pod_name, exc_info=True)
+
 
 def step_cleanup_pod_node_krb5(ctx):
     """지운 Pod가 있던 노드에서 keytab을 정리한다.

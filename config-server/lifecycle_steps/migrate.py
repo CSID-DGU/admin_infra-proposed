@@ -11,6 +11,7 @@ import json
 
 from kubernetes import client
 
+from adapters import pod_nfs
 from adapters.operation_log import Action, Phase
 from lifecycle_steps.provision import (
     step_fetch_user_config, step_prepare_pod, step_build_pod_spec, step_create_pod_k8s,
@@ -160,8 +161,18 @@ def step_migrate_cleanup_old(ctx):
     (실패로 돌리면 호출자가 다시 옮기려다 Pod가 하나 더 생긴다)."""
     ns = _main.app.config["NAMESPACE"]
     old_pod = ctx["old_pod_name"]
+    old_node = ctx.get("from_node")
     common = dict(request_id=ctx["request_id"], username=ctx["username"], pod_name=old_pod,
-                  node_name=ctx.get("from_node"), resource_type="pod", action=Action.DELETE_POD_K8S)
+                  node_name=old_node, resource_type="pod", action=Action.DELETE_POD_K8S)
+    failures = []
+
+    def cleanup_resource(resource, cleanup, *args):
+        try:
+            cleanup(*args)
+        except Exception as e:
+            failures.append(f"{resource}: {e}")
+            _main.app.logger.exception("[MIGRATE] 기존 Pod(%s) %s 정리 실패", old_pod, resource)
+
     _main.log_operation(phase=Phase.START, **common)
     try:
         _main.delete_nodeport_services(old_pod, ns)
@@ -173,20 +184,32 @@ def step_migrate_cleanup_old(ctx):
         except client.exceptions.ApiException as e:
             if e.status != 404:
                 raise
-        _main.delete_account_secret(client.CoreV1Api(), ns, old_pod)
+        v1 = client.CoreV1Api()
+        training = pod_nfs.enabled_on(old_node)
+        if training:
+            pod_nfs.wait_until_pod_deleted(v1, old_pod)
+
+        cleanup_resource("account Secret", _main.delete_account_secret, v1, ns, old_pod)
+        if training:
+            cleanup_resource("NFS", pod_nfs.remove, old_node, old_pod)
         # 기존 Pod가 구운 이미지로 떠 있었으면 그 이름은 더 쓸 곳이 없다. 새 이미지가 그 층을 이어 쓰면 층은
         # 남고 이름만 지워진다. 컨테이너가 사라진 뒤에야 지울 수 있어 Pod 삭제를 기다린다.
         if _main.node_image.is_user_image(old_image) and old_image != ctx.get("committed_image"):
-            _main.wait_for_pod_deleted(client.CoreV1Api(), old_pod, ns)
-            _main.remove_node_image_quietly(ctx.get("from_node"), old_image)
+            if not training:
+                _main.wait_for_pod_deleted(v1, old_pod, ns)
+            cleanup_resource("image", _main.remove_node_image_quietly, old_node, old_image)
         # 기존 노드의 keytab도 정리한다(같은 사용자의 다른 Pod가 그 노드에 남아 있으면 유지). 안 지우면 회수 때는
         # 마지막 노드만 정리되므로 기존 노드에 keytab이 계속 남는다.
-        _main.step_cleanup_pod_node_krb5({"username": ctx["username"], "pod_name": old_pod,
-                                          "pod_node_name": ctx.get("from_node")})
+        cleanup_resource("keytab", _main.step_cleanup_pod_node_krb5, {
+            "username": ctx["username"], "pod_name": old_pod, "pod_node_name": old_node,
+        })
     except Exception as e:
+        failures.append(str(e))
         _main.app.logger.exception(f"[MIGRATE] 기존 Pod({old_pod}) 정리 실패 — 새 Pod는 정상, 수동 정리 필요")
+    if failures:
         ctx["old_pod_cleanup"] = "failed"
-        _main.log_operation(phase=Phase.FAIL, error_code="OLD_POD_CLEANUP_FAILED", error_detail=str(e)[:1000], **common)
+        _main.log_operation(phase=Phase.FAIL, error_code="OLD_POD_CLEANUP_FAILED",
+                            error_detail=" | ".join(failures)[:1000], **common)
     else:
         _main.log_operation(phase=Phase.SUCCESS, **common)
     _main.set_pod_creation_status(ctx["request_id"], "ready", f"마이그레이션 완료 (node={ctx['node']})")

@@ -17,6 +17,7 @@ from kubernetes import client
 
 from typing import List, Optional
 
+from adapters import pod_nfs
 from adapters.job_control import LeaseLost
 from adapters.operation_log import Action, Phase
 from request_models import SHA512_CRYPT_RE
@@ -382,7 +383,7 @@ NODE_OUTAGE_TOLERATIONS = [
 ]
 
 
-def _cleanup_create_failure(pod_name, v1=None, delete_services=False):
+def _cleanup_create_failure(pod_name, v1=None, delete_services=False, node_name=None):
     ns = _main.app.config["NAMESPACE"]
     rollback = {
         "nodeportsReleased": False,
@@ -424,6 +425,13 @@ def _cleanup_create_failure(pod_name, v1=None, delete_services=False):
         except Exception:
             _main.app.logger.warning("[CREATE POD] cleanup pod deletion failed", exc_info=True)
         delete_account_secret(v1, ns, pod_name)
+        if rollback["podDeleted"] and pod_nfs.enabled_on(node_name):
+            try:
+                pod_nfs.remove_after_pod_deleted(v1, node_name, pod_name)
+                rollback["podNfsRemoved"] = True
+            except Exception:
+                rollback["podNfsRemoved"] = False
+                _main.app.logger.warning("[POD NFS] 생성 실패 후 마운트 정리 보류: %s", pod_name, exc_info=True)
 
     return rollback
 
@@ -709,6 +717,9 @@ def step_build_pod_spec(ctx):
     _main.app.logger.debug(f"[CREATE POD] allocated ports: {allocated_ports}")
 
     ctx["pod_spec"] = spec_wrapper["config"]["kubernetes"]["pod"]
+    target_node = ctx["pod_spec"].get("spec", {}).get("nodeName")
+    if pod_nfs.enabled_on(target_node):
+        ctx["node"] = target_node
     ctx["allocated_ports"] = allocated_ports
     _main.app.logger.info("[CREATE POD] pod spec built")
 
@@ -752,15 +763,20 @@ def step_create_pod_k8s(ctx):
                   action=Action.CREATE_POD_K8S, phase=Phase.START)
     try:
         ensure_account_secret(v1, ns, pod_name, username, passwd_hash)
+        request_options = {}
+        if pod_nfs.enabled_on(best_node):
+            pod_nfs.prepare(best_node, pod_name)
+            request_options["_request_timeout"] = (10, 60)
         created = v1.create_namespaced_pod(
             namespace=ns,
-            body=ctx["pod_spec"]
+            body=ctx["pod_spec"],
+            **request_options,
         )
         own_account_secret(v1, ns, pod_name, created)
     except client.exceptions.ApiException as e:
         _main.app.logger.exception("[CREATE POD] pod creation failed")
         _main.set_pod_creation_status(request_id, "failed", "pod 생성 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1)
+        rollback = _main._cleanup_create_failure(pod_name, v1, node_name=best_node)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="pod",
                       action=Action.CREATE_POD_K8S, phase=Phase.FAIL,
@@ -776,7 +792,7 @@ def step_create_pod_k8s(ctx):
     except Exception as e:
         _main.app.logger.exception("[CREATE POD] pod creation failed")
         _main.set_pod_creation_status(request_id, "failed", "pod 생성 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1)
+        rollback = _main._cleanup_create_failure(pod_name, v1, node_name=best_node)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="pod",
                       action=Action.CREATE_POD_K8S, phase=_main._fail_phase(e),
@@ -863,7 +879,7 @@ def step_wait_ready(ctx):
             close_sub(Phase.FAIL, "POD_READY_TIMEOUT")
             _main.app.logger.info(f"[CREATE POD] deleting failed pod: {pod_name}")
             _main.set_pod_creation_status(request_id, "failed", failure_reason.split(":", 1)[0])
-            rollback = _main._cleanup_create_failure(pod_name, v1)
+            rollback = _main._cleanup_create_failure(pod_name, v1, node_name=best_node)
             # 컨테이너가 남긴 마지막 출력을 이 단계 행에 함께 남긴다. 작업 단위 행에도 실리지만,
             # 단계별로 볼 때 먼저 보게 되는 것은 이 행이다.
             log_tail = rollback.get("podLogTail")
@@ -887,7 +903,7 @@ def step_wait_ready(ctx):
         close_sub(Phase.FAIL, "POD_READY_CHECK_FAILED")
         _main.app.logger.exception("[CREATE POD] pod ready check failed")
         _main.set_pod_creation_status(request_id, "failed", "pod ready 확인 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1)
+        rollback = _main._cleanup_create_failure(pod_name, v1, node_name=best_node)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="pod",
                       action=Action.WAIT_READY, phase=Phase.FAIL,
@@ -904,7 +920,7 @@ def step_wait_ready(ctx):
         close_sub(Phase.FAIL, "POD_READY_CHECK_FAILED")
         _main.app.logger.exception("[CREATE POD] pod ready check failed")
         _main.set_pod_creation_status(request_id, "failed", "pod ready 확인 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1)
+        rollback = _main._cleanup_create_failure(pod_name, v1, node_name=best_node)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="pod",
                       action=Action.WAIT_READY, phase=_main._fail_phase(e),
@@ -941,7 +957,7 @@ def step_create_services(ctx):
     except client.exceptions.ApiException as e:
         _main.app.logger.exception("[CREATE POD] service creation failed")
         _main.set_pod_creation_status(request_id, "failed", "서비스 생성 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1, delete_services=True)
+        rollback = _main._cleanup_create_failure(pod_name, v1, delete_services=True, node_name=best_node)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="service",
                       action=Action.CREATE_SERVICE, phase=Phase.FAIL,
@@ -957,7 +973,7 @@ def step_create_services(ctx):
     except Exception as e:
         _main.app.logger.exception("[CREATE POD] service creation failed")
         _main.set_pod_creation_status(request_id, "failed", "서비스 생성 실패")
-        rollback = _main._cleanup_create_failure(pod_name, v1, delete_services=True)
+        rollback = _main._cleanup_create_failure(pod_name, v1, delete_services=True, node_name=best_node)
         _main.log_operation(request_id=request_id, username=username, pod_name=pod_name,
                       node_name=best_node, resource_type="service",
                       action=Action.CREATE_SERVICE, phase=_main._fail_phase(e),
@@ -1148,13 +1164,14 @@ def build_pod_spec(
         volume_mounts = [
             {"name": "nfs-home",    "mountPath": "/home",        "readOnly": False},
         ]
+        home_root = (
+            pod_nfs.home_path(pod_name) if pod_nfs.enabled_on(target_node)
+            else _main.resolve_farm_home_mount_root(target_node)
+        )
         volumes = [
             {
                 "name": "nfs-home",
-                # 노드마다 로컬 NFS 마운트 경로(/home/tako<N>/share/user)가 다르므로
-                # 항상 이 Pod가 뜰 target_node 기준으로 계산한다 (전 노드 공통 고정값이었던
-                # 예전 FARM_HOME_MOUNT_ROOT는 farm2 외 노드에서 FailedMount를 유발했다).
-                "hostPath": {"path": _main.resolve_farm_home_mount_root(target_node), "type": "Directory"},
+                "hostPath": {"path": home_root, "type": "Directory"},
             },
         ]
 
