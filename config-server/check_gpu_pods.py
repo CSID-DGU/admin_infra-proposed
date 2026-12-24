@@ -12,6 +12,10 @@ nvidia-smi 출력과 노드 커널 로그를 ConfigMap에 남긴다. 노드 재�
 SSH·NFS·GPU 점검 결과와 내려간 Pod 목록을 알린다. ③ 실행 중인 사용자 Pod마다 컨테이너 안에서 사용자 계정으로
 홈(NFS)을 읽어 본다. 읽히지 않는 Pod는 한 메시지에 모아 알리고, 그 Pod의 홈은 1시간 동안 다시 읽지 않는다.
 어느 경우에도 Pod를 자동으로 건드리지 않는다.
+
+로컬 디스크 경고(diskUsage)를 켜면 CronJob이 1분마다 돌며 디스크는 매번 보고, 위 점검 ①~③은 지금처럼 10분에 한 번만
+한다. 디스크는 몇 분 만에 한도까지 찰 수 있어 10분 간격으로는 90% 경고를 보내기 전에 Pod가 멈춘다(2026-12-23 LAB5
+janguk: 분당 약 2.5GiB, 70% 경고 5분 뒤 종료). 끄면 CronJob이 10분마다 돌며 매번 ①~③만 한다.
 """
 from main import app, load_k8s, admin_be_headers
 from adapters import gpu_check_state, node_diag, pod_disk
@@ -33,7 +37,9 @@ EXEC_TIMEOUT_SEC = 15
 SSH_PORT = 22
 SSH_TIMEOUT_SEC = 5
 REALERT_INTERVAL_SEC = 3600
+# GPU·SSH·재부팅·홈 점검 주기. 디스크 점검은 CronJob 이 돌 때마다(DISK_CHECK_PERIOD_SEC) 한다.
 CRON_PERIOD_SEC = 600
+DISK_CHECK_PERIOD_SEC = 60
 # 실행 제한(300초) 안에 끝나도록, 노드 커널 로그 수집은 시작 뒤 이 시간이 지나면 하지 않는다.
 DIAG_BUDGET_SEC = 150
 # 홈 읽기: timeout 이 이 시간 뒤에 TERM 을 보내고, 그래도 남아 있으면 NFS_CHECK_KILL_AFTER_SEC 뒤에 KILL 을 보낸다.
@@ -152,6 +158,37 @@ def _read_home(v1, pod_name, user):
     return "fail", f"읽기 실패 (rc={rc}{': ' + last_line if last_line else ''})"
 
 
+def _full_check_due(state, now) -> bool:
+    """이번 실행에서 GPU·SSH·재부팅·홈 점검을 할 차례인가. 10분 칸마다 한 번이다.
+
+    디스크 경고가 꺼져 있으면 CronJob 자체가 10분마다 돌므로 늘 한다. 상태를 읽지 못하면 마지막 점검 시각을 알 수 없으니
+    칸의 첫 1분에만 한다."""
+    if not _read_stats_token():
+        return True
+    if state.problem:
+        return now % CRON_PERIOD_SEC < DISK_CHECK_PERIOD_SEC
+    return now // CRON_PERIOD_SEC != state.last_full_check // CRON_PERIOD_SEC
+
+
+def run_checks() -> None:
+    """CronJob 이 부르는 시작점. 디스크를 먼저 보고(급하고 빠르다), 차례면 나머지 점검을 한다."""
+    load_k8s()
+    v1 = client.CoreV1Api()
+    now = time.time()
+    state = gpu_check_state.CheckState(v1, NAMESPACE, app.logger, now)
+    try:
+        _check_disk_usage(v1, state, now)
+        state.save()
+    except Exception as e:  # 디스크 점검이 실패해도 GPU·홈 점검은 한다
+        app.logger.error(f"[DISK CHECK] 점검 실패: {str(e)[:200]}")
+    if not _full_check_due(state, now):
+        return
+    # 점검이 중간에 끊겨도 1분 뒤 처음부터 되풀이해 노드와 NAS 에 부담을 주지 않게 시작할 때 남긴다.
+    state.mark_full_check(now)
+    state.save()
+    check_gpu_pods()
+
+
 def check_gpu_pods() -> None:
     load_k8s()
     v1 = client.CoreV1Api()
@@ -229,8 +266,6 @@ def check_gpu_pods() -> None:
             state.save()  # 중간에 제한 시간으로 끊겨도 보낸 알림이 다시 나가지 않게 알릴 때마다 남긴다
 
     _check_node_reboots(v1, state, gpu_by_node)
-    state.save()
-    _check_disk_usage(v1, state, now)
     state.save()
     _check_homes(v1, state, now)
     state.save()
@@ -443,11 +478,15 @@ def _check_disk_usage(v1, state, now) -> None:
         username = pod.metadata.labels["username"]
         app.logger.warning(f"[DISK CHECK] {level}: pod={pod_name} user={username} node={pod.spec.node_name} "
                            f"used={pod_disk.gib(used)}GiB limit={pod_disk.gib(limit)}GiB")
+        # 기록부터 저장하고 알린다. 저장하지 못하는데 알리면 다음 실행(1분 뒤)이 처음인 줄 알고 또 보낸다.
+        # 저장소를 쓸 수 없는 동안에는 시각 창으로 대신해 1시간에 한 번만 알린다.
+        state.record_disk_notice(pod_name, level, now)
+        state.save()
+        if state.problem and now % REALERT_INTERVAL_SEC >= DISK_CHECK_PERIOD_SEC:
+            continue
         dirs = _largest_dirs(v1, pod_name) if time.time() - now < DISK_DU_DEADLINE_SEC else []
         _notify_user_disk(pod, level, used, limit, dirs)
         _show_disk_warning(v1, pod_name, pod_disk.terminal_message(username, used, limit, dirs, level))
-        state.record_disk_notice(pod_name, level, now)
-        state.save()  # 중간에 제한 시간으로 끊겨도 보낸 알림이 다시 나가지 않게 알릴 때마다 남긴다
 
 
 def _largest_dirs(v1, pod_name):
@@ -573,4 +612,4 @@ def _send_slack(message, what) -> bool:
 
 if __name__ == "__main__":
     with app.app_context():
-        check_gpu_pods()
+        run_checks()

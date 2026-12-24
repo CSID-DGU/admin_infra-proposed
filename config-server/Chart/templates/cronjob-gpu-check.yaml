@@ -12,13 +12,15 @@ metadata:
 spec:
   suspend: {{ .Values.cronjobs.gpuCheck.suspend }}
   # GPU 유실은 발견이 늦어질수록 사용자가 오래 방치되므로 krb5-reconcile(30분)보다 짧게 잡는다.
-  schedule: "*/10 * * * *"
+  # 디스크 경고를 켜면 1분마다 돌며 디스크만 매번 보고 GPU·SSH·홈 점검은 10분에 한 번만 한다(check_gpu_pods.py).
+  # 디스크는 몇 분 만에 한도까지 차서 10분 간격으로는 90% 경고 전에 Pod가 멈춘다.
+  schedule: {{ ternary "* * * * *" "*/10 * * * *" (eq (toString $disk.enabled) "true") | quote }}
   # 앞 실행이 끝나지 않았으면 새로 만들지 않고, 끝나지 않는 실행은 제한 시간에 끊는다. 둘 다 없으면
   # 마운트 실패처럼 영영 끝나지 않는 Pod가 주기마다 하나씩 쌓인다(2026-09-29 noprobe에서 7일간 123개).
   concurrencyPolicy: Forbid
   jobTemplate:
     spec:
-      # 평소 수 초면 끝난다. 주기(10분)의 절반에서 끊어 다음 실행과 겹치지 않게 한다.
+      # 평소 수십 초 안에 끝난다. 전체 점검 주기(10분)의 절반에서 끊는다. 그동안 1분 주기 실행은 Forbid로 건너뛴다.
       activeDeadlineSeconds: 300
       template:
         metadata:

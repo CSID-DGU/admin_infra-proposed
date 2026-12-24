@@ -73,6 +73,7 @@ def test_farm_and_lab_profiles_render_as_independent_releases(release, values, c
         assert f"name: {release}-krb5-reconcile" in rendered
         assert f"{release}-disk-stats" not in rendered
         assert "name: DISK_" not in rendered
+        assert 'schedule: "*/10 * * * *"' in rendered
         assert rendered.count(f'provi.dgu.ac.kr/role: {role}') >= 3
     else:
         # 신규 LAB은 API health/read-only 검증 전까지 controller와 주기 작업을 만들지 않는다.
@@ -203,6 +204,7 @@ def test_phase7b_active_profile_enables_controller_and_both_cronjobs_without_can
         ("ClusterRoleBinding", "lab-config-server-disk-stats"),
     }
     assert "name: DISK_STATS_TOKEN_PATH" in rendered
+    assert 'schedule: "* * * * *"' in rendered        # 디스크 경고를 켜면 1분마다
     assert 'name: CONFIG_API_CANARY_ONLY\n              value: "false"' in rendered
     assert "CONFIG_API_CANARY_TOKEN" not in rendered
 
