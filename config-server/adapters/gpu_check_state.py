@@ -29,7 +29,8 @@ def _upsert(v1, namespace, body):
 class CheckState:
     """alerts: {"<pod>:<문제 종류>": 마지막 알림 epoch초}, boot_ids: {node: boot id},
     home_failures: {"<pod>": {"at": 홈 읽기에 실패한 epoch초, "why": 실패 내용, "alerted": 알림을 보냈는지}},
-    disk_notices: {"<pod>": {"level": "WARNING"|"CRITICAL", "at": 마지막으로 알린 epoch초}}.
+    disk_notices: {"<pod>": {"level": "WARNING"|"CRITICAL", "at": 마지막으로 알린 epoch초}},
+    last_full_check: GPU·SSH·재부팅·홈 점검을 마지막으로 시작한 epoch초(디스크 점검만 한 실행은 세지 않는다).
 
     상태를 읽지 못하면(RBAC 누락·ConfigMap 접근 실패 등) 조용히 넘어가지 않는다 — 로그를 오류로 남기고,
     저장도 하지 않으며(비어 있는 값으로 덮어써 기록을 잃지 않게), 재알림 억제는 저장 없이도 되는 시각 창으로
@@ -38,6 +39,7 @@ class CheckState:
     def __init__(self, v1, namespace, logger, now, period_sec=600):
         self._v1, self._ns, self._log, self._period = v1, namespace, logger, period_sec
         self.alerts, self.boot_ids, self.home_failures, self.disk_notices = {}, {}, {}, {}
+        self.last_full_check = 0
         self.problem = None
         self._dirty = False
         try:
@@ -46,6 +48,7 @@ class CheckState:
             self.boot_ids = json.loads(data.get("boot_ids", "{}"))
             self.home_failures = json.loads(data.get("home_failures", "{}"))
             self.disk_notices = json.loads(data.get("disk_notices", "{}"))
+            self.last_full_check = json.loads(data.get("last_full_check", "0"))
         except client.exceptions.ApiException as e:
             if e.status != 404:
                 self._fail(f"읽기 실패(HTTP {e.status}: RBAC에 configmaps get 이 있는지 확인)")
@@ -118,6 +121,10 @@ class CheckState:
         if keep != self.disk_notices:
             self.disk_notices, self._dirty = keep, True
 
+    def mark_full_check(self, now):
+        self.last_full_check = now
+        self._dirty = True
+
     def save(self):
         if not self._dirty or self.problem:
             return
@@ -125,7 +132,8 @@ class CheckState:
             metadata=client.V1ObjectMeta(name=STATE_NAME, namespace=self._ns),
             data={"alerts": json.dumps(self.alerts), "boot_ids": json.dumps(self.boot_ids),
                   "home_failures": json.dumps(self.home_failures),
-                  "disk_notices": json.dumps(self.disk_notices)})
+                  "disk_notices": json.dumps(self.disk_notices),
+                  "last_full_check": json.dumps(self.last_full_check)})
         try:
             _upsert(self._v1, self._ns, body)
             self._dirty = False

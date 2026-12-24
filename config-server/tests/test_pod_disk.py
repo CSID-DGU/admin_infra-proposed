@@ -180,3 +180,68 @@ def test_user_notice_posts_to_admin_be_with_request_id(monkeypatch):
     assert posts[0][0].endswith("/api/internal/requests/24/notices/disk-usage")
     assert posts[0][1] == {"level": "WARNING", "usedBytes": 1, "limitBytes": 2, "topDirs": []}
     assert c._notify_user_disk(_pod(request_id=None), "WARNING", 1, 2, []) is False
+
+
+def test_unwritable_state_does_not_repeat_the_notice_every_minute(env, monkeypatch):
+    """기록을 저장하지 못하면 1분마다 같은 메일이 나갈 수 있다. 한 시간에 한 번만 보낸다."""
+    from kubernetes import client
+    v1 = FakeV1([_pod()])
+
+    def denied(name, ns, body):
+        raise client.exceptions.ApiException(status=403)
+    v1.replace_namespaced_config_map = denied
+    env.usage = {"ailab-u-1": 36 * GIB}
+    for minute in range(120):
+        now = 720_000 + 60 * minute + 5
+        monkeypatch.setattr(c.time, "time", lambda: now)
+        _run(v1, now)
+    assert len(env.user_posts) == 2
+
+
+@pytest.fixture
+def checks(env, monkeypatch):
+    clock, full = NS(now=0), []
+    v1 = FakeV1([_pod()])
+    monkeypatch.setattr(c, "load_k8s", lambda: None)
+    monkeypatch.setattr(c.client, "CoreV1Api", lambda: v1)
+    monkeypatch.setattr(c.time, "time", lambda: clock.now)
+    monkeypatch.setattr(c, "check_gpu_pods", lambda: full.append(clock.now))
+
+    def run(now):
+        clock.now = now
+        c.run_checks()
+        v1.cm = v1.saved.get("gpu-check-state", v1.cm)
+    return NS(run=run, full=full, v1=v1)
+
+
+def test_disk_is_checked_every_minute_and_the_rest_every_ten(env, checks):
+    env.usage = {"ailab-u-1": 5 * GIB}
+    for minute in range(30):
+        if minute == 13:
+            env.usage = {"ailab-u-1": 36 * GIB}
+        if minute == 17:
+            env.usage = {"ailab-u-1": 46 * GIB}
+        checks.run(600_000 + 60 * minute + 7)
+    assert [int(t - 600_007) // 60 for t in checks.full] == [0, 10, 20]
+    assert [p[1] for p in env.user_posts] == ["WARNING", "CRITICAL"]
+
+
+def test_full_check_runs_late_when_its_minute_was_skipped(env, checks):
+    checks.run(600_007)
+    checks.run(600_000 + 60 * 12)        # 10·11분 실행이 건너뛰어졌다
+    assert len(checks.full) == 2
+
+
+def test_full_check_always_runs_when_disk_notice_is_off(env, checks, monkeypatch, tmp_path):
+    monkeypatch.setattr(c, "DISK_STATS_TOKEN_PATH", str(tmp_path / "missing"))
+    checks.run(600_007)
+    checks.run(600_100)
+    assert len(checks.full) == 2
+
+
+def test_disk_failure_does_not_stop_the_full_check(env, checks, monkeypatch):
+    def boom(*a):
+        raise RuntimeError("x")
+    monkeypatch.setattr(c, "_check_disk_usage", boom)
+    checks.run(600_007)
+    assert len(checks.full) == 1

@@ -11,7 +11,7 @@ config-server Helm chart가 렌더링하는 Kubernetes 리소스 템플릿이다
 | `rbac.yaml` | FARM에는 기존 Pod·Service·PVC·Pod exec/log·Secret 쓰기 권한을 유지한다. `api.readOnly=true`인 LAB bootstrap에는 Pod·Service·PVC·Event 조회만 부여한다. Node/Service cluster reader는 조회 전용이다. | namespace, release name, `api.readOnly` | Role/RoleBinding, ClusterRole/ClusterRoleBinding |
 | `configmap.yaml` | 클러스터별 Kerberos 설정을 ConfigMap으로 만든다. | realm, KDC 목록, domain | 릴리스별 `krb5.conf` ConfigMap |
 | `controller.yaml` | 등록된 작업을 실행하는 제어기 Deployment를 생성한다. | 폴링 주기, 동시 처리 수 | API 서버와 분리된 제어기 Pod |
-| `cronjob-gpu-check.yaml` | GPU 유실을 주기적으로 점검한다. | 알림 주소 | 점검 Job |
+| `cronjob-gpu-check.yaml` | GPU 유실을 10분마다 점검한다. `diskUsage.enabled=true`면 1분마다 돌며 Pod 로컬 디스크 사용량도 본다. | 알림 주소, 디스크 경고 기준 | 점검 Job |
 | `cronjob-krb5-reconcile.yaml` | 노드별 Kerberos 상태를 주기적으로 맞춘다. | 대상 노드 목록 | 재조정 Job |
 
 클래스는 없다. 주요 Helm helper 함수는 다음과 같다.

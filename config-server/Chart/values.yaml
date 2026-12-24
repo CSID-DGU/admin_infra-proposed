@@ -193,7 +193,7 @@ cronjobs:
     # FARM controlled upgrade 동안 Helm이 임시 suspend 상태를 소유하게 한다.
     suspend: false
     # Pod 로컬 디스크(홈 밖) 사용량이 warnRatio나 critRatio에 닿으면 사용자에게 Slack DM·메일·터미널로 알린다.
-    # 단계가 올라가면 바로 알리고, 같은 단계는 intervalSec마다 다시 알린다.
+    # 단계가 올라가면 바로 알리고, 같은 단계는 intervalSec마다 다시 알린다. 켜면 CronJob이 1분마다 돈다.
     diskUsage:
       enabled: false
       warnRatio: "0.7"
