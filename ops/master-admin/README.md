@@ -31,6 +31,7 @@ Helm은 비밀번호나 애플리케이션 설정 Secret을 만들지 않는다.
 | `master-admin-be-config` | 비밀값을 제거·치환한 Admin BE 설정 및 필요한 환경변수 |
 | `master-admin-farm-readonly` | 선택 사항. `kubeconfig` 키 하나인 FARM namespace 한정 읽기 전용 kubeconfig |
 | `master-admin-lab-readonly` | 선택 사항. `kubeconfig` 키 하나인 LAB namespace 한정 읽기 전용 kubeconfig |
+| `master-admin-wiki-deploy-key` | 선택 사항. `ssh-privatekey` 키 하나인 `admin_wiki` 저장소 읽기 전용 GitHub deploy key |
 
 ACTIVE에서 LAB lifecycle 조회를 사용할 때는 `adminBackend.labReadOnlyCredential.enabled=true`를
 명시한다. 이 경우 Secret은 `/etc/provi/kubeconfigs/lab-readonly.yaml`에 read-only로 마운트된다.
@@ -44,6 +45,19 @@ controller와 내부 probe를 허용하는 NetworkPolicy도 Pod의 실제 수신
 `provenance.datastoreInfraSha`를 별도로 사용하므로, 애플리케이션 정본을 맞추는 작업만으로
 데이터스토어가 롤링되지 않는다. ACTIVE 갱신에서는 현재 데이터스토어 annotation 값을
 명시적으로 전달하고, 이미지·restore receipt·스토리지와 함께 변경되지 않았음을 검증한다.
+
+## 관리자 위키
+
+`wiki.enabled=true`(ACTIVE 전용)이면 `master-admin-wiki` Pod이 GitHub의 `admin_wiki` 문서를 1분마다 확인해 사이트로 만들고
+`/wiki/`에서 제공한다. 문서만 바뀌면 다시 배포하지 않는다. `wiki.image`는 `admin_wiki` 저장소의 `Dockerfile`로 만든
+image이고, `Dockerfile`이나 `docker/` 스크립트가 바뀔 때만 새로 배포한다.
+
+- 접근: 이 Pod에는 인증이 없다. NetworkPolicy로 Admin FE에서 오는 요청만 받고, Admin FE nginx가 요청마다 Admin BE의
+  `/api/auth/wiki-session`에 물어 서버 관리자만 통과시킨다. NodePort나 Ingress를 따로 만들지 않는다.
+- 순서: 이 기능이 있는 Admin BE와 FE가 함께 있어야 열린다. 위키가 꺼져 있거나 멈춰도 Provi의 다른 화면은 그대로 동작한다.
+- 저장소가 비공개면 `wiki.deployKey.enabled=true`로 켜고 위 Secret을 먼저 만든다. GitHub에는 TCP 443으로만 나간다.
+- 만든 사이트는 `emptyDir`에 둔다. Pod이 새로 뜨면 문서를 다시 받아 만들며(약 2분), 배포 중에는 옛 Pod이 계속 응답한다.
+- 지금 보이는 문서의 commit은 `/wiki/.source-revision`에서 확인한다.
 
 ## 데이터 보존 원칙
 

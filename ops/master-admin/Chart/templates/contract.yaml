@@ -18,5 +18,6 @@ data:
   redis-read-only: {{ .Values.redis.readOnly | quote }}
   farm-readonly-credential-enabled: {{ .Values.adminBackend.farmReadOnlyCredential.enabled | quote }}
   lab-readonly-credential-enabled: {{ .Values.adminBackend.labReadOnlyCredential.enabled | quote }}
+  wiki-enabled: {{ .Values.wiki.enabled | quote }}
   mysql-receipt-sha256: {{ .Values.mysql.expectedReceiptSha256 | quote }}
   redis-receipt-sha256: {{ .Values.redis.expectedReceiptSha256 | quote }}

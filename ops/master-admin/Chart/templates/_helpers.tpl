@@ -78,6 +78,14 @@ capabilities:
 {{ include "provi-master-admin.requireDigest" (list "redis.image" .Values.redis.image.repository .Values.redis.image.digest) }}
 {{- end -}}
 
+{{- define "provi-master-admin.wikiImage" -}}
+{{ include "provi-master-admin.requireDigest" (list "wiki.image" .Values.wiki.image.repository .Values.wiki.image.digest) }}
+{{- end -}}
+
+{{- define "provi-master-admin.wikiWebImage" -}}
+{{ include "provi-master-admin.requireDigest" (list "wiki.webImage" .Values.wiki.webImage.repository .Values.wiki.webImage.digest) }}
+{{- end -}}
+
 {{- define "provi-master-admin.validate" -}}
 {{- if ne .Release.Name "master-admin" -}}
 {{- fail "release name must be master-admin" -}}
@@ -213,6 +221,17 @@ capabilities:
 {{- end -}}
 {{- if ne (toJson .Values.networkPolicy.backendExternalEgress.ports) (toJson (list 443 587)) -}}
 {{- fail "networkPolicy.backendExternalEgress.ports is fixed at TCP 443 and 587" -}}
+{{- end -}}
+{{- end -}}
+{{- if .Values.wiki.enabled -}}
+{{- if ne .Values.dataMode "ACTIVE" -}}
+{{- fail "wiki is allowed only in ACTIVE" -}}
+{{- end -}}
+{{- if not (regexMatch "^https://[^/]+/wiki/$" .Values.wiki.siteUrl) -}}
+{{- fail "wiki.siteUrl must be the public https address ending in /wiki/" -}}
+{{- end -}}
+{{- if and .Values.wiki.deployKey.enabled (or (eq (trim .Values.wiki.deployKey.secretName) "") (eq (trim .Values.wiki.deployKey.key) "")) -}}
+{{- fail "enabled wiki.deployKey requires secretName and key" -}}
 {{- end -}}
 {{- end -}}
 {{- if and .Values.ingress.allowHostless (ne .Values.dataMode "ACTIVE") -}}
