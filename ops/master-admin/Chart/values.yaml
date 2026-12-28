@@ -79,6 +79,35 @@ adminFrontend:
       cpu: 500m
       memory: 256Mi
 
+# 관리자 위키(/wiki/). GitHub의 문서를 스스로 받아 만들므로 문서만 바뀌면 다시 배포하지 않는다.
+# 로그인과 등급 확인은 Admin FE nginx가 Admin BE에 물어 처리하고, 이 Pod은 FE에서 오는 요청만 받는다.
+wiki:
+  enabled: false
+  image:
+    repository: ""
+    digest: ""
+    pullPolicy: IfNotPresent
+  webImage:
+    repository: docker.io/library/nginx
+    digest: sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+    pullPolicy: IfNotPresent
+  # 브라우저가 여는 주소. 예: https://admin.example.invalid/wiki/
+  siteUrl: ""
+  repository: CSID-DGU/admin_wiki
+  deployKey:
+    # 저장소가 비공개일 때 켠다. 읽기 전용 GitHub deploy key의 개인키를 담은 Secret은 Helm 밖에서 만든다.
+    enabled: false
+    secretName: master-admin-wiki-deploy-key
+    key: ssh-privatekey
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+      ephemeralStorage: 1Gi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
 database:
   # This Secret is also created outside Helm and is never included in release
   # history. It contains only the Admin MySQL/Redis credentials.

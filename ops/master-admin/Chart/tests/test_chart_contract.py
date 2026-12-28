@@ -616,6 +616,124 @@ def test_active_hostless_ingress_and_external_egress_are_explicit_and_bounded():
     ]
 
 
+ACTIVE_WIKI = (
+    "--set-string", "dataMode=ACTIVE",
+    "--set-string", "runtimeMode=ACTIVE",
+    "--set", "activation.confirmSingleWriter=true",
+    "--set", "mysql.readOnly=false",
+    "--set", "redis.readOnly=false",
+    "--set", "wiki.enabled=true",
+    "--set-string", "wiki.image.repository=docker.io/dguailab/admin-wiki",
+    "--set-string", "wiki.image.digest=sha256:" + "3" * 64,
+    "--set-string", "wiki.siteUrl=https://admin.example.invalid/wiki/",
+)
+
+
+def sync_environment(deployment):
+    sync = pod_template(deployment)["spec"]["containers"][0]
+    return {entry["name"]: entry["value"] for entry in sync["env"]}
+
+
+def test_wiki_is_absent_by_default():
+    indexed = by_kind_name(rendered_objects())
+    assert not any("wiki" in name for _, name in indexed)
+    frontend_policy = indexed[("NetworkPolicy", "master-admin-frontend")]
+    assert len(frontend_policy["spec"]["egress"]) == 2
+
+
+def test_wiki_is_reachable_only_through_the_frontend():
+    indexed = by_kind_name(rendered_objects(*ACTIVE_WIKI))
+    wiki_labels = {
+        "app.kubernetes.io/name": "master-admin",
+        "app.kubernetes.io/instance": "master-admin",
+        "app.kubernetes.io/component": "wiki",
+    }
+    service = indexed[("Service", "master-admin-wiki")]
+    assert service["spec"].get("type", "ClusterIP") == "ClusterIP"
+    assert service["spec"]["selector"] == wiki_labels
+    assert pod_template(indexed[("Deployment", "master-admin-wiki")])["metadata"]["labels"] == wiki_labels
+
+    policy = indexed[("NetworkPolicy", "master-admin-wiki")]["spec"]
+    assert policy["podSelector"]["matchLabels"] == wiki_labels
+    assert policy["ingress"] == [
+        {
+            "from": [{"podSelector": {"matchLabels": {
+                **wiki_labels, "app.kubernetes.io/component": "frontend",
+            }}}],
+            "ports": [{"protocol": "TCP", "port": 8080}],
+        }
+    ]
+    external = [rule for rule in policy["egress"] if "ipBlock" in rule["to"][0]]
+    assert external == [
+        {
+            "to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": [
+                "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+            ]}}],
+            "ports": [{"protocol": "TCP", "port": 443}],
+        }
+    ]
+    assert len(policy["egress"]) == 2
+
+    frontend_egress = indexed[("NetworkPolicy", "master-admin-frontend")]["spec"]["egress"]
+    assert {
+        "to": [{"podSelector": {"matchLabels": wiki_labels}}],
+        "ports": [{"protocol": "TCP", "port": 8080}],
+    } in frontend_egress
+
+
+def test_wiki_containers_are_locked_down():
+    indexed = by_kind_name(rendered_objects(*ACTIVE_WIKI))
+    spec = pod_template(indexed[("Deployment", "master-admin-wiki")])["spec"]
+    assert spec["automountServiceAccountToken"] is False
+    assert spec["securityContext"]["runAsNonRoot"] is True
+    for container in spec["containers"]:
+        assert "@sha256:" in container["image"]
+        security = container["securityContext"]
+        assert security["readOnlyRootFilesystem"] is True
+        assert security["allowPrivilegeEscalation"] is False
+        assert security["capabilities"] == {"drop": ["ALL"]}
+    web = next(c for c in spec["containers"] if c["name"] == "web")
+    site = next(m for m in web["volumeMounts"] if m["name"] == "site")
+    assert site == {"name": "site", "mountPath": "/srv/wiki", "readOnly": True}
+
+
+def test_wiki_reads_a_private_repository_with_a_mounted_deploy_key():
+    public = by_kind_name(rendered_objects(*ACTIVE_WIKI))
+    environment = sync_environment(public[("Deployment", "master-admin-wiki")])
+    assert environment["WIKI_REPOSITORY_URL"] == "https://github.com/CSID-DGU/admin_wiki.git"
+    assert "WIKI_SSH_KEY_FILE" not in environment
+
+    objects = rendered_objects(*ACTIVE_WIKI, "--set", "wiki.deployKey.enabled=true")
+    assert not any(obj["kind"] == "Secret" for obj in objects)
+    deployment = by_kind_name(objects)[("Deployment", "master-admin-wiki")]
+    environment = sync_environment(deployment)
+    assert environment["WIKI_REPOSITORY_URL"] == (
+        "ssh://git@ssh.github.com:443/CSID-DGU/admin_wiki.git"
+    )
+    assert environment["WIKI_SSH_KEY_FILE"] == "/etc/wiki-deploy-key/key"
+    spec = pod_template(deployment)["spec"]
+    volume = next(v for v in spec["volumes"] if v["name"] == "deploy-key")
+    assert volume["secret"]["secretName"] == "master-admin-wiki-deploy-key"
+    web = next(c for c in spec["containers"] if c["name"] == "web")
+    assert "deploy-key" not in {mount["name"] for mount in web["volumeMounts"]}
+
+
+def test_unsafe_wiki_values_fail_before_render():
+    cases = (
+        ("--set-string", "dataMode=SHADOW", "--set-string", "runtimeMode=SHADOW",
+         "--set", "activation.confirmSingleWriter=false",
+         "--set", "mysql.readOnly=true", "--set", "redis.readOnly=true"),
+        ("--set-string", "wiki.image.digest=latest"),
+        ("--set-string", "wiki.siteUrl=http://admin.example.invalid/wiki/"),
+        ("--set-string", "wiki.siteUrl=https://admin.example.invalid/"),
+        ("--set", "wiki.deployKey.enabled=true", "--set-string", "wiki.deployKey.secretName="),
+    )
+    for args in cases:
+        result = helm_template(*ACTIVE_WIKI, *args, check=False)
+        assert result.returncode != 0, args
+        assert "wiki" in result.stderr, (args, result.stderr)
+
+
 def test_unsafe_value_combinations_fail_before_render():
     cases = (
         ("--set", "ingress.enabled=true"),

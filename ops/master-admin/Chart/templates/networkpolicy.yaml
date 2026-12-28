@@ -50,6 +50,15 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+    {{- if .Values.wiki.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "provi-master-admin.componentLabels" (dict "root" . "component" "wiki") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8080
+    {{- end }}
     - to:
         - namespaceSelector:
             matchLabels:

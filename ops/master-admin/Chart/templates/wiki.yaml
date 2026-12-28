@@ -1,0 +1,197 @@
+{{- if .Values.wiki.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: master-admin-wiki
+  namespace: {{ include "provi-master-admin.namespace" . }}
+  labels:
+    {{- include "provi-master-admin.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: wiki
+spec:
+  selector:
+    {{- include "provi-master-admin.componentLabels" (dict "root" . "component" "wiki") | nindent 4 }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: master-admin-wiki-nginx
+  namespace: {{ include "provi-master-admin.namespace" . }}
+  labels:
+    {{- include "provi-master-admin.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: wiki
+data:
+  default.conf: |
+    {{- .Files.Get "wiki/nginx.conf" | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: master-admin-wiki
+  namespace: {{ include "provi-master-admin.namespace" . }}
+  labels:
+    {{- include "provi-master-admin.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: wiki
+spec:
+  replicas: 1
+  # 새 Pod이 문서를 받아 다 만든 뒤에 옛 Pod을 내린다.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "provi-master-admin.componentLabels" (dict "root" . "component" "wiki") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "provi-master-admin.componentLabels" (dict "root" . "component" "wiki") | nindent 8 }}
+      annotations:
+        provi.dgu.ac.kr/infra-sha: {{ .Values.provenance.infraSha | quote }}
+        provi.dgu.ac.kr/runtime-mode: {{ .Values.runtimeMode | quote }}
+        checksum/nginx: {{ .Files.Get "wiki/nginx.conf" | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 10
+      nodeSelector:
+        {{- include "provi-master-admin.nodeSelector" . | nindent 8 }}
+      securityContext:
+        {{- include "provi-master-admin.podSecurityContext" . | nindent 8 }}
+        fsGroup: 101
+      containers:
+        # GitHub main을 1분마다 확인해, 바뀌었으면 PDF와 사이트를 만들어 /site에 올린다.
+        - name: sync
+          image: {{ include "provi-master-admin.wikiImage" . | quote }}
+          imagePullPolicy: {{ .Values.wiki.image.pullPolicy }}
+          env:
+            - name: HOME
+              value: /tmp
+            - name: WIKI_SITE_URL
+              value: {{ .Values.wiki.siteUrl | quote }}
+            - name: WIKI_REPOSITORY_URL
+              {{- if .Values.wiki.deployKey.enabled }}
+              value: ssh://git@ssh.github.com:443/{{ .Values.wiki.repository }}.git
+              {{- else }}
+              value: https://github.com/{{ .Values.wiki.repository }}.git
+              {{- end }}
+            {{- if .Values.wiki.deployKey.enabled }}
+            - name: WIKI_SSH_KEY_FILE
+              value: /etc/wiki-deploy-key/key
+            {{- end }}
+          securityContext:
+            {{- include "provi-master-admin.containerSecurityContext" . | nindent 12 }}
+            readOnlyRootFilesystem: true
+            runAsUser: 100
+            runAsGroup: 101
+          resources:
+            requests:
+              cpu: {{ .Values.wiki.resources.requests.cpu }}
+              memory: {{ .Values.wiki.resources.requests.memory }}
+              ephemeral-storage: {{ .Values.wiki.resources.requests.ephemeralStorage }}
+            limits:
+              cpu: {{ .Values.wiki.resources.limits.cpu }}
+              memory: {{ .Values.wiki.resources.limits.memory }}
+          volumeMounts:
+            - {name: site, mountPath: /site}
+            - {name: repository, mountPath: /repo}
+            - {name: sync-tmp, mountPath: /tmp}
+            {{- if .Values.wiki.deployKey.enabled }}
+            - {name: deploy-key, mountPath: /etc/wiki-deploy-key, readOnly: true}
+            {{- end }}
+        - name: web
+          image: {{ include "provi-master-admin.wikiWebImage" . | quote }}
+          imagePullPolicy: {{ .Values.wiki.webImage.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+          # 첫 사이트가 만들어질 때까지는 준비되지 않은 것으로 둔다.
+          readinessProbe:
+            httpGet:
+              path: /wiki/
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 15
+          securityContext:
+            {{- include "provi-master-admin.containerSecurityContext" . | nindent 12 }}
+            readOnlyRootFilesystem: true
+            runAsUser: 101
+            runAsGroup: 101
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          volumeMounts:
+            - {name: site, mountPath: /srv/wiki, readOnly: true}
+            - {name: nginx, mountPath: /etc/nginx/conf.d, readOnly: true}
+            - {name: web-cache, mountPath: /var/cache/nginx}
+            - {name: web-run, mountPath: /var/run}
+      volumes:
+        - name: site
+          emptyDir: {sizeLimit: 1Gi}
+        - name: repository
+          emptyDir: {sizeLimit: 1Gi}
+        - name: sync-tmp
+          emptyDir: {sizeLimit: 2Gi}
+        - name: web-cache
+          emptyDir: {sizeLimit: 128Mi}
+        - name: web-run
+          emptyDir: {sizeLimit: 8Mi}
+        - name: nginx
+          configMap:
+            name: master-admin-wiki-nginx
+        {{- if .Values.wiki.deployKey.enabled }}
+        - name: deploy-key
+          secret:
+            secretName: {{ .Values.wiki.deployKey.secretName }}
+            defaultMode: 0440
+            items:
+              - {key: {{ .Values.wiki.deployKey.key }}, path: key}
+        {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: master-admin-wiki
+  namespace: {{ include "provi-master-admin.namespace" . }}
+  labels:
+    {{- include "provi-master-admin.commonLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "provi-master-admin.componentLabels" (dict "root" . "component" "wiki") | nindent 6 }}
+  policyTypes: ["Ingress", "Egress"]
+  # 열람 확인은 Admin FE nginx에서 하므로, 그곳을 거치지 않는 길은 열지 않는다.
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "provi-master-admin.componentLabels" (dict "root" . "component" "frontend") | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 8080}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    # GitHub 주소는 바뀌므로 IP로 좁히지 않는다. 저장소는 HTTPS와 SSH 모두 443으로 읽는다.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- toYaml .Values.networkPolicy.backendExternalEgress.except | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 443}
+{{- end }}
