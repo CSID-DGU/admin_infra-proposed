@@ -142,3 +142,11 @@ pytest -q ops/master-admin/Chart/tests
 fixture의 digest는 렌더 계약 검사용이며 실제 배포 image 선택을 대신하지 않는다. 특히
 Admin BE는 `PROVI_RUNTIME_MODE` 안전장치를 포함한 새 commit으로 다시 build한 digest를 쓴다.
   FARM Config Server가 Master에서 신청 설정을 읽으려면 ACTIVE에서 `networkPolicy.allowFarmConfigCallback=true`를 설정한다. FARM 관리 노드의 SNAT 주소 `192.168.2.198/32`만 BE의 TCP/8080으로 허용하며 호출자는 FARM 클러스터 ID와 내부 토큰으로 인증한다.
+
+## 위키 본문 편집
+
+`wiki.editor.enabled=true`는 비공개 위키와 외부 HTTPS 통신을 사용하는 ACTIVE 환경에서만 켠다.
+`wiki.editor.image`는 위키 저장소의 `editor/Dockerfile`로 만든 이미지의 저장소와 digest를 지정한다.
+편집기는 Admin BE Pod의 루프백에만 바인딩하며 Provi가 확인한 관리자 정보만 전달받는다.
+DB 설정과 Kubernetes 자격 증명은 마운트하지 않는다. GitHub의 해당 위키 전용 쓰기 키는
+`master-admin-wiki-writer` Secret의 `ssh-privatekey`로 따로 설치한다. 기존 위키 동기화 키는 읽기 전용으로 유지한다.

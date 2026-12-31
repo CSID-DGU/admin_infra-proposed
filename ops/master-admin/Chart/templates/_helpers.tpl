@@ -223,6 +223,14 @@ capabilities:
 {{- fail "networkPolicy.backendExternalEgress.ports is fixed at TCP 443 and 587" -}}
 {{- end -}}
 {{- end -}}
+{{- if (and .Values.wiki.editor .Values.wiki.editor.enabled) -}}
+{{- if or (not .Values.wiki.enabled) (not .Values.wiki.deployKey.enabled) (not .Values.networkPolicy.backendExternalEgress.enabled) -}}
+{{- fail "wiki.editor requires the private wiki and backend egress" -}}
+{{- end -}}
+{{- if or (ne .Values.wiki.repository "CSID-DGU/admin_wiki") (ne .Values.wiki.editor.secretName "master-admin-wiki-writer") (eq .Values.wiki.editor.secretName .Values.wiki.deployKey.secretName) -}}
+{{- fail "wiki.editor requires the dedicated wiki writer key and repository" -}}
+{{- end -}}
+{{- end -}}
 {{- if .Values.wiki.enabled -}}
 {{- if ne .Values.dataMode "ACTIVE" -}}
 {{- fail "wiki is allowed only in ACTIVE" -}}

@@ -87,6 +87,13 @@ wiki:
     repository: ""
     digest: ""
     pullPolicy: IfNotPresent
+  # 편집기는 Admin BE와 같은 Pod의 루프백에서만 요청을 받는다. 읽기 키와 분리한다.
+  editor:
+    enabled: false
+    image:
+      repository: ""
+      digest: ""
+    secretName: master-admin-wiki-writer
   webImage:
     repository: docker.io/library/nginx
     digest: sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce

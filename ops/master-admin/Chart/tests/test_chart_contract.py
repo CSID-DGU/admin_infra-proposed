@@ -904,3 +904,28 @@ def test_restore_mode_rejects_any_application_replica_or_ingress():
     ):
         result = helm_template(*base, *override, check=False)
         assert result.returncode != 0
+
+
+def test_wiki_writer_has_no_public_port_or_other_secrets():
+    settings = (
+        *ACTIVE_WIKI,
+        "--set", "wiki.deployKey.enabled=true",
+        "--set", "networkPolicy.backendExternalEgress.enabled=true",
+        "--set", "wiki.editor.enabled=true",
+        "--set-string", "wiki.editor.image.repository=docker.io/dguailab/admin-wiki",
+        "--set-string", "wiki.editor.image.digest=sha256:" + "e" * 64,
+    )
+    objects = by_kind_name(rendered_objects(*settings))
+    pod = pod_template(objects[("Deployment", "master-admin-backend")])["spec"]
+    backend, writer = pod["containers"]
+    assert writer["name"] == "wiki-editor"
+    assert not writer.get("ports") and not writer.get("envFrom")
+    assert writer["securityContext"]["readOnlyRootFilesystem"]
+    assert {v["name"] for v in writer["volumeMounts"]} == {"wiki-writer-key", "wiki-writer-tmp"}
+    assert "wiki-writer-key" not in {v["name"] for v in backend["volumeMounts"]}
+    assert {"name": "WIKI_EDITOR_ENABLED", "value": "true"} in backend["env"]
+    assert len(objects[("Service", "master-admin-backend")]["spec"]["ports"]) == 1
+    for option in ("wiki.enabled=false", "wiki.deployKey.enabled=false",
+                   "wiki.editor.secretName=master-admin-wiki-deploy-key",
+                   "wiki.repository=another/repo", "networkPolicy.backendExternalEgress.enabled=false"):
+        assert helm_template(*settings, "--set", option, check=False).returncode != 0

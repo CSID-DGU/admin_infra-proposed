@@ -81,6 +81,9 @@ spec:
             - secretRef:
                 name: {{ .Values.adminBackend.applicationSecretName }}
           env:
+            {{- if and .Values.wiki.editor .Values.wiki.editor.enabled }}
+            - {name: WIKI_EDITOR_ENABLED, value: "true"}
+            {{- end }}
             - name: PROVI_RUNTIME_MODE
               value: {{ .Values.runtimeMode | quote }}
             - name: SPRING_DATASOURCE_USERNAME
@@ -147,7 +150,34 @@ spec:
               subPath: {{ .Values.adminBackend.labReadOnlyCredential.key }}
               readOnly: true
             {{- end }}
+        {{- if and .Values.wiki.editor .Values.wiki.editor.enabled }}
+        # No Service or container port. Only the authenticated backend calls 127.0.0.1:18471.
+        - name: wiki-editor
+          image: {{ include "provi-master-admin.requireDigest" (list "wiki.editor.image" .Values.wiki.editor.image.repository .Values.wiki.editor.image.digest) | quote }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            {{- include "provi-master-admin.containerSecurityContext" . | nindent 12 }}
+            readOnlyRootFilesystem: true
+            runAsUser: 1101
+            runAsGroup: 1101
+          resources:
+            requests: {cpu: 50m, memory: 64Mi, ephemeral-storage: 128Mi}
+            limits: {cpu: "2", memory: 512Mi, ephemeral-storage: 768Mi}
+          volumeMounts:
+            - {name: wiki-writer-key, mountPath: /etc/wiki-writer, readOnly: true}
+            - {name: wiki-writer-tmp, mountPath: /tmp}
+        {{- end }}
       volumes:
+        {{- if and .Values.wiki.editor .Values.wiki.editor.enabled }}
+        - name: wiki-writer-key
+          secret:
+            secretName: {{ .Values.wiki.editor.secretName }}
+            defaultMode: 0440
+            items:
+              - {key: ssh-privatekey, path: key}
+        - name: wiki-writer-tmp
+          emptyDir: {sizeLimit: 640Mi}
+        {{- end }}
         - name: application-config
           secret:
             secretName: {{ .Values.adminBackend.applicationSecretName }}
