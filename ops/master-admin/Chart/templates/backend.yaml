@@ -83,6 +83,9 @@ spec:
           env:
             {{- if and .Values.wiki.editor .Values.wiki.editor.enabled }}
             - {name: WIKI_EDITOR_ENABLED, value: "true"}
+            {{- with .Values.wiki.editor.githubClientId }}
+            - {name: WIKI_GITHUB_CLIENT_ID, value: {{ . | quote }}}
+            {{- end }}
             {{- end }}
             - name: PROVI_RUNTIME_MODE
               value: {{ .Values.runtimeMode | quote }}
