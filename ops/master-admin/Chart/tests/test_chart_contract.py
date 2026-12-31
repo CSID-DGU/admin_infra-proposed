@@ -924,6 +924,11 @@ def test_wiki_writer_has_no_public_port_or_other_secrets():
     assert {v["name"] for v in writer["volumeMounts"]} == {"wiki-writer-key", "wiki-writer-tmp"}
     assert "wiki-writer-key" not in {v["name"] for v in backend["volumeMounts"]}
     assert {"name": "WIKI_EDITOR_ENABLED", "value": "true"} in backend["env"]
+    assert not any(e["name"].startswith("WIKI_GITHUB") for e in backend["env"])
+    oauth = by_kind_name(rendered_objects(*settings, "--set-string", "wiki.editor.githubClientId=testclient"))
+    oauth_pod = pod_template(oauth[("Deployment", "master-admin-backend")])["spec"]
+    assert {"name": "WIKI_GITHUB_CLIENT_ID", "value": "testclient"} in oauth_pod["containers"][0]["env"]
+    assert oauth_pod["containers"][1] == writer
     assert len(objects[("Service", "master-admin-backend")]["spec"]["ports"]) == 1
     for option in ("wiki.enabled=false", "wiki.deployKey.enabled=false",
                    "wiki.editor.secretName=master-admin-wiki-deploy-key",
