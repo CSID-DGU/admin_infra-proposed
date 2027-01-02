@@ -57,7 +57,7 @@ _UUID_PREFIXES = ("GPU-",)
 # 로컬 디스크(홈 밖) 경고: Pod 한도 대비 비율. 한도를 넘으면 kubelet 이 Pod 를 쫓아내고 홈 밖 데이터를 지운다.
 DISK_WARN_RATIO = float(os.getenv("DISK_WARN_RATIO", "0.7"))
 DISK_CRIT_RATIO = float(os.getenv("DISK_CRIT_RATIO", "0.9"))
-# 같은 Pod·같은 단계를 다시 알리는 간격. 단계가 올라가면 기다리지 않고 알린다.
+# 긴급이 유지될 때만 재알림. 상승·완화·정상 복귀는 단계가 바뀔 때마다 한 번.
 DISK_NOTICE_INTERVAL_SEC = int(os.getenv("DISK_NOTICE_INTERVAL_SEC", str(12 * 3600)))
 # nodes/stats 만 읽을 수 있는 전용 계정의 토큰. 없으면 디스크 점검을 하지 않는다(차트의 diskUsage 를 끈 경우).
 DISK_STATS_TOKEN_PATH = os.getenv("DISK_STATS_TOKEN_PATH", "/var/run/secrets/provi-disk-stats/token")
@@ -434,11 +434,7 @@ def _read_stats_token():
 
 
 def _check_disk_usage(v1, state, now) -> None:
-    """사용자 Pod 의 로컬 디스크(홈 밖) 사용량이 한도의 DISK_WARN_RATIO·DISK_CRIT_RATIO 를 넘으면 알린다.
-
-    사용자에게는 admin_be 를 거쳐 Slack DM·메일로, 컨테이너 안에서는 열린 터미널(wall)과 로그인 안내로 알린다.
-    관리자 채널에는 보내지 않는다(사용자가 정리할 일이다). 같은 Pod·같은 단계는 DISK_NOTICE_INTERVAL_SEC 에 한 번, 단계가 올라가면
-    바로 다시 알린다. 사용량이 경고 아래로 내려가면 기록과 컨테이너 안의 안내를 지운다. Pod 는 건드리지 않는다."""
+    """단계 변경과 긴급 재알림을 BE로 보낸다. 긴급 진입·유지·해제만 BE가 관리자에게도 알린다."""
     token = _read_stats_token()
     if not token:
         app.logger.debug("[DISK CHECK] nodes/stats 토큰 없음 — 디스크 점검 스킵")
@@ -466,27 +462,27 @@ def _check_disk_usage(v1, state, now) -> None:
         if pod_name not in usage:
             continue
         used, limit = usage[pod_name], pod_disk.pod_limit_bytes(pod)
-        level = pod_disk.level_for(used, limit, DISK_WARN_RATIO, DISK_CRIT_RATIO)
         record = state.disk_notices.get(pod_name)
-        if level is None:
-            if record:
-                _clear_disk_warning(v1, pod_name)
-                state.clear_disk_notice(pod_name)
-            continue
+        previous = record.get("level") if record else None
+        level = pod_disk.level_for(used, limit, DISK_WARN_RATIO, DISK_CRIT_RATIO, previous)
         if not pod_disk.should_notify(record, level, now, DISK_NOTICE_INTERVAL_SEC):
             continue
         username = pod.metadata.labels["username"]
-        app.logger.warning(f"[DISK CHECK] {level}: pod={pod_name} user={username} node={pod.spec.node_name} "
+        app.logger.warning(f"[DISK CHECK] {previous} -> {level}: pod={pod_name} user={username} node={pod.spec.node_name} "
                            f"used={pod_disk.gib(used)}GiB limit={pod_disk.gib(limit)}GiB")
-        # 기록부터 저장하고 알린다. 저장하지 못하는데 알리면 다음 실행(1분 뒤)이 처음인 줄 알고 또 보낸다.
-        # 저장소를 쓸 수 없는 동안에는 시각 창으로 대신해 1시간에 한 번만 알린다.
-        state.record_disk_notice(pod_name, level, now)
+        if level == "NORMAL":
+            state.clear_disk_notice(pod_name)
+            _clear_disk_warning(v1, pod_name)
+        else:
+            state.record_disk_notice(pod_name, level, now)
         state.save()
-        if state.problem and now % REALERT_INTERVAL_SEC >= DISK_CHECK_PERIOD_SEC:
+        # 상태를 저장하지 못하면 매분 같은 안내가 발송되지 않도록 긴급만 제한적으로 전달한다.
+        if state.problem and (level != "CRITICAL" or now % DISK_NOTICE_INTERVAL_SEC >= DISK_CHECK_PERIOD_SEC):
             continue
-        dirs = _largest_dirs(v1, pod_name) if time.time() - now < DISK_DU_DEADLINE_SEC else []
-        _notify_user_disk(pod, level, used, limit, dirs)
-        _show_disk_warning(v1, pod_name, pod_disk.terminal_message(username, used, limit, dirs, level))
+        dirs = _largest_dirs(v1, pod_name) if level != "NORMAL" and time.time() - now < DISK_DU_DEADLINE_SEC else []
+        _notify_user_disk(pod, level, used, limit, dirs, previous)
+        if level != "NORMAL":
+            _show_disk_warning(v1, pod_name, pod_disk.terminal_message(username, used, limit, dirs, level, previous))
 
 
 def _largest_dirs(v1, pod_name):
@@ -519,7 +515,7 @@ def _clear_disk_warning(v1, pod_name) -> None:
         app.logger.warning(f"[DISK CHECK] 컨테이너 안내 지우기 실패: pod={pod_name} — {str(e)[:150]}")
 
 
-def _notify_user_disk(pod, level, used, limit, dirs) -> bool:
+def _notify_user_disk(pod, level, used, limit, dirs, previous=None) -> bool:
     """admin_be 가 신청한 사용자에게 Slack DM·메일을 보낸다. 신청 번호를 모르면 보내지 못한다."""
     request_id = (pod.metadata.annotations or {}).get(REQUEST_ID_ANNOTATION)
     if not request_id or not request_id.isdigit():
@@ -528,7 +524,7 @@ def _notify_user_disk(pod, level, used, limit, dirs) -> bool:
     try:
         resp = requests.post(
             f"{app.config['ADMIN_BE_INTERNAL_URL']}/api/internal/requests/{request_id}/notices/disk-usage",
-            json={"level": level, "usedBytes": used, "limitBytes": limit, "topDirs": dirs},
+            json={"level": level, "previousLevel": previous, "usedBytes": used, "limitBytes": limit, "topDirs": dirs},
             headers=admin_be_headers(), timeout=10)
         resp.raise_for_status()
         return bool(((resp.json() or {}).get("data") or {}).get("sent"))
