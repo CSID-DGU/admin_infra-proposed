@@ -29,7 +29,7 @@ def _upsert(v1, namespace, body):
 class CheckState:
     """alerts: {"<pod>:<문제 종류>": 마지막 알림 epoch초}, boot_ids: {node: boot id},
     home_failures: {"<pod>": {"at": 홈 읽기에 실패한 epoch초, "why": 실패 내용, "alerted": 알림을 보냈는지}},
-    disk_notices: {"<pod>": {"level": "WARNING"|"CRITICAL", "at": 마지막으로 알린 epoch초}},
+    disk_notices: {"<pod>": {"level": "WARNING"|"ALERT"|"CRITICAL", "at": 마지막으로 알린 epoch초}},
     last_full_check: GPU·SSH·재부팅·홈 점검을 마지막으로 시작한 epoch초(디스크 점검만 한 실행은 세지 않는다).
 
     상태를 읽지 못하면(RBAC 누락·ConfigMap 접근 실패 등) 조용히 넘어가지 않는다 — 로그를 오류로 남기고,

@@ -14,8 +14,9 @@ import warnings
 import requests
 import urllib3
 
-LEVELS = ("WARNING", "CRITICAL")
-_RANK = {None: 0, "WARNING": 1, "CRITICAL": 2}
+# 기존 70% WARNING 기록을 그대로 이어받는다.
+LEVELS = ("WARNING", "ALERT", "CRITICAL")
+LABELS = {"NORMAL": "정상", "WARNING": "주의", "ALERT": "경고", "CRITICAL": "긴급"}
 
 
 def pod_limit_bytes(pod):
@@ -32,27 +33,27 @@ def pod_limit_bytes(pod):
     return total or None
 
 
-def level_for(used, limit, warn_ratio, crit_ratio):
-    """사용량이 어느 경고 단계인가. 한도를 모르면 None(알리지 않음)."""
+def level_for(used, limit, warn_ratio, crit_ratio, previous=None):
+    """상승은 70/80/90%, 하락은 65/75/85% 미만. 여러 단계를 건너뛰어도 마지막 단계만 반환."""
     if not limit or used is None:
         return None
     ratio = used / limit
-    if ratio >= crit_ratio:
-        return "CRITICAL"
-    if ratio >= warn_ratio:
-        return "WARNING"
-    return None
+    # 각 경계는 이미 넘어선 경우에만 해제 기준(5%p 낮은 값)을 적용한다.
+    rank = LEVELS.index(previous) if previous in LEVELS else -1
+    thresholds = (warn_ratio, 0.80, crit_ratio)
+    for i in reversed(range(len(LEVELS))):
+        threshold = thresholds[i]
+        if ratio >= (round(threshold - 0.05, 10) if rank >= i else threshold):
+            return LEVELS[i]
+    return "NORMAL" if previous in LEVELS else None
 
 
 def should_notify(record, level, now, interval_sec):
-    """이 단계를 지금 알려야 하는가. 처음이거나, 단계가 올라갔거나, 같은 단계를 알린 지 interval_sec 이 지났을 때."""
     if level is None:
         return False
-    if not record:
+    if not record or level != record["level"]:
         return True
-    if _RANK[level] > _RANK.get(record.get("level"), 0):
-        return True
-    return now - record.get("at", 0) >= interval_sec
+    return level == "CRITICAL" and now - record["at"] >= interval_sec
 
 
 def top_dirs(du_output, limit=5, min_bytes=100 * 1024 ** 2):
@@ -80,10 +81,14 @@ def gib(value):
     return f"{value / 1024 ** 3:.1f}"
 
 
-def terminal_message(username, used, limit, dirs, level):
+def terminal_message(username, used, limit, dirs, level, previous=None):
     """컨테이너 터미널(wall·로그인 안내)에 띄울 글. 메일·DM 과 같은 내용을 짧게."""
-    head = ("[Provi 긴급] 곧 컨테이너가 멈춥니다." if level == "CRITICAL"
-            else "[Provi 경고] 컨테이너 디스크 사용량이 한도에 가까워지고 있습니다.")
+    stage = LABELS[level]
+    if previous in LEVELS and previous != level:
+        stage = LABELS[previous] + " → " + stage
+    head = f"[Provi {stage}] 홈 밖 디스크 사용량 안내"
+    if level == "CRITICAL":
+        head += " 곧 컨테이너가 멈춥니다."
     lines = [
         head,
         f"  홈 밖 사용량: {gib(used)}GB / 한도 {gib(limit)}GB ({round(100 * used / limit)}%)",
